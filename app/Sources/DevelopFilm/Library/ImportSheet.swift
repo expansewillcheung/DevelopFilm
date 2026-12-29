@@ -89,7 +89,7 @@ struct ImportSheet: View {
                     if mode == .reference, fromRemovable {
                         Label("来源是可移除磁盘, 推出后照片将无法打开, 建议选择复制。", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     }
-                    Text("RAW 与同名 JPEG 会分别入库; 已导入过的照片自动跳过。原文件不会被修改。")
+                    Text("RAW 与同名 JPEG 都会入库, 默认合并成一张显示; 已导入过的照片自动跳过。原文件不会被修改。")
                 }
                 .font(.callout).foregroundStyle(.secondary)
             }

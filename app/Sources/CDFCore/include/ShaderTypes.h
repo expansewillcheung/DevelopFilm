@@ -83,6 +83,7 @@ typedef struct {
     float aspect, sharpen, vignette, lutAmount;
     float lutSize;
     DFUInt film, hasCurve, pad;
+    vector_float4 lutMin, lutScale; // LUT 坐标 = (输入 - lutMin) × lutScale
 } DFFinishUniforms;
 
 typedef struct { vector_float4 region; } DFRegion; // 像素 x0 y0 x1 y1

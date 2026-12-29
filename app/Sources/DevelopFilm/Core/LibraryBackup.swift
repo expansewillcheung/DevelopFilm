@@ -26,10 +26,23 @@ enum LibraryBackup {
     }
 
     /// 每天一份; 空图库不备份, 以免挤掉有用的旧备份
-    static func daily() async {
+    static func daily() async throws {
         if let last = list().first.flatMap(date), Date.now.timeIntervalSince(last) < 20 * 3600 { return }
-        guard let n = try? await Catalog.shared.counts().all, n > 0 else { return }
-        do { try await make() } catch { NSLog("图库备份失败: %@", error.localizedDescription) }
+        guard try await Catalog.shared.counts().all > 0 else { return }
+        try await make()
+    }
+
+    /// 应用一直开着时也要按天备份, 所以每小时看一次。失败只提示一次, 不反复打扰
+    @MainActor static func keepDaily() async {
+        var told = false
+        while !Task.isCancelled {
+            do { try await daily(); told = false } catch {
+                NSLog("图库备份失败: %@", error.localizedDescription)
+                if !told { LibraryStore.shared.inform("图库自动备份失败", "\(error.localizedDescription)\n\n请检查磁盘空间。若提示数据库损坏, 重新打开应用会尝试自动恢复。") }
+                told = true
+            }
+            try? await Task.sleep(for: .seconds(3600))
+        }
     }
 
     /// 下次启动时恢复: 运行中的数据库不能直接替换
@@ -37,7 +50,9 @@ enum LibraryBackup {
         try Data(u.lastPathComponent.utf8).write(to: support.appending(path: marker))
     }
 
-    /// 打开图库。文件损坏时换上最近的备份; 坏文件改名保留, 从不删除。
+    static func isDamage(_ message: String) -> Bool { message.contains("malformed") || message.contains("not a database") }
+
+    /// 打开图库并逐页检查。损坏时换上最近一份完好的备份; 坏文件改名保留, 从不删除。
     static func open(in support: URL) throws -> (catalog: Catalog, note: String?) {
         let db = support.appending(path: "Library.db"), fm = FileManager.default
         let mark = support.appending(path: marker)
@@ -45,24 +60,47 @@ enum LibraryBackup {
             try? fm.removeItem(at: mark)
             let from = folder(in: support).appending(path: name)
             if fm.fileExists(atPath: from.path) {
+                guard let good = intactCopy(of: from, in: support) else {
+                    return (try Catalog(url: db), "所选备份已损坏, 没有恢复。当前图库保持不变。")
+                }
                 let old = try setAside(db, "恢复前")
-                try fm.copyItem(at: from, to: db)
+                try fm.moveItem(at: good, to: db)
                 return (try Catalog(url: db), "图库已恢复到所选备份。恢复前的图库保留为「\(old)」。")
             }
         }
-        do { return (try Catalog(url: db), nil) } catch {
-            let reason = error.localizedDescription
-            guard reason.contains("malformed") || reason.contains("not a database") else { throw error }
+        // 损坏常常只在某一页, 打开时不报错, 用到那一页才出错, 所以必须主动检查
+        var partial: Catalog?
+        do {
+            let c = try Catalog(url: db)
+            guard let why = c.damage() else { return (c, nil) }
+            NSLog("图库数据库损坏: %@", why)
+            partial = c
+        } catch { guard isDamage(error.localizedDescription) else { throw error } }
+
+        for b in list(in: support) {
+            guard let good = intactCopy(of: b, in: support) else { continue }
+            partial = nil // 先关闭再改名
             let old = try setAside(db, "损坏")
-            for b in list(in: support) {
-                try fm.copyItem(at: b, to: db)
-                if let c = try? Catalog(url: db) {
-                    return (c, "图库数据库已损坏, 已自动恢复到 \(date(of: b)?.formatted() ?? "最近") 的备份。损坏的文件保留为「\(old)」。")
-                }
-                _ = try setAside(db, "损坏")
-            }
-            return (try Catalog(url: db), "图库数据库已损坏, 且没有可用备份, 已新建空图库。照片原文件不受影响, 可重新导入。损坏的文件保留为「\(old)」。")
+            try fm.moveItem(at: good, to: db)
+            return (try Catalog(url: db), "图库数据库已损坏, 已自动恢复到 \(date(of: b)?.formatted() ?? "最近") 的备份, 之后的改动不在其中。损坏的文件保留为「\(old)」。")
         }
+        // 没有完好的备份: 还能打开就继续用, 总比空图库好
+        if let partial { return (partial, "图库数据库有部分损坏, 也没有完好的备份可以换上。应用会继续使用现有图库, 但部分照片的编辑或标记可能读不出来。请尽快导出需要的照片。") }
+        let old = try setAside(db, "损坏")
+        return (try Catalog(url: db), "图库数据库已损坏, 且没有可用备份, 已新建空图库。照片原文件不受影响, 可重新导入。损坏的文件保留为「\(old)」。")
+    }
+
+    /// 复制一份备份并确认完好。检查在副本上做, 备份文件本身不会被改动
+    private static func intactCopy(of b: URL, in support: URL) -> URL? {
+        let fm = FileManager.default, to = support.appending(path: "Library-checking.db")
+        func clear() { for tail in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: to.path + tail) } }
+        clear()
+        do {
+            try fm.copyItem(at: b, to: to)
+            // 检查结束即关闭连接, 日志随之并回主文件
+            guard try Catalog(url: to).damage() == nil else { clear(); return nil }
+            return to
+        } catch { clear(); return nil }
     }
 
     private static func setAside(_ db: URL, _ why: String) throws -> String {

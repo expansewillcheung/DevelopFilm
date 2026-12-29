@@ -249,6 +249,8 @@ struct PhotoGrid: NSViewRepresentable {
             if !s.albums.isEmpty { album.addItem(.separator()) }
             add("新建相簿…", "plus", to: album) { [weak self] in self?.newAlbum() }
             if case .album = s.filter.scope { add("从相簿移除", "rectangle.stack.badge.minus") { s.removeFromAlbum() } }
+            if case .person = s.filter.scope { add("不是此人, 移出", "person.crop.circle.badge.minus") { s.removeFromPerson() } }
+            add("更正人脸…", "person.crop.circle.badge.questionmark") { s.correctFaces() }
             menu.addItem(.separator())
             add("自动调整", "wand.and.stars") { s.autoAdjust(beauty: false) }
             add("自动美颜", "face.smiling") { s.autoAdjust(beauty: true) }

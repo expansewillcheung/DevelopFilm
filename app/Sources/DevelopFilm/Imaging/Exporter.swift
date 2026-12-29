@@ -58,6 +58,18 @@ final class Exporter: Sendable {
         return failures
     }
 
+    /// 超过 GPU 上限、只能缩小导出的张数
+    static func oversized(_ ids: [Int64], _ o: ExportOptions) async -> Int {
+        guard o.format != .original, (o.longEdge ?? .max) > ImageSupport.maxEdge else { return 0 }
+        var n = 0
+        for id in ids {
+            guard let c = await LibraryStore.shared.cell(id), max(c.width, c.height) > ImageSupport.maxEdge, let e = try? await Catalog.shared.edit(for: id) else { continue }
+            let out = Geometry(source: CGSize(width: c.width, height: c.height), crop: e.crop).output
+            if max(out.width, out.height) > CGFloat(ImageSupport.maxEdge) { n += 1 }
+        }
+        return n
+    }
+
     private func export(_ d: AssetDetail, _ o: ExportOptions, _ folder: URL) async throws {
         let stem = d.url.deletingPathExtension().lastPathComponent + o.suffix.replacing("/", with: "-")
         let ext = o.format == .original ? d.url.pathExtension : o.format.ext
@@ -99,7 +111,7 @@ final class Exporter: Sendable {
         }
     }
 
-    private static func metadata(_ url: URL, _ o: ExportOptions) -> [AnyHashable: Any] {
+    static func metadata(_ url: URL, _ o: ExportOptions) -> [AnyHashable: Any] {
         guard o.keepMetadata, let s = CGImageSourceCreateWithURL(url as CFURL, nil),
               let p = CGImageSourceCopyPropertiesAtIndex(s, CGImageSourceGetPrimaryImageIndex(s), nil) as? [String: Any] else { return [:] }
         var out: [String: Any] = [kCGImagePropertyOrientation as String: 1]
@@ -115,7 +127,14 @@ final class Exporter: Sendable {
             tiff[kCGImagePropertyTIFFSoftware as String] = "DevelopFilm"
             out[kCGImagePropertyTIFFDictionary as String] = tiff
         }
-        if let iptc = p[kCGImagePropertyIPTCDictionary as String] { out[kCGImagePropertyIPTCDictionary as String] = iptc }
+        if var iptc = p[kCGImagePropertyIPTCDictionary as String] as? [String: Any] {
+            // 地点不只在 GPS 里: 不少相机与看图软件会把城市、街道写进 IPTC
+            if !o.keepLocation {
+                for k in [kCGImagePropertyIPTCCity, kCGImagePropertyIPTCSubLocation, kCGImagePropertyIPTCProvinceState, kCGImagePropertyIPTCCountryPrimaryLocationCode,
+                          kCGImagePropertyIPTCCountryPrimaryLocationName, kCGImagePropertyIPTCContentLocationCode, kCGImagePropertyIPTCContentLocationName, kCGImagePropertyIPTCExtLocationCreated, kCGImagePropertyIPTCExtLocationShown] { iptc[k as String] = nil }
+            }
+            out[kCGImagePropertyIPTCDictionary as String] = iptc
+        }
         if o.keepLocation, let gps = p[kCGImagePropertyGPSDictionary as String] { out[kCGImagePropertyGPSDictionary as String] = gps }
         return out
     }

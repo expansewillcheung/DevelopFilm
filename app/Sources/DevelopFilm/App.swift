@@ -42,6 +42,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             MainActor.assumeIsolated { LibraryStore.shared.handleKey(event) } ? nil : event
         }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in await AnalysisQueue.shared.retryUnreachable() }
+        }
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
         source.setEventHandler {
             RawDecoder.shared.trimCaches()
@@ -52,10 +55,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pressure = source
         Task { @MainActor in
             await LibraryStore.shared.reload()
-            if let n = Catalog.openNote { LibraryStore.shared.inform("图库已恢复", n) }
+            if let n = Catalog.openNote { LibraryStore.shared.inform("图库数据库", n) }
             if UITour.isRequested { UITour.start(); return }
+            await AnalysisQueue.shared.retryUnreachable()
             AnalysisQueue.shared.start()
-            await LibraryBackup.daily()
+            await LibraryBackup.keepDaily()
         }
     }
 
@@ -149,6 +153,8 @@ struct LibraryCommands: Commands {
             Divider()
             Button("接受全部 AI 建议", systemImage: "sparkles") { store.acceptSuggestions() }
                 .keyboardShortcut("y", modifiers: [.command, .shift])
+            Button("更正人脸…", systemImage: "person.crop.circle.badge.questionmark") { store.correctFaces() }
+                .disabled(!hasTarget)
             Divider()
             Button("移到废纸篓", systemImage: "trash") { store.trash() }
                 .keyboardShortcut(.delete)

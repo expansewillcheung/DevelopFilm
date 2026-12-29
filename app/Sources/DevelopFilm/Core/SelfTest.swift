@@ -16,6 +16,8 @@ enum SelfTest {
             try await t.fields(source)
             try await t.tiles()
             try await t.sharpness()
+            try await t.library()
+            try await t.huge()
             try await t.timings()
         } catch {
             t.check(false, "运行中断: \(error.localizedDescription)")
@@ -258,6 +260,112 @@ enum SelfTest {
             let all = [CGRect(x: 0, y: 0, width: 1, height: 1)]
             let a = await r.sharpness(of: sharp, regions: all)[0], b = await r.sharpness(of: soft, regions: all)[0]
             check(a > 0.7 && b < 0.3, String(format: "清晰 %.2f, 模糊 %.2f", a, b))
+        }
+
+        /// 图库文件层面的处理, 全部在临时目录里进行
+        func library() async throws {
+            print("\n图库与文件")
+            let fm = FileManager.default, dir = URL.temporaryDirectory.appending(path: "df-selftest-\(UUID().uuidString)")
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: dir) }
+
+            // 数据库中间某一页写坏: 打开时不会报错, 必须主动查出来
+            let db = dir.appending(path: "Library.db")
+            func damage() async throws {
+                try await Task.sleep(for: .milliseconds(300)) // 变更通知会短暂持有图库, 等它关闭
+                for tail in ["-wal", "-shm"] { try? fm.removeItem(atPath: db.path + tail) }
+                var d = try Data(contentsOf: db)
+                let page = d.count / 4096 / 2
+                d.replaceSubrange(page * 4096..<(page + 1) * 4096, with: Data(repeating: 0x5a, count: 4096))
+                try d.write(to: db)
+            }
+            do {
+                let (c, note) = try LibraryBackup.open(in: dir)
+                _ = try await c.importItems((0..<3000).map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] })
+                try await c.compact()
+                check(note == nil, "完好的图库不误报")
+            }
+            try await damage()
+            do {
+                let (c, note) = try LibraryBackup.open(in: dir)
+                let works = (try? await c.detail(1)) != nil
+                check(note?.contains("没有完好的备份") == true && works, "部分损坏且无备份: 继续使用并提示, 不换成空图库")
+            }
+            try await Task.sleep(for: .milliseconds(300))
+            for tail in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: db.path + tail) }
+            do {
+                let (c, _) = try LibraryBackup.open(in: dir)
+                _ = try await c.importItems((0..<3000).map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] })
+                try await c.compact()
+                try await LibraryBackup.make(c, in: dir)
+                // 更新的一份备份是坏的, 应跳过它
+                try Data(repeating: 0x5a, count: 8192).write(to: LibraryBackup.folder(in: dir).appending(path: "Library-29990101-000000.db"))
+            }
+            try await damage()
+            do {
+                let (c, note) = try LibraryBackup.open(in: dir)
+                let n = try await c.counts().all
+                check(n == 3000 && note?.contains("已自动恢复") == true, "中间页损坏: 恢复到完好的备份, \(n) 张")
+            }
+
+            // 找回照片
+            func lost(_ id: Int64, _ path: String, mtime: Double = 100, taken: Double = 100) -> Catalog.Located {
+                Catalog.Located(id: id, path: path, name: "A.ARW", size: 9, mtime: mtime, taken: taken)
+            }
+            func at(_ path: String, mtime: Double = 100, taken: Double? = 100) -> Catalog.Candidate { .init(path: path, mtime: mtime, taken: taken) }
+            func pair(_ m: [Catalog.Located], _ c: [Catalog.Candidate]) -> ([Int64: String], Int) {
+                let r = Catalog.match(m, ["9/a.arw": c])
+                return (Dictionary(uniqueKeysWithValues: r.moves), r.unsure)
+            }
+            check(pair([lost(1, "/old/d1/A.ARW"), lost(2, "/old/d2/A.ARW")], [at("/new/d2/A.ARW"), at("/new/d1/A.ARW")]) == ([1: "/new/d1/A.ARW", 2: "/new/d2/A.ARW"], 0), "同名同大小: 按文件夹各归各位")
+            check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW", mtime: 5, taken: 5), at("/n/y/A.ARW")]) == ([1: "/n/y/A.ARW"], 0), "同名同大小: 按拍摄时间区分")
+            check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW", mtime: 5, taken: 5)]) == ([:], 1), "拍摄时间不符的不认领")
+            check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW"), at("/n/y/A.ARW")]) == ([:], 1), "分不出时不猜")
+            check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW", mtime: 5, taken: nil)]) == ([1: "/n/x/A.ARW"], 0), "唯一且无拍摄时间的照片仍可找回")
+
+            // 关闭「保留拍摄地点」
+            let photo = dir.appending(path: "place.jpg")
+            guard let bitmap = ImageSupport.bitmap(8, 8, ImageSupport.sRGB)?.makeImage(), let to = CGImageDestinationCreateWithURL(photo as CFURL, "public.jpeg" as CFString, 1, nil) else { return check(false, "无法生成测试图") }
+            CGImageDestinationAddImage(to, bitmap, [kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCCity: "某市", kCGImagePropertyIPTCSubLocation: "某街", kCGImagePropertyIPTCCountryPrimaryLocationName: "某国", kCGImagePropertyIPTCHeadline: "标题"],
+                                                     kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 1.0, kCGImagePropertyGPSLatitudeRef: "N"]] as CFDictionary)
+            CGImageDestinationFinalize(to)
+            func text(_ keep: Bool) -> String {
+                var o = ExportOptions()
+                o.keepLocation = keep
+                return "\(Exporter.metadata(photo, o))"
+            }
+            func has(_ s: String, _ keys: [CFString]) -> [Bool] { keys.map { s.contains($0 as String) } }
+            let keys = [kCGImagePropertyIPTCCity, kCGImagePropertyIPTCSubLocation, kCGImagePropertyIPTCCountryPrimaryLocationName, kCGImagePropertyGPSDictionary]
+            check(has(text(false), keys) == [false, false, false, false] && has(text(false), [kCGImagePropertyIPTCHeadline]) == [true], "不保留地点: 城市、街道、国家与 GPS 都去掉, 标题保留")
+            check(has(text(true), keys) == [true, true, true, true], "保留地点时原样写出")
+        }
+
+        /// 边长超过 GPU 纹理上限的全景图
+        func huge() async throws {
+            print("\n超大图片")
+            let (w, h) = (20000, 1000)
+            let url = URL.temporaryDirectory.appending(path: "df-huge-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: url) }
+            guard let c = ImageSupport.bitmap(w, h, ImageSupport.sRGB) else { return check(false, "无法生成测试图") }
+            for (i, v) in [0.2, 0.4, 0.6, 0.8].enumerated() {
+                c.setFillColor(red: v, green: v, blue: v, alpha: 1)
+                c.fill(CGRect(x: i * w / 4, y: 0, width: w / 4, height: h))
+            }
+            guard let image = c.makeImage(), let to = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else { return check(false, "无法生成测试图") }
+            CGImageDestinationAddImage(to, image, nil)
+            CGImageDestinationFinalize(to)
+            let s = try await RawDecoder.shared.source(id: -1, path: url.path, edit: .neutral, maxPixel: nil)
+            check(s.fullSize == CGSize(width: w, height: h) && s.texture.width > 16000 && s.texture.width <= ImageSupport.maxEdge, "\(w)×\(h) 解码为 \(s.texture.width)×\(s.texture.height)")
+            let full = try await r.renderFull(s, edit: .neutral, longEdge: nil) { _ in }
+            let (fw, fh) = (Int(full.extent.width), Int(full.extent.height))
+            check(fw == ImageSupport.maxEdge && abs(fh - fw * h / w) <= 1, "导出尺寸 \(fw)×\(fh)")
+            var row = [Float](repeating: 0, count: fw * 4)
+            var worst: Float = 0
+            for y in [0, fh / 2, fh - 1] {
+                r.ciContext.render(full, toBitmap: &row, rowBytes: fw * 16, bounds: CGRect(x: 0, y: y, width: fw, height: 1), format: .RGBAf, colorSpace: ImageSupport.sRGB)
+                for (x, v) in [(0, 0.2), (fw / 8, 0.2), (fw * 3 / 8, 0.4), (fw * 5 / 8, 0.6), (fw - 1, 0.8)] as [(Int, Float)] { worst = max(worst, abs(row[x * 4] - v) * 255) }
+            }
+            check(worst < 2, String(format: "四角与各分区颜色正确, 最大 %.2f/255", worst))
         }
 
         func timings() async throws {

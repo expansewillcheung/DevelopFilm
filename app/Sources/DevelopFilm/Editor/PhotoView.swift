@@ -15,7 +15,8 @@ struct PhotoView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { Color(nsColor: .underPageBackgroundColor).ignoresSafeArea() }
-        .inspector(isPresented: Binding { store.isEditing } set: { store.isEditing = $0 }) {
+        // 只接受面板被收起: 展开动画没结束就退出编辑时, 面板会回写「已展开」, 又进入编辑
+        .inspector(isPresented: Binding { store.isEditing } set: { if !$0 { store.isEditing = false } }) {
             if let session { InspectorView(session: session).inspectorColumnWidth(min: 280, ideal: 310, max: 380) }
         }
         .navigationTitle(session?.detail?.name ?? "")

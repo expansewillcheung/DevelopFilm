@@ -34,6 +34,20 @@ enum ImageSupport {
     static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
 
+    /// GPU 纹理边长上限
+    static let maxEdge = 16384
+
+    /// 超过上限的图缩到能放进一张纹理; 其余原样返回
+    static func fit(_ im: CIImage) -> CIImage {
+        let long = max(im.extent.width, im.extent.height)
+        guard long > CGFloat(maxEdge) else { return im }
+        let k = CGFloat(maxEdge - 2) / long
+        // 先向外延伸边缘再缩小: 否则最外一圈会混进画面外的透明像素, 略微变暗或变亮
+        let small = im.clampedToExtent().applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: k, kCIInputAspectRatioKey: 1])
+        let e = im.extent.applying(CGAffineTransform(scaleX: k, y: k))
+        return small.cropped(to: CGRect(x: e.minX.rounded(.up), y: e.minY.rounded(.up), width: max(1, e.width.rounded(.down)), height: max(1, e.height.rounded(.down))))
+    }
+
     static func isRaw(_ url: URL) -> Bool {
         UTType(filenameExtension: url.pathExtension.lowercased())?.conforms(to: .rawImage) ?? false
     }
@@ -105,7 +119,7 @@ enum ImageSupport {
     static func texture(from image: CIImage, format: MTLPixelFormat = .rgba16Float, colorSpace: CGColorSpace? = nil) async throws -> MTLTexture {
         let r = Renderer.shared
         let e = image.extent.integral
-        guard e.width >= 1, e.height >= 1, e.width <= 16384, e.height <= 16384 else { throw CatalogError(message: "图像尺寸无效或超过 16384 像素") }
+        guard e.width >= 1, e.height >= 1, Int(max(e.width, e.height)) <= maxEdge else { throw CatalogError(message: "图像尺寸无效或超过 \(maxEdge) 像素") }
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: Int(e.width), height: Int(e.height), mipmapped: false)
         d.storageMode = .private
         d.usage = [.shaderRead, .shaderWrite, .renderTarget]

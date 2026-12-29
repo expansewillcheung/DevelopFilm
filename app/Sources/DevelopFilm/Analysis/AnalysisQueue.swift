@@ -19,6 +19,11 @@ import Vision
         Task(priority: .utility) { await loop() }
     }
 
+    /// 硬盘接上后, 之前读不到的照片自动补分析
+    func retryUnreachable() async {
+        if let n = try? await Catalog.shared.requeueReachable(), n > 0 { start() }
+    }
+
     private func loop() async {
         var worked = false
         repeat {
@@ -71,7 +76,7 @@ import Vision
     private nonisolated static func process(_ p: Catalog.Pending) async -> Bool {
         let url = URL(fileURLWithPath: p.path)
         // 上两次都在分析这张时退出, 多半是它让系统框架崩溃
-        guard CrashGuard.shared.enter(p.id) else { return (try? await Catalog.shared.skipAnalysis(p.id)) != nil }
+        guard CrashGuard.shared.enter(p.id) else { return (try? await Catalog.shared.skipAnalysis(p.id, missing: false)) != nil }
         defer { CrashGuard.shared.leave(p.id) }
         do {
             var made = ImageSupport.thumbnail(url, pixel: 1600, embedded: p.raw)
@@ -81,7 +86,9 @@ import Vision
             try await Catalog.shared.saveAnalysis(await PhotoAnalyzer.analyze(image, id: p.id))
             return true
         } catch {
-            return (try? await Catalog.shared.skipAnalysis(p.id)) != nil
+            // 硬盘没接或文件被移走不等于照片不好, 以后再试
+            let missing = !FileManager.default.isReadableFile(atPath: p.path)
+            return (try? await Catalog.shared.skipAnalysis(p.id, missing: missing)) != nil
         }
     }
 }

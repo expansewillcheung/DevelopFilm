@@ -20,6 +20,7 @@ struct RootView: View {
             return true
         } isTargeted: { isDropTarget = $0 && store.draggedIDs.isEmpty }
         .sheet(isPresented: $store.showImport) { ImportSheet() }
+        .sheet(item: $store.faceTarget) { FacesSheet(assetID: $0.id) }
         .sheet(isPresented: $store.showExport) { ExportSheet(ids: store.targets) }
         .alert(store.errorTitle, isPresented: Binding { store.errorMessage != nil } set: { if !$0 { store.errorMessage = nil } }) {
             Button("好") {}

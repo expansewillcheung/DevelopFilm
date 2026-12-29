@@ -77,7 +77,18 @@ final class LibraryStore {
         didSet { UserDefaults.standard.set(autoAdvance, forKey: "autoAdvance") }
     }
 
-    @ObservationIgnored let undoManager = UndoManager()
+    /// 每次操作自成一步。系统默认按「事件」分组, 应用在后台或操作异步完成时, 前后两步会并成一步
+    @ObservationIgnored let undoManager = {
+        let m = UndoManager()
+        m.groupsByEvent = false
+        return m
+    }()
+    private func undoStep(_ name: String, _ back: @escaping @MainActor (LibraryStore) -> Void) {
+        undoManager.beginUndoGrouping()
+        undoManager.registerUndo(withTarget: self) { store in MainActor.assumeIsolated { back(store) } }
+        undoManager.setActionName(name)
+        undoManager.endUndoGrouping()
+    }
     /// 正从网格拖出的照片; 侧栏相簿据此接收, 主窗口据此忽略自己拖出的文件
     @ObservationIgnored var draggedIDs: [Int64] = []
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
@@ -265,10 +276,7 @@ final class LibraryStore {
 
     private func registerUndo(_ name: String, restoring old: [(Int64, Marks)]) {
         guard !old.isEmpty else { return }
-        undoManager.registerUndo(withTarget: self) { store in
-            MainActor.assumeIsolated { store.restore(old, name: name) }
-        }
-        undoManager.setActionName(name)
+        undoStep(name) { $0.restore(old, name: name) }
     }
 
     private func restore(_ marks: [(Int64, Marks)], name: String) {
@@ -312,8 +320,7 @@ final class LibraryStore {
     }
 
     private func setTrashed(_ ids: [Int64], _ value: Bool) {
-        undoManager.registerUndo(withTarget: self) { store in MainActor.assumeIsolated { store.setTrashed(ids, !value) } }
-        undoManager.setActionName(value ? "移到废纸篓" : "恢复")
+        undoStep(value ? "移到废纸篓" : "恢复") { $0.setTrashed(ids, !value) }
         perform { try await Catalog.shared.mark(ids, trashed: value) }
     }
 
@@ -370,6 +377,22 @@ final class LibraryStore {
         perform { try await Catalog.shared.remove(ids, fromAlbum: id) }
     }
 
+    /// 「更正人脸」正在处理的照片
+    struct FaceTarget: Identifiable { let id: Int64 }
+    var faceTarget: FaceTarget?
+    func correctFaces() { if let id = openAsset ?? focused ?? targets.first { faceTarget = FaceTarget(id: id) } }
+
+    /// 所选照片里没有此人: 移出, 之后自动分组不会再放回来
+    func removeFromPerson() {
+        guard case .person(let id) = filter.scope else { return }
+        let ids = targets
+        guard !ids.isEmpty else { return }
+        perform {
+            let faces = try await Catalog.shared.removeFaces(of: id, in: ids)
+            self.undoStep("移出人物") { $0.perform { try await Catalog.shared.assignFaces(faces, person: id) } }
+        }
+    }
+
     // MARK: 编辑同步与批处理
 
     func copyEdit() {
@@ -412,6 +435,7 @@ final class LibraryStore {
         batch = (0, ids.count, title)
         batchTask = Task {
             var (old, failed) = ([(Int64, Edit)](), 0)
+            await EditSession.waitForSaves()
             for (n, id) in ids.enumerated() {
                 if Task.isCancelled { break }
                 do {
@@ -431,20 +455,23 @@ final class LibraryStore {
     }
     func cancelBatch() { batchTask?.cancel() }
 
-    private func registerEditUndo(_ name: String, _ edits: [(Int64, Edit)]) {
-        undoManager.registerUndo(withTarget: self) { store in
-            MainActor.assumeIsolated { store.restoreEdits(name, edits) }
-        }
-        undoManager.setActionName(name)
+    func registerEditUndo(_ name: String, _ edits: [(Int64, Edit)]) {
+        undoStep(name) { $0.restoreEdits(name, edits) }
     }
     private func restoreEdits(_ name: String, _ edits: [(Int64, Edit)]) {
         // 撤销闭包必须同步登记重做; 当前值异步读出后填进这个盒子
         final class Box { var edits: [(Int64, Edit)] = [] }
         let box = Box()
-        undoManager.registerUndo(withTarget: self) { store in MainActor.assumeIsolated { store.restoreEdits(name, box.edits) } }
-        undoManager.setActionName(name)
+        undoStep(name) { $0.restoreEdits(name, box.edits) }
         perform {
+            await EditSession.waitForSaves()
             for (id, e) in edits {
+                // 正打开的照片由会话改, 画面立即更新, 也不会被会话里的旧编辑覆盖回来
+                if let s = EditSession.current, s.assetID == id, s.isLoaded {
+                    box.edits.append((id, s.edit))
+                    s.replace(e)
+                    continue
+                }
                 let now = try await Catalog.shared.edit(for: id)
                 box.edits.append((id, now))
                 try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
@@ -490,11 +517,13 @@ final class LibraryStore {
     func findMissing() {
         let p = NSOpenPanel()
         (p.canChooseDirectories, p.canChooseFiles, p.prompt) = (true, false, "查找")
-        p.message = "选择照片现在所在的文件夹 (含子文件夹), 会按文件名与大小找回, 编辑与评分保持不变。"
+        p.message = "选择照片现在所在的文件夹 (含子文件夹), 会按文件名、大小与拍摄时间找回, 编辑与评分保持不变。"
         guard p.runModal() == .OK, let u = p.url else { return }
         perform {
             let r = try await Catalog.shared.relocateMissing(in: u)
-            self.inform("查找完成", r.found + r.missing == 0 ? "没有丢失的照片。" : "找回 \(r.found) 张, 仍缺少 \(r.missing) 张。")
+            let unsure = r.unsure > 0 ? "\n\n其中 \(r.unsure) 张有同名文件, 但无法确定是不是同一张, 没有改动。可以选择更具体的文件夹再试。" : ""
+            self.inform("查找完成", r.found + r.missing == 0 ? "没有丢失的照片。" : "找回 \(r.found) 张, 仍缺少 \(r.missing) 张。" + unsure)
+            AnalysisQueue.shared.start() // 之前读不到的照片补分析
         }
     }
 

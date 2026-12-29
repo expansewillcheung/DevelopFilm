@@ -16,7 +16,6 @@ source "$HOME/.cargo/env"
 # 2. 取代码
 git clone https://github.com/expansewillcheung/DevelopFilm.git
 cd DevelopFilm
-git checkout claude/gallant-faraday-i0xvlx
 
 # 3. 编译并启动
 scripts/build.sh --run
@@ -25,6 +24,8 @@ scripts/build.sh --run
 产物是 `build/DevelopFilm.app`，可以拖进「应用程序」。`scripts/build.sh --test` 会在编译后运行自检：用 GPU 结果对照 CPU 参考实现，并打印各阶段耗时。
 
 想在 Xcode 里调试：先运行一次 `scripts/build.sh`，再打开 `app/Package.swift`。着色器由脚本编译，改了 `.metal` 要重新运行脚本。
+
+`scripts/dmg.sh` 会编译并生成安装包 `build/DevelopFilm-<版本>.dmg`。
 
 应用只有本机临时签名。发给别人使用需要 Developer ID：`SIGN_IDENTITY="Developer ID Application: …" scripts/build.sh`，然后公证。
 
@@ -49,10 +50,10 @@ scripts/build.sh --run
 
 ## 尚未在真机验证
 
-自动检查跑在没有神经引擎的虚拟 Mac 上，以下部分只能在真机确认：
+自动检查跑在没有神经引擎的虚拟 Mac 上，以下部分需要在真机确认：
 
-- Apple RAW 9 解码（虚拟机上自动回退到 RAW 7/8）；首次使用某机型可能需要联网下载系统资源
-- Vision 人脸关键点、镜头污渍检测（虚拟机上使用旧版人脸检测后备）
+- Apple RAW 9 解码：已在 M4 上用佳能 CR2 与尼康 NEF 各一张确认可用，其他机型未试；首次使用某机型可能需要联网下载系统资源
+- Vision 人脸关键点、镜头污渍检测：在 M4 上可以运行，准确度未核对
 - 闭眼、视线判断的阈值是估值，可能需要按实际照片调整
 
 ## 可选：人脸识别模型

@@ -60,7 +60,7 @@ private struct AISettings: View {
                                 AnalysisQueue.shared.start()
                             }
                         }
-                    } message: { Text("手动标记、评分与编辑不受影响。照片较多时需要一段时间。") }
+                    } message: { Text("手动标记、评分、编辑与人物姓名不受影响。照片较多时需要一段时间。") }
                 Button("重新分组人物") { store.perform { try await Catalog.shared.recluster() } }
             }
             Text("所有分析都在这台 Mac 上完成, 照片不会上传。").font(.callout).foregroundStyle(.secondary)

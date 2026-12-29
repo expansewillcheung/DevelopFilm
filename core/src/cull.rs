@@ -91,6 +91,13 @@ pub struct Verdict {
     pub issues: u32,
 }
 
+/// 两个矩形 (x, y, 宽, 高) 的交并比
+pub fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    let side = |i: usize| ((a[i] + a[i + 2]).min(b[i] + b[i + 2]) - a[i].max(b[i])).max(0.0);
+    let both = side(0) * side(1);
+    both / (a[2] * a[3] + b[2] * b[3] - both).max(1e-9)
+}
+
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;

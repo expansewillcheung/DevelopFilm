@@ -84,6 +84,20 @@ final class Importer: Sendable {
         return f
     }()
 
+    /// 文件内记录的拍摄时间, 没有则为 nil
+    static func captureDate(_ u: URL) -> Date? {
+        guard let s = CGImageSourceCreateWithURL(u as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let p = CGImageSourceCopyPropertiesAtIndex(s, CGImageSourceGetPrimaryImageIndex(s), nil) as? [CFString: Any] else { return nil }
+        return captureDate(p[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:])
+    }
+    private static func captureDate(_ exif: [CFString: Any]) -> Date? {
+        guard let d = exif[kCGImagePropertyExifDateTimeOriginal] as? String else { return nil }
+        let taken = (exif[kCGImagePropertyExifOffsetTimeOriginal] as? String).flatMap { exifDateZone.date(from: d + $0) } ?? exifDate.date(from: d)
+        // 亚秒对连拍归组很关键
+        guard let sub = exif[kCGImagePropertyExifSubsecTimeOriginal] as? String, let f = Double("0." + sub.trimmingCharacters(in: .whitespaces)) else { return taken }
+        return taken?.addingTimeInterval(f)
+    }
+
     private static func read(_ source: URL, mode: Mode) throws -> [String: Any] {
         guard let s = CGImageSourceCreateWithURL(source as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let p = CGImageSourceCopyPropertiesAtIndex(s, CGImageSourceGetPrimaryImageIndex(s), nil) as? [CFString: Any] else { throw CatalogError(message: "文件损坏或格式不受支持") }
@@ -92,13 +106,7 @@ final class Importer: Sendable {
         let aux = p[kCGImagePropertyExifAuxDictionary] as? [CFString: Any] ?? [:]
         let attr = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .creationDateKey])
 
-        var taken: Date?
-        if let d = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
-            taken = (exif[kCGImagePropertyExifOffsetTimeOriginal] as? String).flatMap { exifDateZone.date(from: d + $0) } ?? exifDate.date(from: d)
-            // 亚秒对连拍归组很关键
-            if let sub = exif[kCGImagePropertyExifSubsecTimeOriginal] as? String, let f = Double("0." + sub.trimmingCharacters(in: .whitespaces)) { taken = taken?.addingTimeInterval(f) }
-        }
-        let date = taken ?? attr.creationDate ?? attr.contentModificationDate ?? .now
+        let date = captureDate(exif) ?? attr.creationDate ?? attr.contentModificationDate ?? .now
         let url = mode == .copy ? try copy(source, date: date) : source
 
         var (w, h) = (p[kCGImagePropertyPixelWidth] as? Int ?? 0, p[kCGImagePropertyPixelHeight] as? Int ?? 0)

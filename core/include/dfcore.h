@@ -49,7 +49,7 @@ void df_film_free(DFFilm *_Nullable film);
 char *_Nullable df_analyze(const float *_Nonnull rgba, uint32_t w, uint32_t h, const char *_Nonnull context);
 char *_Nullable df_match(const float *_Nonnull rgba, uint32_t w, uint32_t h, const float *_Nonnull ref, uint32_t rw, uint32_t rh);
 void df_curve(const float *_Nullable points, uint32_t count, float *_Nonnull out, uint32_t n);
-float *_Nullable df_cube_parse(const char *_Nonnull text, uint32_t *_Nonnull size, char *_Nullable *_Nullable error);
+float *_Nullable df_cube_parse(const char *_Nonnull text, uint32_t *_Nonnull size, float *_Nonnull domain, char *_Nullable *_Nullable error);
 void df_floats_free(float *_Nullable p, uint64_t count);
 
 bool df_cache_prepare(const char *_Nonnull dir);

@@ -17,6 +17,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: Metal 工具链
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Rust 测试
+        run: cd core && cargo test --release --locked
       - name: 构建
         run: scripts/build.sh
       - name: 自检 (GPU 对照 CPU 参考实现)

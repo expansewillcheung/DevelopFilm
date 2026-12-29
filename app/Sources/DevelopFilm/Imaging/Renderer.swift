@@ -52,7 +52,7 @@ final class Renderer: @unchecked Sendable {
     private let encodeQueue = DispatchQueue(label: "DevelopFilm.render", qos: .userInteractive)
     private let main = Lane(limit: 2), small = Lane(limit: 1), export = Lane(limit: 1)
     private var films: [(key: FilmTables.Key, tables: FilmTables)] = []
-    private var luts: [String: (texture: MTLTexture, size: Int)] = [:]
+    private var luts: [String: LUT] = [:]
     private let noise, blank, neutralGuide: MTLTexture
     private let blankLUT: MTLTexture
     private static let log = Logger(subsystem: "DevelopFilm", category: "Renderer")
@@ -153,7 +153,7 @@ final class Renderer: @unchecked Sendable {
 
     func renderFull(_ source: RenderSource, edit: Edit, longEdge: CGFloat?, progress: @Sendable (Double) -> Void) async throws -> CIImage {
         let natural = Geometry(source: source.fullSize, crop: edit.crop).output
-        let scale = longEdge.map { min(1, $0 / max(natural.width, natural.height)) } ?? 1
+        let scale = min(1, min(longEdge ?? .infinity, CGFloat(ImageSupport.maxEdge)) / max(natural.width, natural.height))
         let W = max(1, Int((natural.width * scale).rounded())), H = max(1, Int((natural.height * scale).rounded()))
         let result = try device.workTexture(W, H, .rgba16Float)
         defer { encodeQueue.async { [self] in export.clear() } } // 导出块的中间纹理很大, 不常驻
@@ -472,6 +472,7 @@ final class Renderer: @unchecked Sendable {
         var lut = blankLUT
         if let look = edit.lut, look.amount > 0, let table = userLUT(look.name) {
             (lut, fu.lutSize, fu.lutAmount) = (table.texture, Float(table.size), look.amount / 100)
+            (fu.lutMin, fu.lutScale) = (SIMD4(table.lo, 0), SIMD4(1 / (table.hi - table.lo), 0))
         }
         try pass.run("finish", [scene, curves, lut, output], width: w, height: h) { $0.set(fu, 0) }
     }
@@ -593,7 +594,8 @@ final class Renderer: @unchecked Sendable {
 
     // MARK: - 用户 LUT
 
-    private static let lutDirectory = URL.applicationSupportDirectory.appending(path: "DevelopFilm/LUTs", directoryHint: .isDirectory)
+    private struct LUT { let texture: MTLTexture; let size: Int; let lo, hi: SIMD3<Float> }
+    private static let lutDirectory = Catalog.supportDirectory.appending(path: "LUTs", directoryHint: .isDirectory)
 
     static func loadUserLUTs() -> [String] {
         let files = (try? FileManager.default.contentsOfDirectory(at: lutDirectory, includingPropertiesForKeys: nil)) ?? []
@@ -613,23 +615,24 @@ final class Renderer: @unchecked Sendable {
         return name
     }
 
-    private static func parseCube(_ data: Data) throws -> (values: [Float], size: Int) {
+    private static func parseCube(_ data: Data) throws -> (values: [Float], size: Int, lo: SIMD3<Float>, hi: SIMD3<Float>) {
         var size: UInt32 = 0
+        var d = [Float](repeating: 0, count: 6)
         var message: UnsafeMutablePointer<CChar>?
-        guard let p = df_cube_parse(String(decoding: data, as: UTF8.self), &size, &message) else {
+        guard let p = df_cube_parse(String(decoding: data, as: UTF8.self), &size, &d, &message) else {
             defer { df_string_free(message) }
             throw RendererError.resource("LUT — " + (message.map { String(cString: $0) } ?? "格式无法识别"))
         }
         let count = Int(size) * Int(size) * Int(size) * 4
         defer { df_floats_free(p, UInt64(count)) }
-        return (Array(UnsafeBufferPointer(start: p, count: count)), Int(size))
+        return (Array(UnsafeBufferPointer(start: p, count: count)), Int(size), SIMD3(d[0], d[1], d[2]), SIMD3(d[3], d[4], d[5]))
     }
 
-    private func userLUT(_ name: String) -> (texture: MTLTexture, size: Int)? {
+    private func userLUT(_ name: String) -> LUT? {
         if let hit = luts[name] { return hit }
         do {
             let cube = try Self.parseCube(Data(contentsOf: Self.lutDirectory.appending(path: name + ".cube")))
-            let entry = (texture: try makeTable(device, cube.values, cube.size, cube.size, cube.size), size: cube.size)
+            let entry = LUT(texture: try makeTable(device, cube.values, cube.size, cube.size, cube.size), size: cube.size, lo: cube.lo, hi: cube.hi)
             luts[name] = entry
             return entry
         } catch {

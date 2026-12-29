@@ -160,3 +160,67 @@ private struct MergeSheet: View {
         .frame(width: 420, height: 480)
     }
 }
+
+/// 逐张指定照片里的每张脸是谁。改过的脸, 自动分组不会再动
+struct FacesSheet: View {
+    let assetID: Int64
+    @Environment(\.dismiss) private var dismiss
+    @State private var faces: [Face]?
+    @State private var naming: Face?
+    @State private var name = ""
+    private var store: LibraryStore { .shared }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let faces, !faces.isEmpty {
+                    List(faces) { f in row(f) }.scrollContentBackground(.hidden)
+                } else if faces != nil {
+                    ContentUnavailableView("没有识别到人脸", systemImage: "person.crop.circle.dashed", description: Text("AI 分析完成后, 识别到的人脸会列在这里。"))
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("更正人脸")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+        .frame(width: 420, height: 400)
+        .task { await load() }
+        .alert("新人物", isPresented: present($naming), presenting: naming) { f in
+            TextField("姓名", text: $name)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !n.isEmpty { assign(f, name: n) }
+            }
+        } message: { _ in Text("已有同名人物时会归到此人。") }
+    }
+
+    private func row(_ f: Face) -> some View {
+        HStack(spacing: 12) {
+            CroppedFace(id: assetID, rect: f.rect, side: 52).frame(width: 52, height: 52).clipShape(.circle).accessibilityHidden(true)
+            Text(f.name ?? (f.person == nil ? "未归类" : "未命名人物")).foregroundStyle(f.name == nil ? .secondary : .primary)
+            Spacer()
+            Menu("更改") {
+                ForEach(store.people.filter { $0.id != f.person }) { p in
+                    Button("\(p.name ?? "未命名人物") (\(p.count) 张)") { assign(f, person: p.id) }
+                }
+                Divider()
+                Button("新人物…", systemImage: "plus") { name = ""; naming = f }
+                Button("不属于任何人物", systemImage: "person.crop.circle.badge.minus") { assign(f) }.disabled(f.person == nil)
+            }
+            .fixedSize()
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func load() async { faces = (try? await Catalog.shared.detail(assetID))?.faces ?? [] }
+
+    private func assign(_ f: Face, person: Int64? = nil, name: String? = nil) {
+        store.perform {
+            try await Catalog.shared.assignFaces([f.id], person: person, name: name)
+            await load()
+        }
+    }
+}

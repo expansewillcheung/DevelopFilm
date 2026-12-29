@@ -117,7 +117,8 @@ struct AssetFilter: Encodable, Hashable, Sendable {
     }
 }
 
-struct Face: Decodable, Hashable, Sendable {
+struct Face: Decodable, Hashable, Identifiable, Sendable {
+    let id: Int64
     /// 原图 UV, 左上原点
     let rect: CGRect
     let quality: Float
@@ -127,9 +128,10 @@ struct Face: Decodable, Hashable, Sendable {
     let person: Int64?
     let name: String?
 
-    private enum Keys: String, CodingKey { case rect, quality, eyes, gaze, sharp, person, name }
+    private enum Keys: String, CodingKey { case id, rect, quality, eyes, gaze, sharp, person, name }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
+        id = try c.decode(Int64.self, forKey: .id)
         rect = CGRect(uv: try c.decode([Double].self, forKey: .rect))
         quality = try c.decode(Float.self, forKey: .quality)
         eyesOpen = try c.decode(Float.self, forKey: .eyes)
@@ -314,8 +316,8 @@ final class Catalog: @unchecked Sendable {
 
     func detail(_ id: Int64) async throws -> AssetDetail? { try await call(["op": "detail", "id": id]) }
     func counts() async throws -> LibraryCounts { try await call(["op": "counts", "pairs": AssetFilter.mergesPairs]) }
-    func people() async throws -> [Person] { try await call(["op": "people"]) }
-    func albums() async throws -> [Album] { try await call(["op": "albums"]) }
+    func people() async throws -> [Person] { try await call(["op": "people", "pairs": AssetFilter.mergesPairs]) }
+    func albums() async throws -> [Album] { try await call(["op": "albums", "pairs": AssetFilter.mergesPairs]) }
     func tags(limit: Int) async throws -> [TagCount] { try await call(["op": "tags", "limit": limit]) }
 
     func edit(for id: Int64) async throws -> Edit {
@@ -352,34 +354,80 @@ final class Catalog: @unchecked Sendable {
     func renamePerson(_ id: Int64, to name: String) async throws { try await run(["op": "rename_person", "id": id, "name": name]) }
     func mergePerson(_ from: Int64, into: Int64) async throws { try await run(["op": "merge_people", "from": from, "into": into]) }
 
+    /// 指定这些脸是谁; person 与 name 都为空 = 不属于任何人物。之后自动分组不会再改动它们
+    func assignFaces(_ faces: [Int64], person: Int64? = nil, name: String? = nil) async throws {
+        try await run(["op": "assign_faces", "faces": faces, "person": person as Any? ?? NSNull(), "name": name as Any? ?? NSNull()])
+    }
+    /// 返回移出的脸, 供撤销
+    func removeFaces(of person: Int64, in ids: [Int64]) async throws -> [Int64] {
+        let faces: [Int64] = try await call(["op": "remove_from_person", "id": person, "ids": ids])
+        notify()
+        return faces
+    }
+
     func judge(strictness: Float) async throws { try await run(["op": "judge", "strictness": Double(strictness)]) }
     func acceptSuggestions(_ ids: [Int64]) async throws { try await run(["op": "accept_suggestions", "ids": ids]) }
     func recluster() async throws { try await run(["op": "cluster", "threshold": Double(FaceEmbedder.shared.clusterThreshold)]) }
     func resetAnalysis() async throws { try await run(["op": "reset_analysis"]) }
     func backup(to url: URL) async throws { try await run(["op": "backup", "to": url.path(percentEncoded: false)], quiet: true) }
 
-    /// 原文件被移动或改了上级文件夹时, 在 folder 里按「文件名 + 大小」找回。返回找回数与仍然缺失数。
-    func relocateMissing(in folder: URL) async throws -> (found: Int, missing: Int) {
-        struct Item: Decodable, Sendable { let id: Int64; let path: String; let name: String; let size: Int }
-        let all: [Item] = try await call(["op": "paths"])
-        let moves = await Task.detached { () -> (missing: Int, items: [(Int64, URL)]) in
+    struct Located: Decodable, Sendable { let id: Int64; let path: String; let name: String; let size: Int; let mtime: Double; let taken: Double }
+    struct Candidate: Sendable { let path: String; let mtime: Double; let taken: Double? }
+
+    /// 为每张丢失的照片选出新位置。同名同大小的文件可能不止一个 (相机编号会循环, 未压缩 RAW 大小都一样):
+    /// 先看修改时间或拍摄时间, 再看文件夹名重合多少; 仍分不出时不猜, 留给用户。
+    static func match(_ missing: [Located], _ found: [String: [Candidate]]) -> (moves: [(Int64, String)], unsure: Int) {
+        func tail(_ a: String, _ b: String) -> Int {
+            zip(a.lowercased().split(separator: "/").reversed(), b.lowercased().split(separator: "/").reversed()).prefix { $0 == $1 }.count
+        }
+        var best: [String: [(id: Int64, score: Int)]] = [:]
+        var unsure = Set<Int64>()
+        for m in missing {
+            let all = found["\(m.size)/\(m.name.lowercased())"] ?? []
+            let sure = all.filter { abs($0.mtime - m.mtime) < 2 || $0.taken.map { abs($0 - m.taken) < 2 } == true }
+            // 时间都对不上: 只有唯一一个、且文件里没有相反的拍摄时间时才采用
+            let pool = !sure.isEmpty ? sure : all.count == 1 && all[0].taken == nil ? all : []
+            let scored = pool.map { ($0.path, tail($0.path, m.path)) }
+            guard let top = scored.map(\.1).max() else { if !all.isEmpty { unsure.insert(m.id) }; continue }
+            let first = scored.filter { $0.1 == top }
+            if first.count == 1 { best[first[0].0, default: []].append((m.id, top)) } else { unsure.insert(m.id) }
+        }
+        var moves: [(Int64, String)] = []
+        for (path, claims) in best {
+            // 两张照片争同一个文件时, 文件夹更吻合的得到它
+            let top = claims.map(\.score).max()!
+            let winners = claims.filter { $0.score == top }
+            if winners.count == 1 { moves.append((winners[0].id, path)) }
+            for c in claims where winners.count > 1 || c.id != winners[0].id { unsure.insert(c.id) }
+        }
+        return (moves, unsure.count)
+    }
+
+    /// 原文件被移动或改了上级文件夹时, 在 folder 里找回。返回找回数、仍然缺失数, 以及其中有相似文件但无法确定的张数。
+    func relocateMissing(in folder: URL) async throws -> (found: Int, missing: Int, unsure: Int) {
+        let all: [Located] = try await call(["op": "paths"])
+        let r = await Task.detached { () -> (missing: Int, moves: [(Int64, String)], unsure: Int) in
             let fm = FileManager.default
             let missing = all.filter { !fm.fileExists(atPath: $0.path) }
-            guard !missing.isEmpty else { return (0, []) }
-            let names = Set(missing.map { $0.name.lowercased() })
-            var seen: [String: URL] = [:]
-            let e = fm.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles, .skipsPackageDescendants])
+            guard !missing.isEmpty else { return (0, [], 0) }
+            let keys = Set(missing.map { "\($0.size)/\($0.name.lowercased())" }), names = Set(missing.map { $0.name.lowercased() })
+            let taken = Set(all.map(\.path)) // 已是图库里另一张照片的文件不能再认领
+            var found: [String: [Candidate]] = [:]
+            let e = fm.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles, .skipsPackageDescendants])
             while let u = e?.nextObject() as? URL {
                 let name = u.lastPathComponent.lowercased()
-                guard names.contains(name), let size = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize else { continue }
-                if seen["\(size)/\(name)"] == nil { seen["\(size)/\(name)"] = u.resolvingSymlinksInPath() }
+                guard names.contains(name), let v = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]), let size = v.fileSize, keys.contains("\(size)/\(name)") else { continue }
+                let path = u.resolvingSymlinksInPath().path(percentEncoded: false)
+                guard !taken.contains(path) else { continue }
+                found["\(size)/\(name)", default: []].append(Candidate(path: path, mtime: v.contentModificationDate?.timeIntervalSince1970 ?? 0, taken: Importer.captureDate(u)?.timeIntervalSince1970))
             }
-            return (missing.count, missing.compactMap { m in seen["\(m.size)/\(m.name.lowercased())"].map { (m.id, $0) } })
+            let m = Self.match(missing, found)
+            return (missing.count, m.moves, m.unsure)
         }.value
-        guard !moves.items.isEmpty else { return (0, moves.missing) }
-        let n: Int = try await call(["op": "relocate", "items": moves.items.map { ["id": $0.0, "path": $0.1.path(percentEncoded: false), "name": $0.1.lastPathComponent] }])
+        guard !r.moves.isEmpty else { return (0, r.missing, r.unsure) }
+        let n: Int = try await call(["op": "relocate", "items": r.moves.map { ["id": $0.0, "path": $0.1, "name": ($0.1 as NSString).lastPathComponent] as [String: Any] }])
         notify()
-        return (n, moves.missing - n)
+        return (n, r.missing - n, r.unsure)
     }
     func compact() async throws { try await run(["op": "compact"], quiet: true) }
 
@@ -418,7 +466,25 @@ final class Catalog: @unchecked Sendable {
         try await run(request.merging(["op": "save_analysis"]) { $1 }, quiet: true)
         notify(after: 1.5) // 后台分析逐张写入, 放慢界面刷新
     }
-    func skipAnalysis(_ id: Int64) async throws { try await run(["op": "skip_analysis", "id": id], quiet: true) }
+    /// missing: 原文件暂时读不到 (硬盘没接), 以后再试; 否则视为文件损坏
+    func skipAnalysis(_ id: Int64, missing: Bool) async throws { try await run(["op": "skip_analysis", "id": id, "missing": missing], quiet: true) }
+
+    /// 之前读不到、现在读得到的照片重新排队。返回张数
+    func requeueReachable() async throws -> Int {
+        let all: [Pending] = try await call(["op": "unreachable"])
+        guard !all.isEmpty else { return 0 }
+        let ids = await Task.detached { all.filter { FileManager.default.isReadableFile(atPath: $0.path) }.map(\.id) }.value
+        return ids.isEmpty ? 0 : try await call(["op": "requeue", "ids": ids])
+    }
+
+    /// 检查数据库文件是否完好, 只在打开图库时调用。返回问题描述
+    func damage() -> String? {
+        guard let p = df_catalog_call(handle, #"{"op":"check"}"#) else { return nil }
+        defer { df_string_free(p) }
+        guard let r = try? JSONDecoder().decode(Reply<String>.self, from: Data(bytes: p, count: strlen(p))) else { return nil }
+        // 磁盘忙等其他错误不算损坏
+        return r.ok ?? r.error.flatMap { LibraryBackup.isDamage($0) ? $0 : nil }
+    }
 
     // MARK: 管道
 

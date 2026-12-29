@@ -166,7 +166,7 @@ final class RawDecoder: @unchecked Sendable {
                 guard let f = CIRAWFilter(imageURL: url) else { throw last }
                 f.decoderVersion = v
                 let native = f.nativeSize
-                let scale = k.pixel > 0 ? min(1, CGFloat(k.pixel) / max(native.width, native.height, 1)) : 1
+                let scale = min(1, CGFloat(k.pixel > 0 ? k.pixel : ImageSupport.maxEdge - 2) / max(native.width, native.height, 1))
                 f.scaleFactor = Float(scale)
                 f.isDraftModeEnabled = false
                 // 场景线性: 不要苹果的影调曲线与色域映射, 那是后面胶片/显示映射的工作
@@ -206,6 +206,7 @@ final class RawDecoder: @unchecked Sendable {
             image = ImageSupport.thumbnail(url, pixel: k.pixel, embedded: false).map { CIImage(cgImage: $0) }
         }
         guard var im = image ?? CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else { throw CatalogError(message: "无法解码图片: \(url.lastPathComponent)") }
+        im = ImageSupport.fit(im)
         if k.noise > 0 { im = Self.denoise(im, k.noise) }
         if k.color > 0 { im = Self.denoiseColor(im, k.color) }
         return RenderSource(texture: try await ImageSupport.texture(from: im), fullSize: size, isRaw: false, faces: [], masks: nil)

@@ -146,13 +146,17 @@ pub unsafe extern "C" fn df_curve(points: *const f32, count: u32, dst: *mut f32,
         lut::curve(&p, unsafe { std::slice::from_raw_parts_mut(dst, n as usize) })
     })
 }
+/// domain 写入 6 个数: 首格与末格对应的输入值 (各 RGB)。
 /// 返回 size³×4 的 f32, 用 df_floats_free 释放; 失败返回 NULL 并写 error。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn df_cube_parse(src: *const c_char, size: *mut u32, error: *mut *mut c_char) -> *mut f32 {
+pub unsafe extern "C" fn df_cube_parse(src: *const c_char, size: *mut u32, domain: *mut f32, error: *mut *mut c_char) -> *mut f32 {
     guard(ptr::null_mut(), || match unsafe { text(src) }.ok_or("不是 UTF-8 文本".to_string()).and_then(lut::parse_cube) {
-        Ok((n, v)) => {
-            unsafe { *size = n as u32 };
-            Box::into_raw(v.into_boxed_slice()) as *mut f32
+        Ok(c) => {
+            unsafe {
+                *size = c.size as u32;
+                ptr::copy_nonoverlapping([c.lo, c.hi].as_ptr() as *const f32, domain, 6);
+            }
+            Box::into_raw(c.values.into_boxed_slice()) as *mut f32
         }
         Err(e) => {
             if !error.is_null() { unsafe { *error = CString::new(e).unwrap_or_default().into_raw() } }

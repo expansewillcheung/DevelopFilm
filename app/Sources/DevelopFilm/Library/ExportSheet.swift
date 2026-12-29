@@ -11,6 +11,7 @@ struct ExportSheet: View {
     @State private var progress: (done: Int, total: Int)?
     @State private var failures: [ExportFailure]?
     @State private var cancelled = false
+    @State private var reduced = 0
     @State private var task: Task<Void, Never>?
 
     init(ids: [Int64]) {
@@ -125,6 +126,7 @@ struct ExportSheet: View {
             Image(systemName: failures.isEmpty && !cancelled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 44)).foregroundStyle(failures.isEmpty && !cancelled ? .green : .orange).accessibilityHidden(true)
             Text(cancelled ? "已停止导出, 完成的照片已保留" : failures.isEmpty ? "已导出 \(ids.count) 张照片" : "\(failures.count) 项导出失败").font(.title2.bold())
+            if reduced > 0 { Text("其中 \(reduced) 张超过 \(String(ImageSupport.maxEdge)) 像素, 已缩小到长边 \(String(ImageSupport.maxEdge)) 像素导出。").foregroundStyle(.secondary).multilineTextAlignment(.center) }
             if !failures.isEmpty {
                 List(failures, id: \.self) { f in
                     VStack(alignment: .leading) { Text(f.name).bold(); Text(f.reason).font(.callout).foregroundStyle(.secondary) }.textSelection(.enabled)
@@ -146,6 +148,7 @@ struct ExportSheet: View {
             let f = await Exporter.shared.export(ids, options: o, to: folder) { done, total in
                 if !cancelled { progress = (done, total) }
             }
+            reduced = await Exporter.oversized(ids, o)
             failures = f
             task = nil
         }

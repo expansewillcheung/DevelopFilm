@@ -59,7 +59,13 @@ final class EditSession {
 
     // 视图状态
     var tab = Tab.adjust { didSet { if tab != oldValue { tabChanged() } } }
-    var isEditing = false { didSet { if isEditing != oldValue { tabChanged() } } }
+    var isEditing = false {
+        didSet {
+            guard isEditing != oldValue else { return }
+            if isEditing { editingBase = isLoaded ? edit : nil } else { handOffUndo() }
+            tabChanged()
+        }
+    }
     private(set) var isComparing = false
     private(set) var zoom: CGFloat = 1
     private(set) var center = CGPoint(x: 0.5, y: 0.5)
@@ -85,8 +91,12 @@ final class EditSession {
     private(set) var hasPeople = false
 
     @ObservationIgnored var redraw: () -> Void = {}
-    @ObservationIgnored private var undoStack: [Edit] = []
-    @ObservationIgnored private var redoStack: [Edit] = []
+    /// 一步撤销: 本张之前的编辑, 或一次「同步到所选」改动的其他照片
+    private struct Step { var edit: Edit; var synced: [(id: Int64, before: Edit, after: Edit)] = [] }
+    @ObservationIgnored private var undoStack: [Step] = []
+    @ObservationIgnored private var redoStack: [Step] = []
+    /// 进入编辑时的状态; 离开后整段编辑交给图库的撤销, ⌘Z 才不会跳过它
+    @ObservationIgnored private var editingBase: Edit?
     @ObservationIgnored private var lastChange: (key: String, time: TimeInterval) = ("", 0)
     @ObservationIgnored private var savedEdit = Edit.neutral
     @ObservationIgnored private var saveTask: Task<Void, Never>?
@@ -119,6 +129,7 @@ final class EditSession {
     }
 
     func close() {
+        handOffUndo()
         flush()
         closed = true
         for t in [loadTask, fullTask, decodeTask, retouchTask, previewTask] { t?.cancel() }
@@ -144,6 +155,7 @@ final class EditSession {
             edit = e
             savedEdit = e
             isLoaded = true
+            if isEditing { editingBase = e }
             isDecoding = true
             defer { isDecoding = false }
             if placeholder == nil {
@@ -184,8 +196,10 @@ final class EditSession {
         guard e != edit else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if key != lastChange.key || now - lastChange.time > 1.2 {
-            undoStack.append(edit)
+            undoStack.append(Step(edit: edit))
             if undoStack.count > 200 { undoStack.removeFirst() }
+            // 只是查看时, ⌘Z 走图库的撤销记录, 与标记、评分按先后排在一起
+            if !isEditing { LibraryStore.shared.registerEditUndo(Self.titles[key] ?? "编辑", [(assetID, edit)]) }
         }
         lastChange = (key, now)
         redoStack = []
@@ -208,21 +222,61 @@ final class EditSession {
         if isEditing, tab == .film { refreshFilmPreviews() }
     }
 
+    private static let titles = ["auto": "自动调整", "autoBeauty": "自动美颜", "paste": "粘贴编辑", "reset": "还原编辑"]
+
     func undo() {
-        guard let e = undoStack.popLast() else { return }
-        redoStack.append(edit)
+        guard let s = undoStack.popLast() else { return }
+        redoStack.append(s.synced.isEmpty ? Step(edit: edit) : s)
+        step(s) { $0.before }
+    }
+
+    func redo() {
+        guard let s = redoStack.popLast() else { return }
+        undoStack.append(s.synced.isEmpty ? Step(edit: edit) : s)
+        step(s) { $0.after }
+    }
+
+    private func step(_ s: Step, _ side: @escaping ((id: Int64, before: Edit, after: Edit)) -> Edit) {
+        lastChange.key = ""
+        guard !s.synced.isEmpty else {
+            cropBase = nil
+            return apply(s.edit)
+        }
+        (canUndo, canRedo) = (!undoStack.isEmpty, !redoStack.isEmpty)
+        // 与保存排在同一条队列上, 连续撤销与重做不会乱序
+        let previous = Self.saveChain
+        Self.saveChain = Task.detached(priority: .userInitiated) {
+            await previous?.value
+            do {
+                for x in s.synced {
+                    let e = side(x)
+                    try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [x.id])
+                }
+            } catch { await MainActor.run { LibraryStore.shared.present(error) } }
+        }
+    }
+
+    /// 图库撤销改到了正打开的这张
+    func replace(_ e: Edit) {
+        (undoStack, redoStack) = ([], [])
         lastChange.key = ""
         cropBase = nil
         apply(e)
     }
 
-    func redo() {
-        guard let e = redoStack.popLast() else { return }
-        undoStack.append(edit)
-        lastChange.key = ""
-        cropBase = nil
-        apply(e)
+    private func handOffUndo() {
+        defer { editingBase = nil }
+        // 整段编辑连同其间的同步合成一步; 同一张同步过多次时, 退回最早的状态
+        var back: [(Int64, Edit)] = []
+        for x in undoStack.flatMap(\.synced) where !back.contains(where: { $0.0 == x.id }) { back.append((x.id, x.before)) }
+        undoStack.removeAll { !$0.synced.isEmpty }
+        redoStack.removeAll { !$0.synced.isEmpty }
+        (canUndo, canRedo) = (!undoStack.isEmpty, !redoStack.isEmpty)
+        if isLoaded, let base = editingBase, base != edit { back.append((assetID, base)) }
+        if !back.isEmpty { LibraryStore.shared.registerEditUndo("编辑", back) }
     }
+
+    static func waitForSaves() async { await saveChain?.value }
 
     func resetEdit() { cropBase = nil; update("reset") { $0 = .neutral } }
 
@@ -564,12 +618,23 @@ final class EditSession {
         busy = "正在同步 \(ids.count) 张…"
         Task {
             defer { busy = nil }
+            await Self.waitForSaves()
+            var done: [(id: Int64, before: Edit, after: Edit)] = []
             do {
                 for id in ids {
-                    let e = try await Catalog.shared.edit(for: id).applyingLook(of: look)
-                    try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
+                    let before = try await Catalog.shared.edit(for: id), after = before.applyingLook(of: look)
+                    guard after != before else { continue }
+                    try await Catalog.shared.saveEdit(after.isNeutral ? nil : after, for: [id])
+                    done.append((id, before, after))
                 }
             } catch { LibraryStore.shared.present(error) }
+            guard !done.isEmpty else { return }
+            // 中途失败时, 已改动的部分也能撤销
+            guard isEditing, !closed else { return LibraryStore.shared.registerEditUndo("同步编辑", done.map { ($0.id, $0.before) }) }
+            undoStack.append(Step(edit: edit, synced: done))
+            redoStack = []
+            endGesture()
+            (canUndo, canRedo) = (true, false)
         }
     }
 

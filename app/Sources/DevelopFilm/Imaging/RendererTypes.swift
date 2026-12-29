@@ -111,7 +111,7 @@ final class TextureSet {
 
 extension MTLDevice {
     func workTexture(_ w: Int, _ h: Int, _ format: MTLPixelFormat, storage: MTLStorageMode = .private) throws -> MTLTexture {
-        guard max(w, h) <= 16384 else { throw RendererError.tooLarge(max(w, h)) }
+        guard max(w, h) <= ImageSupport.maxEdge else { throw RendererError.tooLarge(max(w, h)) }
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: max(w, 1), height: max(h, 1), mipmapped: false)
         d.usage = [.shaderRead, .shaderWrite]
         d.storageMode = storage

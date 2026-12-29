@@ -4,6 +4,7 @@ import Vision
 
 /// 设置环境变量 DEVELOPFILM_TOUR=<照片文件夹> DEVELOPFILM_TOUR_OUT=<输出文件夹> 后启动:
 /// 真实打开界面, 导入、分析、逐页截图, 同时记录主线程卡顿。DEVELOPFILM_TOUR=open 只检查「打开方式」冷启动。
+/// 设置 DEVELOPFILM_TOUR_NOSHOT=1 时不截图。
 /// 只允许在用 DEVELOPFILM_HOME 指定的独立图库里运行, 不碰用户自己的图库。
 /// 路径不用命令行参数传: AppKit 会把它们当成要打开的文件。
 @MainActor enum UITour {
@@ -11,6 +12,7 @@ import Vision
     static var isRequested: Bool { env["DEVELOPFILM_TOUR"] != nil }
     private static var output = URL.temporaryDirectory
     private static var failures = 0
+    private static let takesShots = env["DEVELOPFILM_TOUR_NOSHOT"] == nil
     private static var worst = 0.0
     private static var lastBeat = 0.0
 
@@ -64,7 +66,7 @@ import Vision
         try? await Task.sleep(for: .seconds(settle))
         print(String(format: "  · %@  主线程最长停顿 %.0f ms  内存 %llu MB, 显存 %d MB", name, worst * 1000, memory(), Renderer.shared.device.currentAllocatedSize >> 20))
         // 截图命令本身不算进下一步
-        if let w = mainWindow {
+        if takesShots, let w = mainWindow {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
             let file = output.appending(path: "\(name).png").path
@@ -219,6 +221,7 @@ import Vision
         }
 
         try await trouble()
+        try await regressions()
 
         await panel("16-设置", key: ",")
         await panel("17-快捷键", key: "/")
@@ -227,7 +230,7 @@ import Vision
         let items = (0..<50000).map { n -> [String: Any] in
             ["path": "/nonexistent/\(n).jpg", "name": "\(n).jpg", "size": n, "mtime": 0, "taken": Double(n) * 60, "width": 6000, "height": 4000, "raw": false]
         }
-        try await Catalog.shared.importItems(items)
+        _ = try await Catalog.shared.importItems(items)
         worst = 0
         let t = CACurrentMediaTime()
         await store.reload()
@@ -271,6 +274,7 @@ import Vision
         await wait("打开窗口 \(name)", 5) { w = NSApp.windows.first { $0.isVisible && !before.contains($0.windowNumber) && $0.frame.width > 200 }; return w != nil }
         try? await Task.sleep(for: .seconds(1))
         guard let w else { return }
+        guard takesShots else { return w.close() }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         p.arguments = ["-x", "-o", "-l\(w.windowNumber)", output.appending(path: "\(name).png").path]
@@ -328,6 +332,154 @@ import Vision
         check(n == 1 && note != nil, "数据库损坏后自动恢复: \(note ?? "无提示")")
         let kept = try fm.contentsOfDirectory(atPath: lib.path).contains { $0.contains("损坏") }
         check(kept, "损坏的文件已保留")
+    }
+
+    /// 0.7.0 修正与新增的功能, 走真实界面状态与数据库
+    private static func regressions() async throws {
+        print("\n撤销、人物、断开的硬盘与 LUT")
+        let store = LibraryStore.shared, db = Catalog.shared, queue = AnalysisQueue.shared, fm = FileManager.default
+        func poll(_ what: String, _ seconds: Double = 10, _ ok: () async throws -> Bool) async {
+            let start = CACurrentMediaTime()
+            var good = (try? await ok()) ?? false
+            while !good, CACurrentMediaTime() - start < seconds {
+                try? await Task.sleep(for: .milliseconds(50))
+                good = (try? await ok()) ?? false
+            }
+            check(good, what)
+        }
+        func pause() async { try? await Task.sleep(for: .milliseconds(300)) }
+        await store.reload()
+        var plain: [(id: Int64, path: String)] = []
+        for c in store.cells where !c.isRaw && !c.isEdited {
+            if let d = try await db.detail(c.id), fm.fileExists(atPath: d.path), d.width > 300 { plain.append((d.id, d.path)) }
+        }
+        guard plain.count >= 2 else { return check(false, "可用照片不足") }
+        let (x, y) = (plain[0].id, plain[1].id)
+
+        // 查看时: 标记 → 自动调整 → 撤销两次, 应按相反顺序各退一步
+        store.undoManager.removeAllActions()
+        store.mark([x], flag: Flag.none)
+        await pause()
+        store.undoManager.removeAllActions()
+        store.openAsset = x
+        await wait("打开照片", 20) { EditSession.current?.assetID == x && EditSession.current?.isLoaded == true && EditSession.current?.hasSource == true }
+        guard let s = EditSession.current else { return check(false, "没有会话") }
+        store.mark([x], flag: .pick)
+        await pause()
+        store.autoAdjust(beauty: false)
+        await wait("查看时自动调整", 15) { !s.edit.isNeutral }
+        await pause()
+        let adjusted = s.edit
+        store.undoManager.undo()
+        await poll("⌘Z 先撤销自动调整, 标记不变") { s.edit.isNeutral && store.cell(x)?.flag == .pick }
+        await pause()
+        store.undoManager.redo()
+        await poll("重做自动调整") { s.edit == adjusted }
+        await pause()
+        store.undoManager.undo()
+        await poll("再次撤销") { s.edit.isNeutral }
+        await pause()
+        store.undoManager.undo()
+        await poll("再按 ⌘Z 才撤销标记") { store.cell(x)?.flag == Flag.none }
+
+        // 编辑中同步到其他照片
+        store.isEditing = true
+        await wait("进入编辑", 5) { s.isEditing }
+        s.update("tour2") { $0.exposure = 1 }
+        s.endGesture()
+        store.selection = [x, y]
+        s.syncToSelection()
+        await poll("同步到所选") { try await db.edit(for: y).exposure == 1 && s.busy == nil }
+        s.undo()
+        await poll("撤销同步, 本张不变") { try await db.edit(for: y).isNeutral && s.edit.exposure == 1 }
+        s.redo()
+        await poll("重做同步") { try await db.edit(for: y).exposure == 1 }
+        store.isEditing = false
+        await wait("退出编辑", 5) { !s.isEditing }
+        await pause()
+        store.undoManager.undo()
+        await poll("退出编辑后仍可撤销") {
+            let (a, b) = (try await db.edit(for: x), try await db.edit(for: y))
+            return s.edit.isNeutral && a.isNeutral && b.isNeutral
+        }
+        store.openAsset = nil
+        await pause()
+
+        // 人物: 改名、更正、重新分析
+        func quiet() async { await wait("分析完成", 120) { (store.counts?.pending ?? 1) == 0 && !queue.isRunning } }
+        await store.reload()
+        await quiet()
+        var target: AssetDetail?
+        for c in store.cells { if let d = try await db.detail(c.id), fm.fileExists(atPath: d.path), d.faces.count == 1 { target = d; break } }
+        if let target {
+            try await db.assignFaces([target.faces[0].id], name: "巡检人物")
+            try await db.recluster()
+            try await db.resetAnalysis()
+            queue.start()
+            await store.reload()
+            await quiet()
+            await poll("重新分析后人物姓名还在") { try await db.detail(target.id)?.faces.first?.name == "巡检人物" }
+            await store.reload()
+            if let p = store.people.first(where: { $0.name == "巡检人物" }) {
+                check(p.count == 1, "更正一张脸不影响同组其他照片")
+                store.sidebar = .scope(.person(p.id))
+                await wait("打开人物", 5) { store.cells.count == 1 }
+                store.selection = [target.id]
+                store.removeFromPerson()
+                await poll("移出此人") { try await db.detail(target.id)?.faces.first?.person == nil }
+                await pause()
+                store.undoManager.undo()
+                await poll("撤销移出") { try await db.detail(target.id)?.faces.first?.name == "巡检人物" }
+            } else { check(false, "找不到刚命名的人物") }
+            store.sidebar = .scope(.all)
+            store.faceTarget = .init(id: target.id)
+            await wait("更正人脸面板", 5) { mainWindow?.attachedSheet != nil || NSApp.windows.contains { $0.sheetParent != nil } }
+            store.faceTarget = nil
+            await pause()
+        } else { check(false, "没有单人照片") }
+
+        // 分析时硬盘没接: 不能建议淘汰, 接回来后补分析
+        let dir = URL.temporaryDirectory.appending(path: "df-tour-\(UUID().uuidString)")
+        let (disk, off) = (dir.appending(path: "disk"), dir.appending(path: "off"))
+        try fm.createDirectory(at: disk, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let ext = (plain[0].path as NSString).pathExtension
+        try fm.copyItem(atPath: plain[0].path, toPath: disk.appending(path: "ext.\(ext)").path)
+        queue.isPaused = true
+        _ = try await Importer.shared.importItems([disk], mode: .reference) { _ in }
+        try fm.moveItem(at: disk, to: off)
+        await store.reload()
+        var ext1: Int64?
+        for c in store.cells { if try await db.detail(c.id)?.name == "ext.\(ext)" { ext1 = c.id } }
+        guard let ext1 else { return check(false, "找不到刚导入的照片") }
+        queue.isPaused = false
+        await store.reload()
+        await quiet()
+        await store.reload()
+        check(store.cell(ext1)?.suggestion == Flag.none && store.cell(ext1)?.isAnalyzed == false, "硬盘未连接的照片不建议淘汰")
+        try fm.moveItem(at: off, to: disk)
+        await queue.retryUnreachable()
+        await poll("接回硬盘后自动补分析", 60) { await store.reload(); return store.cell(ext1)?.isAnalyzed == true }
+        await quiet()
+
+        // LUT: 输入范围 0–2 的反相表, 与等价的 0–1 表结果应一致
+        func cube(_ name: String, _ header: String, _ top: Double) throws -> String {
+            var text = "LUT_3D_SIZE 17\n\(header)\n"
+            for b in 0..<17 { for g in 0..<17 { for r in 0..<17 { text += [r, g, b].map { String(max(0, 1 - Double($0) / 16 * top)) }.joined(separator: " ") + "\n" } } }
+            let u = dir.appending(path: name + ".cube")
+            try Data(text.utf8).write(to: u)
+            return try Renderer.importLUT(u)
+        }
+        let src = try await RawDecoder.shared.source(id: x, path: plain[0].path, edit: .neutral, maxPixel: 1024)
+        func shot(_ lut: String?) async throws -> [SIMD4<Float>] {
+            var e = Edit.neutral
+            e.lut = lut.map { .init(name: $0, amount: 100) }
+            let o = try await Renderer.shared.render(src, edit: e, viewport: CGRect(x: 0, y: 0, width: 1, height: 1), size: CGSize(width: 300, height: 200), showFrame: false, histogram: false)
+            return try await Renderer.shared.pixels(of: o.texture)
+        }
+        let (base, unit, wide) = (try await shot(nil), try await shot(try cube("tour-unit", "", 1)), try await shot(try cube("tour-wide", "DOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2", 2)))
+        func gap(_ a: [SIMD4<Float>], _ b: [SIMD4<Float>]) -> Float { zip(a, b).map { max(abs($0.x - $1.x), abs($0.y - $1.y), abs($0.z - $1.z)) }.max() ?? 1 }
+        check(gap(base, unit) > 0.1 && gap(unit, wide) < 0.01, String(format: "LUT 输入范围 0–2: 与等价表最大差 %.4f", gap(unit, wide)))
     }
 
     /// 磨皮只应作用于皮肤: 头部以上高度、两侧的背景必须保持不变
