@@ -6,6 +6,7 @@
 
 | 层 | 命令 | 覆盖 |
 |---|---|---|
+| 全部单元测试 | `scripts/test.sh` | Rust 与 Swift，使用临时图库，不碰真实数据 |
 | Rust | `cd core && cargo test --release` | 图库、选片、自动调整、LUT、胶片与上游对照 |
 | 自检 | `scripts/build.sh --test` | GPU 对 CPU、JPEG 往返、各编辑字段、分块接缝、坏库恢复、地点清除、超大图、各阶段耗时 |
 | 界面巡检 | [见下](#界面巡检) | 真实启动应用，走完导入、选片、编辑、撤销、导出与异常情况 |
@@ -17,10 +18,43 @@
 - 人脸归类、闭眼、视线、镜头污渍的准确度。自动测试只用人造数据检查逻辑
 - 胶片颗粒、光晕等空间效果与上游是否一致
 - 自检里「各编辑字段」只证明画面有变化，不证明变化正确
-- 性能数字只打印，没有门槛，变慢不会让测试失败
+- 自检里的性能数字只打印，没有门槛。要比较版本请用[性能对照](#性能对照)
 
-<!-- 待补:tests 单元测试目标、测试照片 (docs/TEST_DATA.md)、性能基准与门槛 -->
-<!-- 待补:people-cull 带标注的准确率评测怎么运行 -->
+测试照片用 `scripts/fetch-testdata.sh` 下载（需要联网），清单与许可见 [TEST_DATA.md](TEST_DATA.md)；没有时相关用例会跳过。尚未修复的问题在用例里标为“预期失败”，见 [KNOWN_BUGS.md](KNOWN_BUGS.md)。
+
+## 性能对照
+
+```bash
+scripts/bench.sh main .        # 第一个是基准，. 表示当前工作区
+```
+
+各版本交替跑多轮，并等机器空闲后才测量，结果写到 `build/bench/<时间>/report.md`。请接电源，关掉其他占用 CPU 或 GPU 的程序。
+
+## 识别准确率
+
+准确率目前**没有测过**，缺的是带标注的照片。工具已经备好：
+
+```bash
+DEVELOPFILM_HOME=/tmp/df-measure build/DevelopFilm.app/Contents/MacOS/DevelopFilm \
+  --measure-faces <清单.jsonl> --out <新文件夹>
+```
+
+清单每行一张图：
+
+```json
+{"path": "a.jpg", "faces": [{"box": [0.3, 0.2, 0.2, 0.3], "eyes": "open", "looking": true, "identity": "甲"}]}
+```
+
+`box` 是左、上、宽、高，按图像宽高归一化到 0–1。没有的标注可以省略。`--measure-faces-check` 用已知答案检查统计代码本身。
+
+## 用自己的 RAW 验证
+
+```bash
+DEVELOPFILM_HOME=/tmp/df-raw DEVELOPFILM_RAW_SAMPLES=<文件夹> \
+build/DevelopFilm.app/Contents/MacOS/DevelopFilm --self-test
+```
+
+照片只读取，不修改。
 
 ## 界面巡检
 
@@ -39,7 +73,7 @@ build/DevelopFilm.app/Contents/MacOS/DevelopFilm
 | `DEVELOPFILM_TOUR_OUT` | 必填。导出文件与截图的存放位置 |
 | `DEVELOPFILM_TOUR_NOSHOT` | 设了就不截图，不需要屏幕录制权限。设成 `0` 也算设了 |
 
-照片文件夹里要有 `burst-1.jpg`、`burst-2-blur.jpg`、`burst-3.jpg`、`over.jpg`，以及一对同名的 RAW 与 JPEG，否则对应的检查会失败。制作方法见 [`build.yml`](../.github/workflows/build.yml) 的「准备巡检照片」。
+照片文件夹里要有 `burst-1.jpg`、`burst-2-blur.jpg`、`burst-3.jpg`、`over.jpg`，以及一对同名的 RAW 与 JPEG，否则对应的检查会失败。连拍样片要写入相机机型，没有机型的照片不按连拍归组。制作方法见 [`build.yml`](../.github/workflows/build.yml) 的「准备巡检照片」。
 
 全部通过时退出码为 0，有失败时为 1，缺少必填变量时为 2。
 
@@ -66,7 +100,8 @@ build/DevelopFilm.app/Contents/MacOS/DevelopFilm
 - [ ] 高感光度照片拉高阴影，看暗部噪点与偏色
 - [ ] 用自己的相机机型各试一张
 
-<!-- 待补:canon R6 Mark III CR3 与 CR2 的检查项 -->
+- [ ] 佳能 CR3：ISO 1600 以上、C-RAW 与裁切模式各试一张，这些还没有验证过
+- [ ] 连续快速翻看几十张 RAW，应用不卡住
 
 **C. 修图与胶片**
 
@@ -76,7 +111,8 @@ build/DevelopFilm.app/Contents/MacOS/DevelopFilm
 - [ ] 天空蒙版边缘干净
 - [ ] 不进编辑时按 ⌘E，再按 ⌘Z 能撤销
 
-<!-- 待补:relight 打光的检查项 -->
+- [ ] 六种一键布光光位正确，脸上明暗自然，头发与手的边缘没有锯齿
+- [ ] 套上胶片后再调灯光，画面立即更新；导出与预览一致
 
 **D. 导出与大图**
 

@@ -10,7 +10,7 @@ https://github.com/andreavolpato/spektrafilm (commit 3bb2c2d2801ff68b92019cf1dbc
   输出端不使用 CAM16-UCS 色域压缩。
 - **胶片/相纸 profile (CC BY-SA 4.0)**: `core/data/film.bin` 由 `tools/build_film_data.py` 从其 JSON profile 转换,
   并合并了光谱表。存储改为 float32 (光谱上采样表为 float16); 感光度由对数换算成线性; 缺失值 (NaN) 的感光度与染料密度记为 0,
-  对应波长的片基密度记为 1000 (不透光); 其余数值未改动。该文件继续以 CC BY-SA 4.0 授权, 见 `core/data/SPEKTRAFILM_LICENSE.txt`。
+  对应波长的片基密度记为 1000 (不透光); 其余数值未改动。该文件继续以 CC BY-SA 4.0 授权, 见 `core/data/SPEKTRAFILM_LICENSE.txt`; 改动记录见 `core/data/CHANGELOG.txt`。
 - 光谱上采样表来自 hanatos (随 spektrafilm 分发); profile 的原始数据来自柯达、富士公开的数据表与文献。
 
 胶片与相纸名称是各自权利人的商标, 仅用于说明所模拟的材料, 不代表获得其认可。
