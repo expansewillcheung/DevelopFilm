@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreML
 import Foundation
 import Observation
 import Vision
@@ -84,13 +85,16 @@ import Vision
 }
 
 enum PhotoAnalyzer {
+    /// 镜头污渍模型在没有神经引擎的机器 (虚拟机) 上会在 Vision 内部直接中止进程, 无法用 try 捕获, 只能事先避开
+    private static let hasNeuralEngine = MLComputeDevice.allComputeDevices.contains { if case .neuralEngine = $0 { true } else { false } }
+
     static func analyze(_ image: CGImage, id: Int64) async -> [String: Any] {
         let handler = ImageRequestHandler(image)
         async let faces = FaceAnalyzer.analyze(image, handler: handler)
         async let look = try? await handler.perform(CalculateImageAestheticsScoresRequest())
         async let classes = try? await handler.perform(ClassifyImageRequest())
         async let print = try? await handler.perform(GenerateImageFeaturePrintRequest())
-        async let smudge = try? await handler.perform(DetectLensSmudgeRequest())
+        async let smudge = hasNeuralEngine ? try? await handler.perform(DetectLensSmudgeRequest()) : nil
         let found = await faces
 
         // 清晰度: 有人脸看双眼一带, 否则取 3×3 分区里最清楚的一格 (主体未必居中, 浅景深也不误判)

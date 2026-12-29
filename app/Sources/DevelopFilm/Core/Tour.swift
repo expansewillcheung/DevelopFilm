@@ -35,6 +35,10 @@ import Foundation
         }
     }
 
+    private static var mainWindow: NSWindow? {
+        NSApp.windows.filter { $0.isVisible && $0.frame.width > 300 }.max { $0.frame.width < $1.frame.width }
+    }
+
     private static func check(_ ok: Bool, _ s: String) {
         print("  \(ok ? "✓" : "✗") \(s)")
         if !ok { failures += 1 }
@@ -51,7 +55,7 @@ import Foundation
         try? await Task.sleep(for: .seconds(settle))
         print(String(format: "  · %@  主线程最长停顿 %.0f ms", name, worst * 1000))
         // 截图命令本身不算进下一步
-        if let w = NSApp.windows.filter({ $0.isVisible && $0.frame.width > 300 }).max(by: { $0.frame.width < $1.frame.width }) {
+        if let w = mainWindow {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
             let file = output.appending(path: "\(name).png").path
@@ -72,7 +76,9 @@ import Foundation
 
     private static func run(_ photos: URL) async throws {
         let store = LibraryStore.shared
-        NSApp.windows.first?.setFrame(NSRect(x: 40, y: 40, width: 1440, height: 860), display: true)
+        await wait("主窗口出现", 10) { mainWindow != nil }
+        if mainWindow == nil { print("    窗口: \(NSApp.windows.map { "\(type(of: $0)) \($0.frame) 可见=\($0.isVisible)" })  屏幕: \(NSScreen.screens.map(\.frame))") }
+        mainWindow?.setFrame(NSRect(x: 40, y: 40, width: 1440, height: 860), display: true)
         await step("00-空图库")
 
         print("\n导入与分析")
@@ -186,7 +192,7 @@ import Foundation
         await store.reload()
         check(store.cells.count > 50000, String(format: "载入 %d 张  %.0f ms, 主线程最长停顿 %.0f ms", store.cells.count, (CACurrentMediaTime() - t) * 1000, worst * 1000))
         await step("13-大图库", settle: 1)
-        if let scroll = findScroll(NSApp.windows.first?.contentView), let doc = scroll.documentView {
+        if let scroll = findScroll(mainWindow?.contentView), let doc = scroll.documentView {
             worst = 0
             let top = scroll.contentView.bounds.origin.y
             for i in 0..<120 {
