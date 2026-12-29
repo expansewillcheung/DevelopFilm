@@ -31,7 +31,7 @@ struct PeopleView: View {
         .searchable(text: $search, prompt: "姓名")
         .toolbar {
             ToolbarItem {
-                Button("重新分组", systemImage: "arrow.triangle.2.circlepath") { store.perform { try await Catalog.shared.recluster() } }
+                Button("重新分组", systemImage: "arrow.triangle.2.circlepath") { store.change { try await Catalog.shared.recluster() } }
                     .help("重新识别并分组人物, 已命名的人物会保留")
             }
         }

@@ -259,6 +259,9 @@ final class Catalog: @unchecked Sendable {
         return u
     }()
 
+    /// 复制导入的目的地。独立图库也用自己的文件夹, 不碰用户的「图片」
+    static let photosDirectory = home?.appending(path: "Pictures/DevelopFilm", directoryHint: .isDirectory) ?? URL.picturesDirectory.appending(path: "DevelopFilm", directoryHint: .isDirectory)
+
     static let cacheDirectory: URL = {
         let u = home?.appending(path: "Cache", directoryHint: .isDirectory) ?? URL.cachesDirectory.appending(path: "DevelopFilm/Media", directoryHint: .isDirectory)
         if !df_cache_prepare(u.path(percentEncoded: false)) { NSLog("缓存目录不可用: %@", u.path) }
@@ -360,7 +363,7 @@ final class Catalog: @unchecked Sendable {
     func renameAlbum(_ id: Int64, to name: String) async throws { try await run(["op": "rename_album", "id": id, "name": name]) }
     func deleteAlbum(_ id: Int64) async throws { try await run(["op": "delete_album", "id": id]) }
     func add(_ ids: [Int64], toAlbum id: Int64) async throws { try await run(["op": "add_to_album", "id": id, "ids": ids]) }
-    func remove(_ ids: [Int64], fromAlbum id: Int64) async throws { try await run(["op": "remove_from_album", "id": id, "ids": ids]) }
+    func remove(_ ids: [Int64], fromAlbum id: Int64) async throws { try await run(["op": "remove_from_album", "id": id, "ids": ids, "pairs": AssetFilter.mergesPairs]) }
 
     /// 以下人物操作都返回操作前的状态, 原样交给 restorePeople 即撤销; 后者同样返回状态, 供重做
     private func people(_ request: [String: Any]) async throws -> String {

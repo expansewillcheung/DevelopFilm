@@ -316,8 +316,9 @@ final class EditSession {
     }
 
     /// 退出前同步等待落盘。保存任务不依赖主线程, 所以可以阻塞; 超时兜底防止退不出去。
-    func flushBlocking() {
-        guard let t = flush() else { return }
+    /// 刚离开单张视图时会话已关闭, 但保存可能还在进行, 所以没有当前会话也要等
+    static func flushBlocking() {
+        guard let t = current?.flush() ?? saveChain else { return }
         let done = DispatchSemaphore(value: 0)
         Task.detached { await t.value; done.signal() }
         _ = done.wait(timeout: .now() + 3)
@@ -373,6 +374,8 @@ final class EditSession {
         backingScale = scale
         requestRender()
     }
+
+    func lutChanged(_ name: String) { if edit.lut?.name == name { requestRender() } }
 
     func requestRender() {
         redraw() // 先用旧帧跟手

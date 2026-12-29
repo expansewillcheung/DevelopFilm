@@ -166,6 +166,10 @@ enum SelfTest {
 
         func fields(_ s: RenderSource) async throws {
             print("\n编辑字段")
+            var broken = Edit.neutral
+            (broken.exposure, broken.contrast) = (.nan, 20)
+            let saved = Edit(json: broken.json)
+            check(saved.exposure == 0 && saved.contrast == 20, "混进 NaN 只损失该字段")
             let base = try await render(s, .neutral)
             check(base.allSatisfy { v in (0..<4).allSatisfy { v[$0].isFinite } }, "输出无 NaN/Inf")
             typealias P = Edit.CurvePoint
@@ -470,21 +474,21 @@ enum SelfTest {
                 try d.write(to: db)
             }
             do {
-                let (c, note) = try LibraryBackup.open(in: dir)
+                let (c, note) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 _ = try await c.importItems((0..<3000).map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] })
                 try await c.compact()
                 check(note == nil, "完好的图库不误报")
             }
             try await damage()
             do {
-                let (c, note) = try LibraryBackup.open(in: dir)
+                let (c, note) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 let works = (try? await c.detail(1)) != nil
                 check(note?.contains("没有完好的备份") == true && works, "部分损坏且无备份: 保住能读的内容并提示, 不换成空图库")
             }
             try await Task.sleep(for: .milliseconds(300))
             for tail in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: db.path + tail) }
             do {
-                let (c, _) = try LibraryBackup.open(in: dir)
+                let (c, _) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 _ = try await c.importItems((0..<3000).map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] })
                 try await c.compact()
                 try await LibraryBackup.make(c, in: dir)
@@ -493,7 +497,7 @@ enum SelfTest {
             }
             try await damage()
             do {
-                let (c, note) = try LibraryBackup.open(in: dir)
+                let (c, note) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 let n = try await c.counts().all
                 check(n == 3000 && note?.contains("已自动恢复") == true, "中间页损坏: 恢复到完好的备份, \(n) 张")
             }
@@ -514,6 +518,41 @@ enum SelfTest {
             check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW", mtime: 5, taken: 5)]) == ([:], 1), "拍摄时间不符的不认领")
             check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW"), at("/n/y/A.ARW")]) == ([:], 1), "分不出时不猜")
             check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW", mtime: 5, taken: nil)]) == ([1: "/n/x/A.ARW"], 0), "唯一且无拍摄时间的照片仍可找回")
+
+            // 复制导入: 同名的一对必须用同一编号, 不同相机的同名照片不能凑成一对
+            do {
+                let day = Date(timeIntervalSince1970: 1_700_000_000), root = dir.appending(path: "copied")
+                func shot(_ folder: String, _ name: String, _ camera: String?, _ time: String?) throws -> URL {
+                    let u = dir.appending(path: "\(folder)/\(name)")
+                    try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    guard let im = ImageSupport.bitmap(8, 8, ImageSupport.sRGB)?.makeImage(), let to = CGImageDestinationCreateWithURL(u as CFURL, "public.jpeg" as CFString, 1, nil) else { throw CatalogError(message: "无法生成测试图") }
+                    var p: [CFString: Any] = [kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCHeadline: folder + name]] // 内容各不相同
+                    if let camera { p[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFModel: camera] }
+                    if let time { p[kCGImagePropertyExifDictionary] = [kCGImagePropertyExifDateTimeOriginal: time] }
+                    CGImageDestinationAddImage(to, im, p as CFDictionary)
+                    CGImageDestinationFinalize(to)
+                    return u
+                }
+                func names(_ u: [URL]) throws -> [String] { try Importer.place(u, date: day, in: root).map { try $0.get().lastPathComponent } }
+                let t = "2023:11:14 10:00:00"
+                let a = try shot("A", "DSC_0001.JPG", "CamA", t)
+                let b = [try shot("B", "DSC_0001.NEF", "CamB", t), try shot("B", "DSC_0001.JPG", "CamB", t)]
+                check(try names([a]) == ["DSC_0001.JPG"] && names(b) == ["DSC_0001-1.NEF", "DSC_0001-1.JPG"], "复制导入: 另一台相机的同名 RAW+JPEG 整组换编号")
+                check(try names(b) == ["DSC_0001-1.NEF", "DSC_0001-1.JPG"] && names([a]) == ["DSC_0001.JPG"], "复制导入: 重复导入同一张卡不产生副本")
+                let c = try shot("C", "DSC_0001.NEF", "CamC", t)
+                check(try names([c]) == ["DSC_0001-2.NEF"], "复制导入: 单独一张 RAW 不与别人的 JPEG 凑对")
+                let (d1, d2) = (try shot("D", "IMG_9.JPG", "CamD", t), try shot("D", "IMG_9.CR3", "CamD", t))
+                check(try names([d1]) == ["IMG_9.JPG"] && names([d2]) == ["IMG_9.CR3"], "复制导入: 同一次拍摄分两次导入仍是一对")
+                let (e1, e2) = (try shot("E", "X.JPG", nil, nil), try shot("F", "X.DNG", nil, nil))
+                check(try names([e1]) == ["X.JPG"] && names([e2]) == ["X-1.DNG"], "复制导入: 无法确认时分开放")
+                // 多个文件夹同时导入
+                let many = try (0..<12).map { k in [try shot("M\(k)", "P.CR3", "Cam\(k)", t), try shot("M\(k)", "P.JPG", "Cam\(k)", t)] }
+                let got = try await withThrowingTaskGroup(of: [String].self) { g in
+                    for m in many { g.addTask { try Importer.place(m, date: day, in: root).map { try $0.get().deletingPathExtension().lastPathComponent } } }
+                    return try await g.reduce(into: [[String]]()) { $0.append($1) }
+                }
+                check(got.allSatisfy { $0[0] == $0[1] } && Set(got.map { $0[0] }).count == 12, "复制导入: 12 个文件夹的同名照片并行复制, 各成一对")
+            }
 
             // 关闭「保留拍摄地点」
             let photo = dir.appending(path: "place.jpg")
@@ -549,7 +588,7 @@ enum SelfTest {
             let live = fresh(), base = fresh()
             try fm.createDirectory(at: live, withIntermediateDirectories: true)
             do {
-                let (c, _) = try LibraryBackup.open(in: live)
+                let (c, _) = try LibraryBackup.open(in: live, cache: live.appending(path: "cache"))
                 _ = try await c.importItems(items(0..<10))
                 try await LibraryBackup.make(c, in: live)
                 try await c.compact()
@@ -569,7 +608,7 @@ enum SelfTest {
                 var states: [URL] = []
                 LibraryBackup.onStep = { let s = fresh(); try? fm.copyItem(at: d, to: s); states.append(s) }
                 defer { LibraryBackup.onStep = nil }
-                let note = try LibraryBackup.open(in: d).note
+                let note = try LibraryBackup.open(in: d, cache: d.appending(path: "cache")).note
                 return (states, note)
             }
             /// 从任何一步断电的状态重新打开 (恢复途中再断一次也算), 结果都必须正确
@@ -585,7 +624,7 @@ enum SelfTest {
                     // 用户接着改动、再次打开: 不会又被恢复一次
                     let before = await count(db(copy))
                     do { _ = try await Catalog(url: db(copy)).importItems(items(9000..<9001)) }
-                    let again = try LibraryBackup.open(in: copy)
+                    let again = try LibraryBackup.open(in: copy, cache: copy.appending(path: "cache"))
                     let after = try await again.catalog.counts().all
                     if after != before + 1 || again.note != nil { bad.append("再次打开后 \(before) → \(after), \(again.note ?? "")") }
                     if depth > 0 { for s in r.states { let x = try await walk(s, depth: depth - 1); n += x.0; bad += x.1 } }
@@ -637,7 +676,7 @@ enum SelfTest {
                 let d = try sample(change)
                 defer { for b in LibraryBackup.list(in: d) { try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: b.path) } }
                 do {
-                    let (c, note) = try LibraryBackup.open(in: d)
+                    let (c, note) = try LibraryBackup.open(in: d, cache: d.appending(path: "cache"))
                     let n = try await c.counts().all
                     check(try await ok(n, note, d), "\(title): \(n) 张, \(note ?? "无提示")")
                 } catch { check(try await ok(-1, error.localizedDescription, d), "\(title): \(error.localizedDescription)") }
@@ -746,7 +785,7 @@ enum SelfTest {
             full.shadows = 30
             let start = Date()
             _ = try await r.renderFull(s, edit: full, longEdge: nil) { _ in }
-            print(String(format: "  24MP 分块导出 (含编码)  %.0f ms", Date().timeIntervalSince(start) * 1000))
+            print(String(format: "  24MP 分块导出渲染 (不含解码与编码)  %.0f ms", Date().timeIntervalSince(start) * 1000))
         }
     }
 }

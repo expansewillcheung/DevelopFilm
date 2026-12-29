@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS album_assets(album INTEGER NOT NULL REFERENCES albums
 CREATE INDEX IF NOT EXISTS i_aa ON album_assets(asset);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;
 INSERT OR IGNORE INTO meta VALUES('last_id', 0);
+INSERT OR IGNORE INTO meta VALUES('last_person', 0), ('last_face', 0);
+CREATE TRIGGER IF NOT EXISTS t_keep_person AFTER DELETE ON people BEGIN UPDATE meta SET v=max(v,old.id) WHERE k='last_person'; END;
+CREATE TRIGGER IF NOT EXISTS t_keep_face AFTER DELETE ON faces BEGIN UPDATE meta SET v=max(v,old.id) WHERE k='last_face'; END;
 CREATE TRIGGER IF NOT EXISTS t_keep_id AFTER DELETE ON assets BEGIN UPDATE meta SET v=max(v,old.id) WHERE k='last_id'; END;
 ";
 
@@ -69,6 +72,30 @@ fn stem(path: &str) -> String {
 
 /// 当前的 user_version。在 migrate 里增加一级时必须同时改这里, 否则升级后的图库会打不开
 const VERSION: i64 = 3;
+
+/// 编号永不复用: 撤销记录里留着人物编号, 复用会把脸归给后来的另一个人
+const NEW_PERSON: &str = "INSERT INTO people(name,id) VALUES(?,1+max(coalesce((SELECT max(id) FROM people),0),(SELECT v FROM meta WHERE k='last_person')))";
+
+/// 图库里是否已有同一个文件, 只是路径大小写不同 (macOS 磁盘通常不分大小写)
+fn known_by_other_case(c: &Connection, path: &str) -> R<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let lower = path.to_lowercase();
+    let near: Vec<String> = c.prepare_cached("SELECT path FROM assets WHERE stem=?1 AND path<>?2")?.query_map([stem(path).as_str(), path], |r| r.get(0))?.collect::<R<_>>()?;
+    Ok(near.iter().any(|p| p.to_lowercase() == lower && id(p).is_some() && id(p) == id(path)))
+}
+
+/// 同目录同名、却明显不是同一次拍摄的 JPEG 与 RAW (旧版复制导入会把不同相机的 DSC_0001 凑到一起) 不算一对:
+/// 否则 JPEG 会被隐藏, 删除 RAW 时还会被一起删掉。机型或时间缺失时不下结论, 仍按文件名配对。
+fn split_strangers(c: &Connection) -> R<()> {
+    c.execute(
+        "UPDATE assets AS a SET stem=a.stem||'#'||a.id WHERE a.raw=0 AND a.camera IS NOT NULL
+            AND EXISTS(SELECT 1 FROM assets r WHERE r.stem=a.stem AND r.raw=1)
+            AND NOT EXISTS(SELECT 1 FROM assets r WHERE r.stem=a.stem AND r.raw=1 AND (r.camera IS NULL OR (r.camera=a.camera AND abs(r.taken-a.taken)<=2)))",
+        [],
+    )?;
+    Ok(())
+}
 
 /// 按 user_version 逐级升级旧图库
 fn migrate(c: &mut Connection) -> R<()> {
@@ -95,6 +122,7 @@ fn migrate(c: &mut Connection) -> R<()> {
         // 旧版把读不到的照片记成「已分析、0 分」, 会被建议淘汰: 改为等待重试
         tx.execute_batch("ALTER TABLE faces ADD COLUMN fixed INTEGER NOT NULL DEFAULT 0; ALTER TABLE people ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
             UPDATE assets SET analyzed=3,suggestion=0,grp=0,issues=0 WHERE analyzed=1 AND metrics IS NULL; PRAGMA user_version = 3;")?;
+        split_strangers(&tx)?;
         tx.commit()?;
     }
     Ok(())
@@ -125,10 +153,6 @@ fn recheck_eyes(c: &Connection) -> R<()> {
 fn fail(text: &str) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(text.into())
 }
-/// 人物与脸的编号永不复用: 打开着的人物页、更正面板与撤销记录都按编号指认, 复用会改到别人头上
-fn next_id(c: &Connection, table: &str) -> R<i64> {
-    c.prepare_cached(&format!("INSERT INTO meta VALUES('last_{table}',(SELECT coalesce(max(id),0)+1 FROM {table})) ON CONFLICT(k) DO UPDATE SET v=max(v+1,excluded.v) RETURNING v"))?.query_row([], |r| r.get(0))
-}
 fn need_person(c: &Connection, id: i64) -> R<()> {
     if c.prepare_cached("SELECT 1 FROM people WHERE id=?")?.exists([id])? { Ok(()) } else { Err(fail("这个人物已不存在, 可能刚被合并或重新分组")) }
 }
@@ -148,7 +172,8 @@ struct KeptPerson { id: i64, exists: bool, name: Option<String>, pinned: bool }
 #[derive(Serialize, Deserialize)]
 struct KeptFace { id: i64, asset: i64, rect: [f32; 4], person: Option<i64>, fixed: bool }
 
-fn before(c: &Connection, people: &[i64], faces: &[i64]) -> R<Value> {
+/// new: 这次操作刚建的人物, 操作前还不存在
+fn before(c: &Connection, people: &[i64], faces: &[i64], new: Option<i64>) -> R<Value> {
     let faces: Vec<KeptFace> = c
         .prepare_cached(&format!("SELECT id,asset,x,y,w,h,person,fixed FROM faces WHERE id {IN_IDS}"))?
         .query_map([ids_json(faces)], |r| Ok(KeptFace { id: r.get(0)?, asset: r.get(1)?, rect: [r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?], person: r.get(6)?, fixed: r.get(7)? }))?
@@ -158,7 +183,7 @@ fn before(c: &Connection, people: &[i64], faces: &[i64]) -> R<Value> {
     let people = ids
         .into_iter()
         .map(|id| {
-            let p = get.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let p = if new == Some(id) { None } else { get.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()? };
             let exists = p.is_some();
             let (name, pinned) = p.unwrap_or_default();
             Ok(KeptPerson { id, exists, name, pinned })
@@ -180,7 +205,7 @@ fn restore(c: &Connection, b: &Before) -> R<Value> {
             found.push((id, k));
         }
     }
-    let back = before(c, &b.people.iter().map(|p| p.id).collect::<Vec<_>>(), &found.iter().map(|f| f.0).collect::<Vec<_>>())?;
+    let back = before(c, &b.people.iter().map(|p| p.id).collect::<Vec<_>>(), &found.iter().map(|f| f.0).collect::<Vec<_>>(), None)?;
     for p in b.people.iter().filter(|p| p.exists) {
         c.prepare_cached("INSERT INTO people(id,name,pinned) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,pinned=excluded.pinned")?.execute(params![p.id, p.name, p.pinned])?;
     }
@@ -197,7 +222,7 @@ fn merge(c: &Connection, from: i64, into: i64) -> R<Value> {
     need_person(c, from)?;
     need_person(c, into)?;
     let faces: Vec<i64> = c.prepare_cached("SELECT id FROM faces WHERE person=?")?.query_map([from], |r| r.get(0))?.collect::<R<_>>()?;
-    let back = before(c, &[from, into], &faces)?;
+    let back = before(c, &[from, into], &faces, None)?;
     if from != into {
         c.execute("UPDATE faces SET person=?2 WHERE person=?1", [from, into])?;
         c.execute("UPDATE people SET name=coalesce(name,(SELECT name FROM people WHERE id=?1)),pinned=1 WHERE id=?2", [from, into])?;
@@ -308,8 +333,8 @@ fn regroup(c: &Connection, mut faces: Vec<Grouped>, threshold: f32) -> R<Value> 
         let p = match person.get(&l) {
             Some(p) => *p,
             None => {
-                let p = next_id(c, "people")?;
-                c.prepare_cached("INSERT INTO people(id) VALUES(?)")?.execute([p])?;
+                c.prepare_cached(NEW_PERSON)?.execute([None::<String>])?;
+                let p = c.last_insert_rowid();
                 person.insert(l, p);
                 p
             }
@@ -447,7 +472,7 @@ enum Op {
     RenameAlbum { id: i64, name: String },
     DeleteAlbum { id: i64 },
     AddToAlbum { id: i64, ids: Vec<i64> },
-    RemoveFromAlbum { id: i64, ids: Vec<i64> },
+    RemoveFromAlbum { id: i64, ids: Vec<i64>, #[serde(default)] pairs: bool },
     Tags { limit: u32 },
     /// 连同被隐藏的同名 JPEG/HEIF 一起返回
     Twins { ids: Vec<i64> },
@@ -908,10 +933,14 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             let mut id: i64 = c.query_row("SELECT max(coalesce((SELECT max(id) FROM assets),0),(SELECT v FROM meta WHERE k='last_id'))", [], |r| r.get(0))?;
             let mut n = 0;
             for i in &items {
+                if known_by_other_case(c, &i.path)? {
+                    continue;
+                }
                 let k = ins.execute(params![i.path, i.name, i.size, i.mtime, i.taken, i.width, i.height, i.camera, i.lens, i.iso, i.aperture, i.shutter, i.focal, i.raw, batch, stem(&i.path), id + 1])?;
                 id += k as i64;
                 n += k;
             }
+            split_strangers(c)?;
             json!({"added": n, "skipped": items.len() - n, "batch": batch})
         }
         Op::Mark { ids, rating, flag, favorite, trashed, pairs } => {
@@ -940,9 +969,8 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             for f in &faces {
                 let mut e = floats(&f.embedding);
                 cull::normalize(&mut e);
-                let face = next_id(c, "faces")?;
-                exec("INSERT INTO faces(id,model,asset,x,y,w,h,quality,eyes,gaze,sharp,v) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", &[&face, &model, &id, &f.rect[0], &f.rect[1], &f.rect[2], &f.rect[3], &f.quality, &f.eyes_open, &f.gaze, &f.sharp, &(!e.is_empty()).then(|| blob(&e))])?;
-                added.push((face, f.rect));
+                exec("INSERT INTO faces(model,asset,x,y,w,h,quality,eyes,gaze,sharp,v,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,1+max(coalesce((SELECT max(id) FROM faces),0),(SELECT v FROM meta WHERE k='last_face')))", &[&model, &id, &f.rect[0], &f.rect[1], &f.rect[2], &f.rect[3], &f.quality, &f.eyes_open, &f.gaze, &f.sharp, &(!e.is_empty()).then(|| blob(&e))])?;
+                added.push((c.last_insert_rowid(), f.rect));
             }
             // 先配重合最多的一对, 挨得近的两张脸不会互换姓名
             while let Some((o, k, n)) = known.iter().enumerate().flat_map(|(k, a)| added.iter().enumerate().map(move |(n, b)| (cull::overlap(&a.0, &b.1), k, n))).max_by(|a, b| a.0.total_cmp(&b.0)) {
@@ -996,7 +1024,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             if let Some(same) = named(c, name, Some(id))? {
                 return merge(c, id, same);
             }
-            let back = before(c, &[id], &[])?;
+            let back = before(c, &[id], &[], None)?;
             exec("UPDATE people SET name=nullif(?2,'') WHERE id=?1", &[&id, &name])?;
             back
         }
@@ -1011,14 +1039,14 @@ fn write(c: &Connection, op: Op) -> R<Value> {
                 // 已有同名人物就归给他, 不另建一个
                 (None, Some(n)) => match named(c, &n, None)? {
                     Some(p) => (Some(p), None),
-                    None => (Some(next_id(c, "people")?), Some(n)),
+                    None => {
+                        exec(NEW_PERSON, &[&n])?;
+                        (Some(c.last_insert_rowid()), Some(c.last_insert_rowid()))
+                    }
                 },
                 (None, None) => (None, None),
             };
-            let back = before(c, person.as_slice(), &faces)?;
-            if let Some(n) = new {
-                exec("INSERT INTO people(id,name) VALUES(?,?)", &[&person, &n])?;
-            }
+            let back = before(c, person.as_slice(), &faces, new)?;
             if exec(&format!("UPDATE faces SET person=?2,fixed=1 WHERE id {IN_IDS}"), &[&ids_json(&faces), &person])? == 0 {
                 return Err(fail("照片刚重新分析过, 请再选一次"));
             }
@@ -1029,7 +1057,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             // 被隐藏的同名 JPEG 也要移出, 否则 RAW 一走它就冒出来
             let j = ids_json(&with_twins(c, ids, pairs)?);
             let faces: Vec<i64> = c.prepare_cached(&format!("SELECT id FROM faces WHERE person=?2 AND asset {IN_IDS}"))?.query_map(params![j, id], |r| r.get(0))?.collect::<R<_>>()?;
-            let back = before(c, &[id], &faces)?;
+            let back = before(c, &[id], &faces, None)?;
             exec(&format!("UPDATE faces SET person=NULL,fixed=1 WHERE id {IN_IDS}"), &[&ids_json(&faces)])?;
             back
         }
@@ -1041,7 +1069,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
         Op::RenameAlbum { id, name } => json!(exec("UPDATE albums SET name=?2 WHERE id=?1", &[&id, &name])?),
         Op::DeleteAlbum { id } => json!(exec("DELETE FROM albums WHERE id=?", &[&id])?),
         Op::AddToAlbum { id, ids } => json!(exec("INSERT OR IGNORE INTO album_assets SELECT ?2,value FROM json_each(?1)", &[&ids_json(&ids), &id])?),
-        Op::RemoveFromAlbum { id, ids } => json!(exec(&format!("DELETE FROM album_assets WHERE album=?2 AND asset {IN_IDS}"), &[&ids_json(&ids), &id])?),
+        Op::RemoveFromAlbum { id, ids, pairs } => json!(exec(&format!("DELETE FROM album_assets WHERE album=?2 AND asset {IN_IDS}"), &[&ids_json(&with_twins(c, ids, pairs)?), &id])?),
         Op::Relocate { items } => {
             // 新位置若已作为另一张照片导入过, 保持原样, 不合并
             let mut up = c.prepare_cached("UPDATE OR IGNORE assets SET path=?,name=?,stem=?,analyzed=CASE analyzed WHEN 3 THEN 0 ELSE analyzed END WHERE id=?")?;
@@ -1049,6 +1077,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             for i in &items {
                 n += up.execute(params![i.path, i.name, stem(&i.path), i.id])?;
             }
+            split_strangers(c)?;
             json!(n)
         }
         Op::Remove { ids } => {
@@ -1652,6 +1681,19 @@ mod tests {
         }
         spoil(&p, |i, b| b[0] == 0x0d && i % 50 == 0 && has(b, "ILCE"));
         time("抢救", &mut || println!("{}", salvage(&p, &t.1.join("r.db")).unwrap()));
+    }
+    #[test]
+    fn strangers_with_same_name_are_not_twins() {
+        let t = open("strangers"); let c = &t.0;
+        let item = |n: &str, raw: bool, cam: &str, taken: f64| json!({"path":format!("/a/{n}"),"name":n,"raw":raw,"camera":cam,"taken":taken});
+        let twins = |id: i64| c.call(&json!({"op":"twins","ids":[id]}).to_string()).unwrap();
+        // 不同相机; 同机型但不是同一次; 正常的一对 (亚秒差); 缺机型仍按文件名
+        c.call(&json!({"op":"import","items":[item("1.JPG", false, "A", 100.0), item("2.JPG", false, "B", 100.0), item("3.JPG", false, "B", 100.0), {"path":"/a/4.JPG","name":"4.JPG","taken":5.0}]}).to_string()).unwrap();
+        c.call(&json!({"op":"import","items":[item("1.NEF", true, "B", 100.0), item("2.NEF", true, "B", 900.0), item("3.NEF", true, "B", 100.4), item("4.NEF", true, "B", 100.0)]}).to_string()).unwrap();
+        assert_eq!((twins(5), twins(6), twins(7), twins(8)), (json!([5]), json!([6]), json!([3, 7]), json!([4, 8])));
+        let mut shown = ids(c, serde_json::from_value(json!({"scope":"all","pairs":true})).unwrap());
+        shown.sort();
+        assert_eq!(shown, [1, 2, 5, 6, 7, 8]);
     }
     #[test]
     fn migrates_v2_library() {

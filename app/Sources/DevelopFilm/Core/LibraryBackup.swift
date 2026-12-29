@@ -1,3 +1,4 @@
+import CDFCore
 import Foundation
 
 /// 图库数据库的自动备份与恢复。编辑、评分、人物姓名都只存在数据库里, 丢了无法重来。
@@ -92,16 +93,17 @@ enum LibraryBackup {
     // MARK: 打开
 
     /// 打开图库并逐页检查。损坏或不见时换上最近一份完好的备份; 坏文件改名保留, 从不删除。
-    static func open(in support: URL) throws -> (catalog: Catalog, note: String?) {
-        var before = try finishSwap(in: support)
-        if before == nil { before = try restoreRequested(in: support) }
-        let (c, note) = try openChecked(in: support)
+    /// 换过图库后照片编号与编辑版本会重新使用, 缩略图缓存必须一并清空, 否则会显示别的照片。
+    static func open(in support: URL, cache: URL = Catalog.cacheDirectory) throws -> (catalog: Catalog, note: String?) {
+        var before = try finishSwap(in: support, cache)
+        if before == nil { before = try restoreRequested(in: support, cache) }
+        let (c, note) = try openChecked(in: support, cache)
         let notes = [before, note].compactMap { $0 }
         return (c, notes.isEmpty ? nil : notes.joined(separator: "\n\n"))
     }
 
     /// 用户在设置里选了要恢复的备份。做不到时说明原因, 当前图库保持不变
-    private static func restoreRequested(in support: URL) throws -> String? {
+    private static func restoreRequested(in support: URL, _ cache: URL) throws -> String? {
         let fm = FileManager.default, mark = support.appending(path: marker)
         guard let name = try? String(contentsOf: mark, encoding: .utf8) else { return nil }
         let from = folder(in: support).appending(path: name)
@@ -114,10 +116,10 @@ enum LibraryBackup {
             guard try intactCopy(of: from, in: support) != nil else { return try giveUp("所选备份已损坏。") }
             try prepare("恢复前", in: support) { old in "图库已恢复到所选备份。" + (old.map { "恢复前的图库保留为「\($0)」。" } ?? "") }
         } catch { return try giveUp("\(reason(error))。可以稍后在设置里再试。") }
-        return try finishSwap(in: support)
+        return try finishSwap(in: support, cache)
     }
 
-    private static func openChecked(in support: URL) throws -> (Catalog, String?) {
+    private static func openChecked(in support: URL, _ cache: URL) throws -> (Catalog, String?) {
         let fm = FileManager.default, db = support.appending(path: "Library.db")
         // 图库放在外接磁盘上 (符号链接) 而磁盘没接: 不是丢了, 不能换
         if (try? fm.destinationOfSymbolicLink(atPath: db.path)) != nil, !fm.fileExists(atPath: db.path) {
@@ -128,7 +130,7 @@ enum LibraryBackup {
         if missing {
             if gone, list(in: support).isEmpty, size(URL(fileURLWithPath: db.path + "-wal")) == 0 { return (try Catalog(url: db), nil) } // 第一次使用
             var none: Catalog?
-            return try recover(gone ? "找不到图库数据库文件" : "图库数据库变成了空文件", &none, in: support, readable: false)
+            return try recover(gone ? "找不到图库数据库文件" : "图库数据库变成了空文件", &none, in: support, cache, readable: false)
         }
         // 损坏常常只在某一页, 打开时不报错, 用到那一页才出错, 所以必须主动检查
         var partial: Catalog?
@@ -143,17 +145,17 @@ enum LibraryBackup {
                 partial = c
             } catch { guard isDamage(error.localizedDescription) else { throw error } }
         }
-        return try recover("图库数据库已损坏", &partial, in: support, readable: true)
+        return try recover("图库数据库已损坏", &partial, in: support, cache, readable: true)
     }
 
     /// 依次尝试: 最近的完好备份 → 抢救还能读的内容 → 继续用损坏的图库 → 空图库。
     /// 只要有一步是因为磁盘、权限等暂时的问题没做成, 就不往更差的一步走。
-    private static func recover(_ what: String, _ partial: inout Catalog?, in support: URL, readable: Bool) throws -> (Catalog, String?) {
+    private static func recover(_ what: String, _ partial: inout Catalog?, in support: URL, _ cache: URL, readable: Bool) throws -> (Catalog, String?) {
         let db = support.appending(path: "Library.db"), backups = list(in: support)
         func swap(_ partial: inout Catalog?, _ note: (String) -> String) throws -> (Catalog, String?) {
             partial = nil // 先关闭再替换, 否则它关闭时会删掉新图库的日志
             try prepare("损坏", in: support) { old in note(old.map { "原来的文件保留为「\($0)」。" } ?? "") }
-            let text = try finishSwap(in: support)
+            let text = try finishSwap(in: support, cache)
             return (try Catalog(url: db), text)
         }
         var trouble: String?
@@ -220,6 +222,8 @@ enum LibraryBackup {
         return nil
     }
 
+    private static func clear(_ cache: URL) { _ = df_cache_trim(cache.path(percentEncoded: false), 0) }
+
     /// checking 里已是完好的新图库。把原图库另存一份, 再写下 record。出错时一切照旧
     private static func prepare(_ why: String, in support: URL, note: (String?) -> String) throws {
         let fm = FileManager.default, db = support.appending(path: "Library.db"), new = support.appending(path: checking)
@@ -250,7 +254,7 @@ enum LibraryBackup {
     }
 
     /// 把 checking 换成正式图库。每一步都可以重做; 返回给用户的说明, 没有进行中的替换时为空
-    private static func finishSwap(in support: URL) throws -> String? {
+    private static func finishSwap(in support: URL, _ cache: URL) throws -> String? {
         let fm = FileManager.default, r = support.appending(path: record), new = support.appending(path: checking), db = support.appending(path: "Library.db")
         guard fm.fileExists(atPath: r.path) else { return nil }
         let note = try String(contentsOf: r, encoding: .utf8)
@@ -266,6 +270,7 @@ enum LibraryBackup {
             try? flush(support)
             onStep?()
         }
+        clear(cache) // 在删掉 record 之前: 中断后重做时会再清一次
         let mark = support.appending(path: marker)
         if fm.fileExists(atPath: mark.path) { try fm.removeItem(at: mark); onStep?() }
         try fm.removeItem(at: r)

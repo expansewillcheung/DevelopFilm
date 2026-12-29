@@ -616,7 +616,11 @@ final class Renderer: @unchecked Sendable {
         try FileManager.default.createDirectory(at: lutDirectory, withIntermediateDirectories: true)
         let name = url.deletingPathExtension().lastPathComponent
         try data.write(to: lutDirectory.appending(path: name + ".cube"), options: .atomic)
-        shared.encodeQueue.async { shared.luts[name] = nil }
+        shared.encodeQueue.async {
+            shared.luts[name] = nil
+            // 同名重新导入时, 正打开的照片要换上新的
+            Task { @MainActor in EditSession.current?.lutChanged(name) }
+        }
         return name
     }
 

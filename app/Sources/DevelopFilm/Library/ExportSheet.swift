@@ -57,6 +57,7 @@ struct ExportSheet: View {
                     preset("分享", ExportOptions(format: .jpeg, quality: 0.85, longEdge: 2048, colorSpace: .sRGB))
                     preset("高质量", ExportOptions(format: .heif, quality: 0.95, longEdge: nil, colorSpace: .displayP3))
                     preset("印刷 / 归档", ExportOptions(format: .tiff16, quality: 1, longEdge: nil, colorSpace: .displayP3, keepLocation: true))
+                        .help("无压缩损失, 并保留拍摄地点")
                 }
             }
             Section("格式") {
@@ -67,7 +68,7 @@ struct ExportSheet: View {
                 }
                 if options.format == .heif { Toggle("10 位色深", isOn: $options.bitDepth10) }
                 if isOriginal {
-                    Text("原样拷贝源文件, 不包含任何编辑效果。").font(.callout).foregroundStyle(.secondary)
+                    Text("原样拷贝源文件, 不包含任何编辑效果; 文件里的拍摄信息与地点 (GPS) 也会一并保留。").font(.callout).foregroundStyle(.secondary)
                 } else {
                     Picker("色彩空间", selection: $options.colorSpace) { ForEach(ExportOptions.Space.allCases) { Text($0.title).tag($0) } }
                 }
@@ -86,6 +87,7 @@ struct ExportSheet: View {
                 Section("信息") {
                     Toggle("保留拍摄信息 (EXIF)", isOn: $options.keepMetadata)
                     Toggle("保留拍摄地点", isOn: $options.keepLocation).disabled(!options.keepMetadata)
+                    if options.keepLocation, options.keepMetadata { Text("导出的文件会带有拍摄地点 (GPS)。对外分享前请确认。").font(.callout).foregroundStyle(.secondary) }
                 }
             }
             Section("存储") {
