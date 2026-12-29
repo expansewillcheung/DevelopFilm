@@ -201,12 +201,22 @@ pub fn cluster(emb: &[Vec<f32>], quality: &[f32], threshold: f32) -> Vec<usize> 
         while p[i] != i { p[i] = p[p[i]]; i = p[i]; }
         i
     }
+    // 从最像的一对开始合并, 每次都用合并后的类心再比一次: 只看两两相近的话,
+    // 甲像乙、乙像丙, 一路连下去会把毫不相像的人并成一个
+    let mut near: Vec<(f32, usize, usize)> = vec![];
     for a in 0..cs.len() {
-        for b in a + 1..cs.len() {
-            if cosine(&cs[a].unit, &cs[b].unit) > threshold + 0.03 {
-                let (x, y) = (root(&mut parent, a), root(&mut parent, b));
-                parent[x.max(y)] = x.min(y);
-            }
+        near.extend((a + 1..cs.len()).map(|b| (cosine(&cs[a].unit, &cs[b].unit), a, b)).filter(|n| n.0 > threshold + 0.03));
+    }
+    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, a, b) in near {
+        let (x, y) = (root(&mut parent, a), root(&mut parent, b));
+        if x != y && cosine(&cs[x].unit, &cs[y].unit) > threshold + 0.03 {
+            let (x, y) = (x.min(y), x.max(y));
+            parent[y] = x;
+            let sum = std::mem::take(&mut cs[y].sum);
+            cs[x].sum.iter_mut().zip(&sum).for_each(|(a, b)| *a += b);
+            cs[x].unit = cs[x].sum.clone();
+            normalize(&mut cs[x].unit);
         }
     }
     let mut names = std::collections::HashMap::new();
@@ -274,5 +284,16 @@ mod tests {
         let e: Vec<_> = [0.0, 0.05, 1.5, 1.55, 0.02].map(mk).into();
         let l = cluster(&e, &[0.9, 0.5, 0.8, 0.4, 0.3], 0.95);
         assert!(l[0] == l[1] && l[1] == l[4] && l[2] == l[3] && l[0] != l[2]);
+    }
+    /// 六组脸依次相近, 首尾相差 145°: 不能因为中间逐个相近就连成一个人
+    #[test]
+    fn chain_of_lookalikes_is_not_one_person() {
+        let mk = |deg: f32| vec![deg.to_radians().cos(), deg.to_radians().sin()];
+        // 高质量的脸每隔 29° 各立一类 (cos < 0.88), 其余把类心往中间拉到相隔约 24° (cos > 0.91)
+        let mut e: Vec<_> = (0..6).map(|i| mk(29.0 * i as f32)).collect();
+        for i in 0..6 { e.extend((0..30).map(|_| mk(29.0 * i as f32 + 5.0 * (2.5 - i as f32)))); }
+        let q: Vec<_> = (0..e.len()).map(|i| if i < 6 { 0.9 } else { 0.5 }).collect();
+        let l = cluster(&e, &q, 0.88);
+        assert!(l[0] != l[5] && l[0] == l[6], "首尾相似度 {:.2} 却是同一人", cosine(&e[0], &e[5]));
     }
 }

@@ -36,13 +36,14 @@ struct PeopleView: View {
             }
         }
         .safeAreaBar(edge: .bottom) { ActivityBar() }
+        .safeAreaInset(edge: .top) { FaceModelNotice().padding(.horizontal, 24) }
         .alert("人物姓名", isPresented: present($renaming), presenting: renaming) { p in
             TextField("姓名", text: $name)
             Button("取消", role: .cancel) {}
             Button("保存") { rename(p) }
         } message: { p in
-            let same = store.people.contains { $0.id != p.id && $0.name == name && !name.isEmpty }
-            Text(same ? "已有同名人物, 保存后会合并。" : "命名后可在搜索框中按姓名查找。")
+            let same = store.people.contains { $0.id != p.id && $0.name == name.trimmingCharacters(in: .whitespacesAndNewlines) }
+            Text(same ? "已有同名人物, 保存后会合并, 可以撤销。" : "命名后可在搜索框中按姓名查找。")
         }
         .sheet(item: $merging) { p in MergeSheet(source: p.source, target: p.target) }
     }
@@ -76,13 +77,18 @@ struct PeopleView: View {
     private func rename(_ p: Person) {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !n.isEmpty else { return }
-        store.perform {
-            if let same = store.people.first(where: { $0.id != p.id && $0.name == n }) {
-                try await Catalog.shared.mergePerson(p.id, into: same.id)
-            } else {
-                try await Catalog.shared.renamePerson(p.id, to: n)
-            }
+        store.changePeople(p.name == nil ? "命名人物" : "重命名人物") { try await Catalog.shared.renamePerson(p.id, to: n) } // 同名时由核心合并
+    }
+}
+
+/// 人脸模型载入失败或换过模型时的说明, 平时不占位置
+struct FaceModelNotice: View {
+    @State private var text: String?
+    var body: some View {
+        Group {
+            if let text { Label(text, systemImage: "exclamationmark.triangle").font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8) }
         }
+        .task(id: AnalysisQueue.shared.isRunning) { text = await FaceEmbedder.shared.notice() }
     }
 }
 
@@ -110,7 +116,7 @@ private struct CroppedFace: View {
             if let image { Image(decorative: image, scale: 1).resizable().interpolation(.high).scaledToFill().frame(width: side, height: side) }
             else { Image(systemName: "person.fill").font(.largeTitle).foregroundStyle(.secondary) }
         }
-        .task(id: id) {
+        .task(id: [CGFloat(id), rect.minX, rect.minY, rect.width, rect.height]) { // 封面可能换成同一张照片里的另一张脸
             guard let full = await ThumbnailService.shared.image(id: id, version: 0, isEdited: false, pixel: 2048), !Task.isCancelled else { return }
             let (w, h) = (CGFloat(full.width), CGFloat(full.height))
             let s = min(max(rect.width * w, rect.height * h) * 1.6, min(w, h))
@@ -144,13 +150,18 @@ private struct MergeSheet: View {
                 .tag(p.id)
             }
             .scrollContentBackground(.hidden)
+            .safeAreaInset(edge: .bottom) {
+                if let a = source.name, let b = store.people.first(where: { $0.id == target })?.name {
+                    Text("合并后使用「\(b)」, 不再保留「\(a)」。可以撤销。").font(.callout).foregroundStyle(.secondary).padding(8)
+                }
+            }
             .navigationTitle("将「\(source.name ?? "未命名")」合并到")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("合并") {
                         guard let target else { return }
-                        store.perform { try await Catalog.shared.mergePerson(source.id, into: target) } // 名字由核心保留
+                        store.changePeople("合并人物") { try await Catalog.shared.mergePerson(source.id, into: target) } // 名字由核心保留
                         dismiss()
                     }
                     .disabled(target == nil)
@@ -186,7 +197,7 @@ struct FacesSheet: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         }
         .frame(width: 420, height: 400)
-        .task { await load() }
+        .task(id: store.people) { await load() } // 撤销或重新分组后, 显示的归属也要跟上
         .alert("新人物", isPresented: present($naming), presenting: naming) { f in
             TextField("姓名", text: $name)
             Button("取消", role: .cancel) {}
@@ -218,9 +229,14 @@ struct FacesSheet: View {
     private func load() async { faces = (try? await Catalog.shared.detail(assetID))?.faces ?? [] }
 
     private func assign(_ f: Face, person: Int64? = nil, name: String? = nil) {
-        store.perform {
-            try await Catalog.shared.assignFaces([f.id], person: person, name: name)
+        store.changePeople("更正人脸") {
+            let before: String
+            do { before = try await Catalog.shared.assignFaces([f.id], person: person, name: name) } catch {
+                await load() // 照片刚重新分析过, 换成新的脸再让用户选
+                throw error
+            }
             await load()
+            return before
         }
     }
 }

@@ -112,6 +112,9 @@ enum PickSelfTest {
         await store.undoManager.undo()
         let restored = try await settle((1, -1)), back = try await marks()
         check(after == [.reject, .pick, .pick, .reject, .none] && restored && back == [.reject, .none, .pick, .none, .none], "图库: 手动标记在应用与撤销后都不变")
+        // 后面的检查也需要空图库
+        await MainActor.run { store.undoManager.removeAllActions() }
+        try await Catalog.shared.remove(try await Catalog.shared.cells(AssetFilter()).map(\.id), moveFilesToTrash: false)
     }
 
     /// 1、2 是连拍, 5 没分析

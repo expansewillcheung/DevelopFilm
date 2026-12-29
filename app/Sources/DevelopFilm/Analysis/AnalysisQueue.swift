@@ -165,7 +165,7 @@ enum PhotoAnalyzer {
             "sharp": Double(whole), "featureless": featureless, "aesthetic": Double(l?.overallScore ?? 0), "utility": l?.isUtility ?? false, "smudge": Double((await smudge)?.confidence ?? 0),
             "clip_high": Double(light.high), "clip_low": Double(light.low), "ev": Double(light.ev),
         ]
-        return ["id": id, "metrics": metrics, "faces": faceItems, "tags": tags.map { [$0.identifier, Double($0.confidence)] as [Any] }, "print": (await print)?.floats.base64 ?? ""]
+        return ["id": id, "metrics": metrics, "faces": faceItems, "model": await FaceEmbedder.shared.effectiveModel, "tags": tags.map { [$0.identifier, Double($0.confidence)] as [Any] }, "print": (await print)?.floats.base64 ?? ""]
     }
 
     /// 缩小到 1/8 后是否还有轮廓。失焦只抹掉细节, 大的明暗交界缩小后又会变得陡峭;

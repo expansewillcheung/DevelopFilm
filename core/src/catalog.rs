@@ -4,9 +4,9 @@
 //! 网格查询只返回定长的 `Cell`, 十万张照片一次查询约 3 MB, 不做 JSON 编解码。
 use crate::cull::{self, FaceInfo, Metrics, Shot};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as Sql};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Mutex};
+use std::{collections::{HashMap, HashSet}, path::Path, sync::Mutex};
 
 mod pick;
 
@@ -100,6 +100,215 @@ fn migrate(c: &mut Connection) -> R<()> {
     Ok(())
 }
 
+// ---- 人物 ----
+
+/// 人物功能新增的列, 未改 user_version, 可并入下一次升级。
+/// faces.model: 特征来自哪个嵌入模型 (0 = 系统特征, -1 = 模型没能载入)。不同模型的特征与阈值都不能混用
+fn people_columns(c: &Connection) -> R<()> {
+    if !c.prepare("SELECT 1 FROM pragma_table_info('faces') WHERE name='model'")?.exists([])? {
+        c.execute_batch("ALTER TABLE faces ADD COLUMN model INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    c.execute_batch("CREATE INDEX IF NOT EXISTS i_face_model ON faces(model, asset);")
+}
+
+fn fail(text: &str) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(text.into())
+}
+/// 人物与脸的编号永不复用: 打开着的人物页、更正面板与撤销记录都按编号指认, 复用会改到别人头上
+fn next_id(c: &Connection, table: &str) -> R<i64> {
+    c.prepare_cached(&format!("INSERT INTO meta VALUES('last_{table}',(SELECT coalesce(max(id),0)+1 FROM {table})) ON CONFLICT(k) DO UPDATE SET v=max(v+1,excluded.v) RETURNING v"))?.query_row([], |r| r.get(0))
+}
+fn need_person(c: &Connection, id: i64) -> R<()> {
+    if c.prepare_cached("SELECT 1 FROM people WHERE id=?")?.exists([id])? { Ok(()) } else { Err(fail("这个人物已不存在, 可能刚被合并或重新分组")) }
+}
+
+/// 人物操作之前的样子, 供撤销。界面原样保管, 不解读
+#[derive(Serialize, Deserialize)]
+struct Before { people: Vec<KeptPerson>, faces: Vec<KeptFace> }
+#[derive(Serialize, Deserialize)]
+struct KeptPerson { id: i64, exists: bool, name: Option<String>, pinned: bool }
+/// 同时记下位置: 重新分析会换掉脸的编号
+#[derive(Serialize, Deserialize)]
+struct KeptFace { id: i64, asset: i64, rect: [f32; 4], person: Option<i64>, fixed: bool }
+
+fn before(c: &Connection, people: &[i64], faces: &[i64]) -> R<Value> {
+    let faces: Vec<KeptFace> = c
+        .prepare_cached(&format!("SELECT id,asset,x,y,w,h,person,fixed FROM faces WHERE id {IN_IDS}"))?
+        .query_map([ids_json(faces)], |r| Ok(KeptFace { id: r.get(0)?, asset: r.get(1)?, rect: [r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?], person: r.get(6)?, fixed: r.get(7)? }))?
+        .collect::<R<_>>()?;
+    let ids: std::collections::BTreeSet<i64> = people.iter().copied().chain(faces.iter().filter_map(|f| f.person)).collect();
+    let mut get = c.prepare_cached("SELECT name,pinned FROM people WHERE id=?")?;
+    let people = ids
+        .into_iter()
+        .map(|id| {
+            let p = get.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let exists = p.is_some();
+            let (name, pinned) = p.unwrap_or_default();
+            Ok(KeptPerson { id, exists, name, pinned })
+        })
+        .collect::<R<_>>()?;
+    Ok(json!(serde_json::to_string(&Before { people, faces }).unwrap()))
+}
+
+/// 回到 b 记下的样子, 返回此刻的样子供重做
+fn restore(c: &Connection, b: &Before) -> R<Value> {
+    let mut at = c.prepare_cached("SELECT id,x,y,w,h FROM faces WHERE asset=?")?;
+    let mut used = HashSet::new();
+    let mut found: Vec<(i64, &KeptFace)> = vec![];
+    for k in &b.faces {
+        let now: Vec<(i64, [f32; 4])> = at.query_map([k.asset], |r| Ok((r.get(0)?, [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?])))?.collect::<R<_>>()?;
+        let near = || now.iter().filter(|f| !used.contains(&f.0)).map(|f| (cull::overlap(&f.1, &k.rect), f.0)).filter(|n| n.0 >= 0.3).max_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1);
+        if let Some(id) = now.iter().map(|f| f.0).find(|id| *id == k.id).or_else(near) {
+            used.insert(id);
+            found.push((id, k));
+        }
+    }
+    let back = before(c, &b.people.iter().map(|p| p.id).collect::<Vec<_>>(), &found.iter().map(|f| f.0).collect::<Vec<_>>())?;
+    for p in b.people.iter().filter(|p| p.exists) {
+        c.prepare_cached("INSERT INTO people(id,name,pinned) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,pinned=excluded.pinned")?.execute(params![p.id, p.name, p.pinned])?;
+    }
+    for (id, k) in found {
+        c.prepare_cached("UPDATE faces SET person=?2,fixed=?3 WHERE id=?1")?.execute(params![id, k.person, k.fixed])?;
+    }
+    for p in b.people.iter().filter(|p| !p.exists) {
+        c.prepare_cached("DELETE FROM people WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM faces WHERE person=?1)")?.execute([p.id])?;
+    }
+    Ok(back)
+}
+
+fn merge(c: &Connection, from: i64, into: i64) -> R<Value> {
+    need_person(c, from)?;
+    need_person(c, into)?;
+    let faces: Vec<i64> = c.prepare_cached("SELECT id FROM faces WHERE person=?")?.query_map([from], |r| r.get(0))?.collect::<R<_>>()?;
+    let back = before(c, &[from, into], &faces)?;
+    if from != into {
+        c.execute("UPDATE faces SET person=?2 WHERE person=?1", [from, into])?;
+        c.execute("UPDATE people SET name=coalesce(name,(SELECT name FROM people WHERE id=?1)),pinned=1 WHERE id=?2", [from, into])?;
+        c.execute("DELETE FROM people WHERE id=?", [from])?;
+    }
+    Ok(back)
+}
+
+/// 参与分组的一张脸
+struct Grouped { id: i64, v: Vec<f32>, quality: f32, label: usize }
+
+/// 分组前半: 读出特征并聚类。脸多时要算好几秒, 只在读取时占用连接, 不挡住评分与浏览
+fn group(c: &Mutex<Connection>, threshold: f32, model: i64) -> R<Vec<Grouped>> {
+    let mut all: Vec<Grouped> = c
+        .lock()
+        .unwrap()
+        .prepare_cached("SELECT id,v,quality FROM faces WHERE v IS NOT NULL AND model=? AND NOT (fixed=1 AND person IS NULL)")?
+        .query_map([model], |r| Ok(Grouped { id: r.get(0)?, v: unblob(&r.get::<_, Vec<u8>>(1)?), quality: r.get(2)?, label: 0 }))?
+        .collect::<R<_>>()?;
+    label(&mut all, threshold, 0);
+    Ok(all)
+}
+/// 聚类并写入从 first 起的类别号
+fn label(faces: &mut [Grouped], threshold: f32, first: usize) {
+    let emb: Vec<_> = faces.iter_mut().map(|f| std::mem::take(&mut f.v)).collect();
+    let q: Vec<_> = faces.iter().map(|f| f.quality).collect();
+    let l = cull::cluster(&emb, &q, threshold);
+    for ((f, v), l) in faces.iter_mut().zip(emb).zip(l) {
+        (f.v, f.label) = (v, first + l);
+    }
+}
+fn centers<'a, K: std::hash::Hash + Eq>(faces: impl Iterator<Item = (K, &'a Vec<f32>)>) -> HashMap<K, Vec<f32>> {
+    let mut m: HashMap<K, Vec<f32>> = HashMap::new();
+    for (k, v) in faces {
+        m.entry(k).or_insert_with(|| vec![0.0; v.len()]).iter_mut().zip(v).for_each(|(a, b)| *a += b);
+    }
+    m.values_mut().for_each(|v| cull::normalize(v));
+    m
+}
+
+/// 分组后半: 把聚类结果落到人物上。计算期间用户可能改过归属, 一律以此刻库里的为准; 新增的脸留到下次
+fn regroup(c: &Connection, mut faces: Vec<Grouped>, threshold: f32) -> R<Value> {
+    struct Now { asset: i64, person: Option<i64>, named: bool, fixed: bool }
+    let now: HashMap<i64, Now> = c
+        .prepare_cached("SELECT f.id,f.asset,f.person,p.name IS NOT NULL OR p.pinned IS 1,f.fixed FROM faces f LEFT JOIN people p ON p.id=f.person")?
+        .query_map([], |r| Ok((r.get(0)?, Now { asset: r.get(1)?, person: r.get(2)?, named: r.get(3)?, fixed: r.get(4)? })))?
+        .collect::<R<_>>()?;
+    faces.retain(|f| now.get(&f.id).is_some_and(|n| !(n.fixed && n.person.is_none())));
+    // 已命名或手动合并的人物继承到新类, 重新聚类不丢名字。同类里有两位时, 每张脸归更像的那位, 不按人多少一边倒。
+    // 逐张改过的脸不算: 它本来就与周围不同, 否则会把整组都带过去
+    let mut known: HashMap<usize, Vec<(i64, Vec<f32>)>> = HashMap::new();
+    let sure = faces.iter().filter(|f| now[&f.id].named && !now[&f.id].fixed);
+    for ((l, p), v) in centers(sure.map(|f| ((f.label, now[&f.id].person.unwrap()), &f.v))) {
+        known.entry(l).or_default().push((p, v));
+    }
+    let mut middle = centers(faces.iter().map(|f| (f.label, &f.v)));
+    let mut next = faces.iter().map(|f| f.label + 1).max().unwrap_or(0);
+    faces.retain(|f| !now[&f.id].named && !now[&f.id].fixed); // 用户确认过的归属不动
+
+    // 一张照片里的两张脸通常是两个人: 每人只留最像的一张, 多出来的另行分组
+    let mut taken: HashSet<(i64, i64)> = now.values().filter(|n| n.named || n.fixed).filter_map(|n| Some((n.asset, n.person?))).collect();
+    let (hits, mut rest): (Vec<_>, Vec<_>) = faces.into_iter().partition(|f| known.contains_key(&f.label));
+    let mut hits: Vec<(f32, i64, Grouped)> = hits
+        .into_iter()
+        .map(|f| {
+            let (s, p) = known[&f.label].iter().map(|(p, v)| (cull::cosine(v, &f.v), *p)).max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1))).unwrap();
+            (s, p, f)
+        })
+        .collect();
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.2.id.cmp(&b.2.id)));
+    let (mut target, mut extra, mut settled): (Vec<(i64, i64)>, Vec<Grouped>, Vec<(i64, usize)>) = Default::default();
+    for (_, p, f) in hits {
+        if taken.insert((now[&f.id].asset, p)) { target.push((f.id, p)) } else { extra.push(f) }
+    }
+    loop {
+        let mut ranked: Vec<(f32, Grouped)> = rest.drain(..).map(|f| (cull::cosine(&middle[&f.label], &f.v), f)).collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+        let mut seen = HashSet::new();
+        for (_, f) in ranked {
+            if seen.insert((now[&f.id].asset, f.label)) { settled.push((f.id, f.label)) } else { extra.push(f) }
+        }
+        if extra.is_empty() {
+            break;
+        }
+        label(&mut extra, threshold, next);
+        next += extra.len();
+        middle = centers(extra.iter().map(|f| (f.label, &f.v)));
+        rest.append(&mut extra);
+    }
+
+    // 未命名人物也尽量沿用原编号: 正打开着的人物页不会因重新分组变空
+    let mut old: HashMap<(usize, i64), usize> = HashMap::new();
+    for (id, l) in &settled {
+        if let Some(p) = now[id].person {
+            *old.entry((*l, p)).or_default() += 1;
+        }
+    }
+    let mut old: Vec<_> = old.into_iter().collect();
+    old.sort_by_key(|((l, p), n)| (std::cmp::Reverse(*n), *p, *l));
+    let (mut used, mut person) = (HashSet::new(), HashMap::new());
+    for ((l, p), _) in old {
+        if !person.contains_key(&l) && used.insert(p) {
+            person.insert(l, p);
+        }
+    }
+    settled.sort_unstable();
+    for (id, l) in settled {
+        let p = match person.get(&l) {
+            Some(p) => *p,
+            None => {
+                let p = next_id(c, "people")?;
+                c.prepare_cached("INSERT INTO people(id) VALUES(?)")?.execute([p])?;
+                person.insert(l, p);
+                p
+            }
+        };
+        target.push((id, p));
+    }
+    let mut up = c.prepare_cached("UPDATE faces SET person=?2 WHERE id=?1")?;
+    for (id, p) in &target {
+        if now[id].person != Some(*p) {
+            up.execute([id, p])?;
+        }
+    }
+    c.execute("DELETE FROM people WHERE name IS NULL AND id NOT IN (SELECT person FROM faces WHERE person IS NOT NULL)", [])?;
+    Ok(json!(target.iter().map(|t| t.1).collect::<HashSet<_>>().len()))
+}
+
 /// assets.analyzed 的取值: 0 等待分析, 1 已分析
 const SKIPPED: i64 = 2; // 文件损坏或曾导致崩溃, 只在用户要求时重试
 const UNREACHABLE: i64 = 3; // 原文件暂时读不到, 之后自动重试
@@ -189,7 +398,7 @@ enum Op {
     SaveEdit { ids: Vec<i64>, edit: Option<String> },
     Edit { id: i64 },
     Pending { limit: u32 },
-    SaveAnalysis { id: i64, metrics: Metrics, faces: Vec<FaceInfo>, tags: Vec<(String, f32)>, print: String },
+    SaveAnalysis { id: i64, metrics: Metrics, faces: Vec<FaceInfo>, tags: Vec<(String, f32)>, print: String, #[serde(default)] model: i64 },
     /// 分析失败也要标记, 否则会无限重试。missing: 原文件暂时读不到, 读得到后由 Requeue 重来
     SkipAnalysis { id: i64, #[serde(default)] missing: bool },
     /// 曾经读不到原文件的照片
@@ -202,14 +411,20 @@ enum Op {
     Choose(pick::Request),
     ApplyPicks(pick::Apply),
     UndoPicks(pick::Applied),
-    Cluster { threshold: f32 },
+    /// model: 当前嵌入模型。其他模型留下的脸保持原样, 等重新分析
+    Cluster { threshold: f32, #[serde(default)] model: i64 },
+    /// 有多少张照片的脸不是用当前模型分析的
+    StaleFaces { model: i64 },
     People { #[serde(default)] pairs: bool },
+    /// 以下几项都返回操作前的状态, 交给 RestorePeople 即撤销。改成已有的姓名 = 合并到那个人
     RenamePerson { id: i64, name: String },
     MergePeople { from: i64, into: i64 },
     /// 指定这些脸是谁。person 与 name 都为空 = 不属于任何人物
     AssignFaces { faces: Vec<i64>, person: Option<i64>, name: Option<String> },
-    /// 这些照片里的脸不是此人。返回移出的脸, 供撤销
-    RemoveFromPerson { id: i64, ids: Vec<i64> },
+    /// 这些照片里的脸不是此人
+    RemoveFromPerson { id: i64, ids: Vec<i64>, #[serde(default)] pairs: bool },
+    /// 返回恢复前的状态, 供重做
+    RestorePeople { state: String },
     Albums { #[serde(default)] pairs: bool },
     CreateAlbum { name: String },
     RenameAlbum { id: i64, name: String },
@@ -484,6 +699,7 @@ impl Catalog {
         let mut w = connect(path)?;
         w.execute_batch(SCHEMA)?;
         migrate(&mut w)?;
+        people_columns(&w)?;
         let r = connect(path)?;
         r.execute_batch("PRAGMA query_only=ON;")?;
         Ok(Catalog { write: Mutex::new(w), read: Mutex::new(r), path: path.into() })
@@ -585,7 +801,7 @@ impl Catalog {
     }
 
     fn run(&self, op: Op) -> R<Value> {
-        let read_only = matches!(op, Op::Detail { .. } | Op::Edit { .. } | Op::Pending { .. } | Op::People { .. } | Op::Albums { .. } | Op::Check | Op::Unreachable | Op::Tags { .. } | Op::Paths | Op::Twins { .. } | Op::Counts { .. });
+        let read_only = matches!(op, Op::Detail { .. } | Op::Edit { .. } | Op::Pending { .. } | Op::People { .. } | Op::Albums { .. } | Op::Check | Op::Unreachable | Op::Tags { .. } | Op::Paths | Op::StaleFaces { .. } | Op::Twins { .. } | Op::Counts { .. });
         if read_only {
             return read(&self.read.lock().unwrap(), op);
         }
@@ -600,9 +816,10 @@ impl Catalog {
             self.write.lock().unwrap().execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;")?;
             return Ok(json!(null));
         }
+        let grouped = if let Op::Cluster { threshold, model } = op { Some((group(&self.read, threshold, model)?, threshold)) } else { None };
         let mut c = self.write.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let v = write(&tx, op)?;
+        let v = if let Some((faces, threshold)) = grouped { regroup(&tx, faces, threshold)? } else { write(&tx, op)? };
         tx.commit()?;
         Ok(v)
     }
@@ -651,6 +868,7 @@ fn read(c: &Connection, op: Op) -> R<Value> {
             let v = q.query_map([], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "path": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "size": r.get::<_, i64>(3)?, "mtime": r.get::<_, f64>(4)?, "taken": r.get::<_, f64>(5)?})))?;
             json!(v.collect::<R<Vec<_>>>()?)
         }
+        Op::StaleFaces { model } => json!(c.prepare_cached("SELECT count(DISTINCT f.asset) FROM faces f JOIN assets a ON a.id=f.asset WHERE f.model<>? AND a.trashed=0")?.query_row([model], |r| r.get::<_, i64>(0))?),
         Op::Twins { ids } => json!(with_twins(c, ids, true)?),
         Op::Counts { pairs } => c
             .prepare_cached(&format!("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0 AND NOT {HIDDEN_TWIN}),max(batch) FROM assets a{}", if pairs { format!(" WHERE NOT {HIDDEN_TWIN}") } else { String::new() }))?
@@ -687,7 +905,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             json!(n)
         }
         Op::SaveEdit { ids, edit } => json!(exec(&format!("UPDATE assets SET edit=?2,version=version+1 WHERE id {IN_IDS}"), &[&ids_json(&ids), &edit])?),
-        Op::SaveAnalysis { id, metrics, faces, tags, print } => {
+        Op::SaveAnalysis { id, metrics, faces, tags, print, model } => {
             let (score, issues) = cull::evaluate(&metrics, &faces);
             let n = exec("UPDATE assets SET analyzed=1,score=?2,issues=?3,metrics=?4 WHERE id=?1", &[&id, &score, &issues, &serde_json::to_string(&metrics).unwrap()])?;
             if n == 0 {
@@ -704,8 +922,9 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             for f in &faces {
                 let mut e = floats(&f.embedding);
                 cull::normalize(&mut e);
-                exec("INSERT INTO faces(asset,x,y,w,h,quality,eyes,gaze,sharp,v) VALUES(?,?,?,?,?,?,?,?,?,?)", &[&id, &f.rect[0], &f.rect[1], &f.rect[2], &f.rect[3], &f.quality, &f.eyes_open, &f.gaze, &f.sharp, &(!e.is_empty()).then(|| blob(&e))])?;
-                added.push((c.last_insert_rowid(), f.rect));
+                let face = next_id(c, "faces")?;
+                exec("INSERT INTO faces(id,model,asset,x,y,w,h,quality,eyes,gaze,sharp,v) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", &[&face, &model, &id, &f.rect[0], &f.rect[1], &f.rect[2], &f.rect[3], &f.quality, &f.eyes_open, &f.gaze, &f.sharp, &(!e.is_empty()).then(|| blob(&e))])?;
+                added.push((face, f.rect));
             }
             // 先配重合最多的一对, 挨得近的两张脸不会互换姓名
             while let Some((o, k, n)) = known.iter().enumerate().flat_map(|(k, a)| added.iter().enumerate().map(move |(n, b)| (cull::overlap(&a.0, &b.1), k, n))).max_by(|a, b| a.0.total_cmp(&b.0)) {
@@ -752,92 +971,51 @@ fn write(c: &Connection, op: Op) -> R<Value> {
         }
         Op::ApplyPicks(a) => json!(pick::apply(c, a)?),
         Op::UndoPicks(a) => { pick::undo(c, a)?; json!(null) }
-        Op::Cluster { threshold } => {
-            let rows: Vec<(i64, Vec<f32>, f32, Option<i64>, bool, bool)> = c
-                .prepare_cached("SELECT f.id,f.v,f.quality,f.person,p.name IS NOT NULL OR p.pinned IS 1,f.fixed FROM faces f LEFT JOIN people p ON p.id=f.person WHERE f.v IS NOT NULL AND NOT (f.fixed=1 AND f.person IS NULL)")?
-                .query_map([], |r| Ok((r.get(0)?, unblob(&r.get::<_, Vec<u8>>(1)?), r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
-                .collect::<R<_>>()?;
-            let emb: Vec<_> = rows.iter().map(|r| r.1.clone()).collect();
-            let q: Vec<_> = rows.iter().map(|r| r.2).collect();
-            let labels = cull::cluster(&emb, &q, threshold);
-            // 已命名或手动合并的人物按多数票继承到新类, 重新聚类不丢名字。
-            // 逐张改过的脸不投票: 它本来就与周围不同, 否则会把整组都带过去
-            let mut votes: std::collections::HashMap<usize, std::collections::HashMap<i64, usize>> = Default::default();
-            for (r, &l) in rows.iter().zip(&labels) {
-                if let (Some(p), true, false) = (r.3, r.4, r.5) {
-                    *votes.entry(l).or_default().entry(p).or_default() += 1;
-                }
+        Op::RenamePerson { id, name } => {
+            need_person(c, id)?;
+            let name = name.trim();
+            // 在库里查同名, 不靠界面: 照片都在废纸篓的人物不会显示, 否则会出现两个同名的人
+            if let Some(same) = c.query_row("SELECT id FROM people WHERE name=? AND id<>? ORDER BY id LIMIT 1", params![name, id], |r| r.get(0)).optional()? {
+                return merge(c, id, same);
             }
-            let mut target: std::collections::HashMap<usize, i64> = votes.iter().map(|(l, v)| (*l, *v.iter().max_by_key(|(id, n)| (**n, -**id)).unwrap().0)).collect();
-            exec("UPDATE faces SET person=NULL WHERE v IS NOT NULL AND fixed=0 AND person NOT IN (SELECT id FROM people WHERE name IS NOT NULL OR pinned=1)", &[])?;
-            // 未命名人物也尽量沿用原编号: 正打开着的人物页不会因重新分组变空
-            let mut old: std::collections::HashMap<(usize, i64), usize> = Default::default();
-            for (r, &l) in rows.iter().zip(&labels) {
-                if let (Some(p), false, false) = (r.3, r.4, r.5) {
-                    *old.entry((l, p)).or_default() += 1;
-                }
-            }
-            let mut old: Vec<_> = old.into_iter().collect();
-            old.sort_by_key(|((l, p), n)| (std::cmp::Reverse(*n), *p, *l));
-            let mut used: std::collections::HashSet<i64> = target.values().copied().collect();
-            for ((l, p), _) in old {
-                if !target.contains_key(&l) && used.insert(p) {
-                    target.insert(l, p);
-                }
-            }
-            for (r, &l) in rows.iter().zip(&labels) {
-                if r.4 || r.5 {
-                    continue; // 用户确认过的归属不动
-                }
-                let p = match target.get(&l) {
-                    Some(p) => *p,
-                    None => {
-                        exec("INSERT INTO people(name) VALUES(NULL)", &[])?;
-                        *target.entry(l).or_insert(c.last_insert_rowid())
-                    }
-                };
-                exec("UPDATE faces SET person=?2 WHERE id=?1", &[&r.0, &p])?;
-            }
-            exec("DELETE FROM people WHERE name IS NULL AND id NOT IN (SELECT person FROM faces WHERE person IS NOT NULL)", &[])?;
-            json!(target.len())
+            let back = before(c, &[id], &[])?;
+            exec("UPDATE people SET name=nullif(?2,'') WHERE id=?1", &[&id, &name])?;
+            back
         }
-        Op::RenamePerson { id, name } => json!(exec("UPDATE people SET name=nullif(trim(?2),'') WHERE id=?1", &[&id, &name])?),
-        Op::MergePeople { from, into } => {
-            if from != into {
-                exec("UPDATE faces SET person=?2 WHERE person=?1", &[&from, &into])?;
-                exec("UPDATE people SET name=coalesce(name,(SELECT name FROM people WHERE id=?1)),pinned=1 WHERE id=?2", &[&from, &into])?;
-                exec("DELETE FROM people WHERE id=?", &[&from])?;
-            }
-            json!(null)
-        }
+        Op::MergePeople { from, into } => merge(c, from, into)?,
         Op::AssignFaces { faces, person, name } => {
             let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            let person = match (person, name) {
+            let (person, new) = match (person, name) {
                 (Some(p), _) => {
-                    // 撤销时原来的未命名人物可能已在重新分组后消失
-                    exec("INSERT OR IGNORE INTO people(id) VALUES(?)", &[&p])?;
-                    Some(p)
+                    need_person(c, p)?;
+                    (Some(p), None)
                 }
                 // 已有同名人物就归给他, 不另建一个
-                (None, Some(n)) => Some(match c.query_row("SELECT id FROM people WHERE name=? ORDER BY id LIMIT 1", [&n], |r| r.get(0)).optional()? {
-                    Some(id) => id,
-                    None => {
-                        exec("INSERT INTO people(name) VALUES(?)", &[&n])?;
-                        c.last_insert_rowid()
-                    }
-                }),
-                (None, None) => None,
+                (None, Some(n)) => match c.query_row("SELECT id FROM people WHERE name=? ORDER BY id LIMIT 1", [&n], |r| r.get(0)).optional()? {
+                    Some(p) => (Some(p), None),
+                    None => (Some(next_id(c, "people")?), Some(n)),
+                },
+                (None, None) => (None, None),
             };
-            exec(&format!("UPDATE faces SET person=?2,fixed=1 WHERE id {IN_IDS}"), &[&ids_json(&faces), &person])?;
+            let back = before(c, person.as_slice(), &faces)?;
+            if let Some(n) = new {
+                exec("INSERT INTO people(id,name) VALUES(?,?)", &[&person, &n])?;
+            }
+            if exec(&format!("UPDATE faces SET person=?2,fixed=1 WHERE id {IN_IDS}"), &[&ids_json(&faces), &person])? == 0 {
+                return Err(fail("照片刚重新分析过, 请再选一次"));
+            }
             exec("UPDATE people SET pinned=1 WHERE id=?", &[&person])?;
-            json!(person)
+            json!({"person": person, "before": back})
         }
-        Op::RemoveFromPerson { id, ids } => {
-            let j = ids_json(&ids);
+        Op::RemoveFromPerson { id, ids, pairs } => {
+            // 被隐藏的同名 JPEG 也要移出, 否则 RAW 一走它就冒出来
+            let j = ids_json(&with_twins(c, ids, pairs)?);
             let faces: Vec<i64> = c.prepare_cached(&format!("SELECT id FROM faces WHERE person=?2 AND asset {IN_IDS}"))?.query_map(params![j, id], |r| r.get(0))?.collect::<R<_>>()?;
-            exec("UPDATE faces SET person=NULL,fixed=1 WHERE id IN (SELECT value FROM json_each(?1))", &[&ids_json(&faces)])?;
-            json!(faces)
+            let back = before(c, &[id], &faces)?;
+            exec(&format!("UPDATE faces SET person=NULL,fixed=1 WHERE id {IN_IDS}"), &[&ids_json(&faces)])?;
+            back
         }
+        Op::RestorePeople { state } => restore(c, &serde_json::from_str(&state).map_err(|e| fail(&e.to_string()))?)?,
         Op::CreateAlbum { name } => {
             exec("INSERT INTO albums(name) VALUES(?)", &[&name])?;
             json!(c.last_insert_rowid())
@@ -1128,17 +1306,17 @@ mod tests {
         cluster(c);
         let p = pid(c, 0);
         // 移出: 不会被下次分组收回去, 重新分析后仍有效
-        let out = c.call(&json!({"op":"remove_from_person","id":p,"ids":[5]}).to_string()).unwrap();
+        c.call(&json!({"op":"remove_from_person","id":p,"ids":[5]}).to_string()).unwrap();
         cluster(c);
         analyze(c, 5, &[(0.11, E1)]);
         cluster(c);
-        assert_eq!((people(c), face(c, 5, 0)["person"].clone(), out.as_array().unwrap().len()), (vec![(None, 4)], Value::Null, 1));
+        assert_eq!((people(c), face(c, 5, 0)["person"].clone()), (vec![(None, 4)], Value::Null));
         // 改成新人物: 只动这一张, 不把同组其他照片带走
-        let q = c.call(&json!({"op":"assign_faces","faces":[face(c, 4, 0)["id"]],"name":" 小王 "}).to_string()).unwrap();
+        let q = c.call(&json!({"op":"assign_faces","faces":[face(c, 4, 0)["id"]],"name":" 小王 "}).to_string()).unwrap()["person"].clone();
         cluster(c);
         assert_eq!(people(c), [(Some("小王".into()), 1), (None, 3)]);
         // 同名归到同一人; 撤销移出
-        assert_eq!(c.call(&json!({"op":"assign_faces","faces":[face(c, 5, 0)["id"]],"name":"小王"}).to_string()).unwrap(), q);
+        assert_eq!(c.call(&json!({"op":"assign_faces","faces":[face(c, 5, 0)["id"]],"name":"小王"}).to_string()).unwrap()["person"], q);
         c.call(&json!({"op":"assign_faces","faces":[face(c, 5, 0)["id"]],"person":p}).to_string()).unwrap();
         cluster(c);
         assert_eq!(people(c), [(Some("小王".into()), 1), (None, 4)]);
@@ -1155,7 +1333,7 @@ mod tests {
         assert_eq!(shown(), (vec![1], 1));
         // 人物同理
         analyze(c, 2, &[(0.1, E1)]);
-        let q = c.call(&json!({"op":"assign_faces","faces":[face(c, 2, 0)["id"]],"name":"小林"}).to_string()).unwrap().as_i64().unwrap();
+        let q = c.call(&json!({"op":"assign_faces","faces":[face(c, 2, 0)["id"]],"name":"小林"}).to_string()).unwrap()["person"].as_i64().unwrap();
         let shown = || (ids(c, Filter { id: q, pairs: true, ..f("person") }), people(c)[0].1);
         assert_eq!(shown(), (vec![2], 1));
         analyze(c, 1, &[(0.1, E1)]);
@@ -1306,6 +1484,24 @@ mod tests {
         assert_eq!(c.call(r#"{"op":"albums"}"#).unwrap()[0]["count"], 50);
         assert_eq!(people(&c), [(None, 2)]);
     }
+    /// 抢救后仍要认得哪些脸出自哪个模型, 否则不同模型的特征又会混在一起分组
+    #[test]
+    fn salvage_keeps_face_models_and_people() {
+        let t = open("s5");
+        fill(&t.0, 3);
+        for (id, model) in [(1, 0), (2, 77), (3, 77)] { analyze_with(&t.0, id, model, &[1.0, 0.0]); }
+        cluster_with(&t.0, 77, 0.45);
+        let p = t.1.join("damaged.db");
+        t.0.call(&json!({"op":"backup","to":p}).to_string()).unwrap();
+        let (_, c) = rescued(&t, &p);
+        assert_eq!(c.call(r#"{"op":"stale_faces","model":77}"#).unwrap(), 1);
+        assert_eq!(face(&c, 2, 0)["person"], face(&c, 3, 0)["person"]);
+        assert!(face(&c, 1, 0)["person"].is_null());
+        // 抢救后编号仍不复用
+        let last = face(&c, 3, 0)["id"].as_i64().unwrap();
+        analyze_with(&c, 3, 77, &[1.0, 0.0]);
+        assert!(face(&c, 3, 0)["id"].as_i64().unwrap() > last);
+    }
     #[test]
     fn salvage_upgrades_old_library() {
         let t = open("s4");
@@ -1406,5 +1602,228 @@ mod tests {
         assert_eq!((v[0].suggestion, v[1].suggestion), (0, 1));
         assert_eq!(c.call(r#"{"op":"requeue","ids":[1,2]}"#).unwrap(), 1);
         assert_eq!(people(&c), [(Some("小林".into()), 1)]);
+    }
+
+    // ---- 人物管理: 编号复用、撤销、同名、混用特征 ----
+    fn b64(v: &[f32]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = blob(v);
+        bytes.chunks(3).map(|c| { let n = c.iter().fold(0u32, |a, b| a << 8 | *b as u32) << (8 * (3 - c.len())); (0..=c.len()).map(|i| T[(n >> (18 - 6 * i) & 63) as usize] as char).collect::<String>() }).collect()
+    }
+    /// 平面上角度为 a 的单位向量
+    fn dir(a: f32) -> String { b64(&[a.cos(), a.sin()]) }
+    fn name(c: &Catalog, asset: i64, i: usize) -> Option<String> { face(c, asset, i)["name"].as_str().map(Into::into) }
+    fn who(c: &Catalog, asset: i64) -> i64 { face(c, asset, 0)["person"].as_i64().unwrap() }
+    fn rename(c: &Catalog, id: i64, n: &str) -> Result<Value, String> { c.call(&json!({"op":"rename_person","id":id,"name":n}).to_string()) }
+
+    #[test]
+    fn person_ids_are_never_reused() {
+        let t = open("p1"); let c = &t.0;
+        fill(c, 2);
+        analyze(c, 1, &[(0.1, E1)]); analyze(c, 2, &[(0.1, E2)]);
+        cluster(c);
+        let gone = who(c, 1).max(who(c, 2));
+        c.call(&json!({"op":"merge_people","from":gone,"into":who(c, 1).min(who(c, 2))}).to_string()).unwrap();
+        c.call(&json!({"op":"assign_faces","faces":[face(c, 2, 0)["id"]],"name":"小王"}).to_string()).unwrap();
+        assert_ne!(who(c, 2), gone, "被合并掉的编号给了另一个人");
+    }
+    #[test]
+    fn face_ids_are_never_reused() {
+        let t = open("p2"); let c = &t.0;
+        fill(c, 2);
+        analyze(c, 1, &[(0.1, E1)]);
+        let old = face(c, 1, 0)["id"].clone();
+        c.call(r#"{"op":"remove","ids":[1]}"#).unwrap();
+        analyze(c, 2, &[(0.1, E2)]);
+        assert_ne!(face(c, 2, 0)["id"], old, "旧编号指向了另一张照片里的脸");
+    }
+    #[test]
+    fn same_name_is_one_person_even_when_hidden() {
+        let t = open("p3"); let c = &t.0;
+        fill(c, 2);
+        analyze(c, 1, &[(0.1, E1)]); analyze(c, 2, &[(0.1, E2)]);
+        cluster(c);
+        rename(c, who(c, 1), "小林").unwrap();
+        // 小林的照片都在废纸篓时, 人物页里看不到他
+        c.call(r#"{"op":"mark","ids":[1],"trashed":true}"#).unwrap();
+        rename(c, who(c, 2), " 小林 ").unwrap();
+        c.call(r#"{"op":"mark","ids":[1],"trashed":false}"#).unwrap();
+        assert_eq!(people(c), [(Some("小林".into()), 2)]);
+    }
+    #[test]
+    fn stale_person_is_an_error() {
+        let t = open("p4"); let c = &t.0;
+        fill(c, 2);
+        analyze(c, 1, &[(0.1, E1)]); analyze(c, 2, &[(0.1, E2)]);
+        cluster(c);
+        let p = who(c, 1);
+        rename(c, p, "小林").unwrap();
+        assert!(rename(c, 999, "小王").is_err(), "姓名没有保存却不报错");
+        assert!(c.call(&json!({"op":"assign_faces","faces":[face(c, 2, 0)["id"]],"person":999}).to_string()).is_err(), "造出了一个空人物");
+        assert!(c.call(&json!({"op":"merge_people","from":999,"into":p}).to_string()).is_err());
+        // 小林名下没有脸时, 合并到不存在的人物不能把姓名删掉
+        c.call(&json!({"op":"remove_from_person","id":p,"ids":[1]}).to_string()).unwrap();
+        assert!(c.call(&json!({"op":"merge_people","from":p,"into":999}).to_string()).is_err());
+        c.call(&json!({"op":"assign_faces","faces":[face(c, 1, 0)["id"]],"person":p}).to_string()).unwrap();
+        assert_eq!(name(c, 1, 0).as_deref(), Some("小林"));
+    }
+    #[test]
+    fn two_named_people_in_one_cluster_share_new_faces() {
+        let t = open("p5"); let c = &t.0;
+        fill(c, 8);
+        // 两人各自成组并命名, 之后中间的脸把两组连成一组
+        for i in 1..=3 { analyze(c, i, &[(0.1, &dir(0.0))]); }
+        for i in 4..=5 { analyze(c, i, &[(0.1, &dir(0.7))]); }
+        cluster(c);
+        rename(c, who(c, 1), "小林").unwrap();
+        rename(c, who(c, 4), "小王").unwrap();
+        analyze(c, 6, &[(0.1, &dir(0.1))]); analyze(c, 7, &[(0.1, &dir(0.6))]);
+        c.call(r#"{"op":"cluster","threshold":0.6}"#).unwrap();
+        assert_eq!((name(c, 6, 0).as_deref(), name(c, 7, 0).as_deref()), (Some("小林"), Some("小王")));
+    }
+    #[test]
+    fn one_person_appears_once_per_photo() {
+        let t = open("p6"); let c = &t.0;
+        fill(c, 4);
+        // 小林与长得像的人合影多张
+        for i in 1..=3 { analyze(c, i, &[(0.1, &dir(0.0)), (0.6, &dir(0.3))]); }
+        cluster(c);
+        for i in 1..=3 { assert_ne!(face(c, i, 0)["person"], face(c, i, 1)["person"], "照片 {i}"); }
+        assert_eq!(people(c), [(None, 3), (None, 3)]);
+        let ids = (1..=3).map(|i| face(c, i, 1)["person"].clone()).collect::<Vec<_>>();
+        cluster(c);
+        assert_eq!((1..=3).map(|i| face(c, i, 1)["person"].clone()).collect::<Vec<_>>(), ids);
+        // 已确认的占住名额
+        let f = face(c, 1, 0);
+        c.call(&json!({"op":"assign_faces","faces":[f["id"]],"name":"小林"}).to_string()).unwrap();
+        analyze(c, 4, &[(0.1, &dir(0.0)), (0.6, &dir(0.01))]);
+        c.call(&json!({"op":"assign_faces","faces":[face(c, 4, 1)["id"]],"name":"小林"}).to_string()).unwrap();
+        cluster(c);
+        assert_eq!([name(c, 4, 0), name(c, 4, 1)].iter().flatten().count(), 1);
+    }
+    #[test]
+    fn removing_from_person_covers_hidden_twin() {
+        let t = open("p7"); let c = &t.0;
+        c.call(PAIR).unwrap();
+        analyze(c, 1, &[(0.1, E1)]); analyze(c, 2, &[(0.1, E1)]);
+        cluster(c);
+        let p = who(c, 1);
+        c.call(&json!({"op":"remove_from_person","id":p,"ids":[1],"pairs":true}).to_string()).unwrap();
+        assert!(ids(c, Filter { id: p, pairs: true, ..f("person") }).is_empty(), "移出后同名 JPEG 又冒出来");
+    }
+    fn analyze_with(c: &Catalog, id: i64, model: i64, v: &[f32]) {
+        let e = if v.is_empty() { String::new() } else { b64(v) };
+        c.call(&json!({"op":"save_analysis","id":id,"model":model,"metrics":{},"faces":[{"rect":[0.1,0.1,0.2,0.3],"quality":0.9,"embedding":e}],"tags":[],"print":""}).to_string()).unwrap();
+    }
+    fn cluster_with(c: &Catalog, model: i64, threshold: f32) { c.call(&json!({"op":"cluster","threshold":threshold,"model":model}).to_string()).unwrap(); }
+    #[test]
+    fn switching_to_face_model_keeps_old_groups_apart() {
+        let t = open("p8"); let c = &t.0;
+        fill(c, 5);
+        // 系统特征: 不同的人也有 0.6 的相似度, 按 0.88 分得开
+        let (a, b) = ([1.0, 0.0, 0.0], [0.6, 0.8, 0.0]);
+        for (i, v) in [(1, a), (2, a), (3, b), (4, b)] { analyze_with(c, i, 0, &v); }
+        cluster_with(c, 0, 0.88);
+        rename(c, who(c, 1), "小林").unwrap();
+        let (p, q) = (who(c, 1), who(c, 3));
+        // 放入模型后, 重新分析之前先分了组
+        analyze_with(c, 5, 77, &[1.0, 0.0, 0.0]);
+        cluster_with(c, 77, 0.45);
+        assert_eq!([who(c, 1), who(c, 2), who(c, 3), who(c, 4)], [p, p, q, q], "旧特征按新阈值并成了一个人");
+        assert!(![p, q].contains(&who(c, 5)), "不同模型的特征被拿来比较");
+    }
+    #[test]
+    fn removing_face_model_keeps_groups_together() {
+        let t = open("p9"); let c = &t.0;
+        fill(c, 2);
+        // 专用模型: 同一个人 0.6 就算像, 按系统阈值会拆散
+        analyze_with(c, 1, 77, &[1.0, 0.0]); analyze_with(c, 2, 77, &[0.6, 0.8]);
+        cluster_with(c, 77, 0.45);
+        assert_eq!(who(c, 1), who(c, 2));
+        cluster_with(c, 0, 0.88);
+        assert_eq!(who(c, 1), who(c, 2), "撤掉模型后原来的分组被拆散");
+    }
+    #[test]
+    fn failed_face_model_is_reported_until_reanalysis() {
+        let t = open("pa"); let c = &t.0;
+        fill(c, 3);
+        let stale = |m: i64| c.call(&json!({"op":"stale_faces","model":m}).to_string()).unwrap();
+        analyze_with(c, 1, 77, &[1.0, 0.0]);
+        analyze_with(c, 2, -1, &[]); // 模型没能载入
+        analyze_with(c, 3, 0, &[1.0, 0.0]);
+        assert_eq!((stale(77), stale(0)), (json!(2), json!(2)));
+        c.call(&json!({"op":"assign_faces","faces":[face(c, 3, 0)["id"]],"name":"小林"}).to_string()).unwrap();
+        for i in 2..=3 { analyze_with(c, i, 77, &[1.0, 0.0]); }
+        cluster_with(c, 77, 0.45);
+        assert_eq!((stale(77), name(c, 3, 0).as_deref()), (json!(0), Some("小林")));
+    }
+    fn undo(c: &Catalog, state: &Value) -> Value { c.call(&json!({"op":"restore_people","state":state}).to_string()).unwrap() }
+    #[test]
+    fn people_operations_undo_and_redo() {
+        let t = open("pb"); let c = &t.0;
+        fill(c, 5);
+        for i in 1..=3 { analyze(c, i, &[(0.1, E1)]); }
+        for i in 4..=5 { analyze(c, i, &[(0.1, E2)]); }
+        cluster(c);
+        rename(c, who(c, 1), "小林").unwrap();
+        rename(c, who(c, 4), "小王").unwrap();
+        let state = || { let mut p: Vec<_> = (1..=5).map(|i| (face(c, i, 0)["person"].as_i64(), name(c, i, 0))).collect(); p.push((Some(people(c).len() as i64), None)); p };
+        let start = state();
+        let (a, b) = (who(c, 1), who(c, 4));
+        let f = |i| face(c, i, 0)["id"].clone();
+        for op in [
+            json!({"op":"merge_people","from":a,"into":b}),
+            json!({"op":"rename_person","id":a,"name":"小王"}),
+            json!({"op":"rename_person","id":a,"name":"大林"}),
+            json!({"op":"assign_faces","faces":[f(1)],"name":"小张"}),
+            json!({"op":"assign_faces","faces":[f(1)],"person":b}),
+            json!({"op":"remove_from_person","id":b,"ids":[4,5]}),
+        ] {
+            let r = c.call(&op.to_string()).unwrap();
+            let done = state();
+            assert_ne!(done, start, "{op}");
+            cluster(c); // 其间后台重新分组
+            let redo = undo(c, r.get("before").unwrap_or(&r));
+            cluster(c);
+            assert_eq!(state(), start, "撤销 {op}");
+            let again = undo(c, &redo);
+            assert_eq!(state(), done, "重做 {op}");
+            undo(c, &again);
+            assert_eq!(state(), start, "再撤销 {op}");
+        }
+    }
+    #[test]
+    fn undo_survives_reanalysis() {
+        let t = open("pc"); let c = &t.0;
+        fill(c, 2);
+        analyze(c, 1, &[(0.1, E1), (0.6, E2)]); analyze(c, 2, &[(0.1, E2)]);
+        cluster(c);
+        let person = |x: f64| { let d = c.call(r#"{"op":"detail","id":1}"#).unwrap(); d["faces"].as_array().unwrap().iter().find(|f| (f["rect"][0].as_f64().unwrap() - x).abs() < 0.05).unwrap()["person"].as_i64().unwrap() };
+        let (a, b) = (person(0.1), person(0.6));
+        rename(c, a, "小林").unwrap();
+        rename(c, b, "小王").unwrap();
+        let r = c.call(&json!({"op":"merge_people","from":a,"into":b}).to_string()).unwrap();
+        // 重新分析后脸的编号全变了, 顺序也反过来
+        analyze(c, 1, &[(0.62, E2), (0.12, E1)]);
+        undo(c, &r);
+        assert_eq!((person(0.1), person(0.6)), (a, b));
+        assert_eq!(people(c).len(), 2);
+    }
+    #[test]
+    fn grouping_neither_blocks_nor_overrides_the_user() {
+        let t = open("pd"); let c = &t.0;
+        fill(c, 4);
+        for i in 1..=3 { analyze(c, i, &[(0.1, E1)]); }
+        // 计算期间写连接可用: 占着它也能算完
+        let faces = { let _busy = c.write.lock().unwrap(); group(&c.read, 0.8, 0).unwrap() };
+        // 算的时候用户改了归属、移出了一张, 又新分析了一张
+        c.call(&json!({"op":"assign_faces","faces":[face(c, 1, 0)["id"]],"name":"小林"}).to_string()).unwrap();
+        c.call(&json!({"op":"assign_faces","faces":[face(c, 2, 0)["id"]]}).to_string()).unwrap();
+        analyze(c, 4, &[(0.1, E1)]);
+        regroup(&c.write.lock().unwrap(), faces, 0.8).unwrap();
+        assert_eq!((name(c, 1, 0).as_deref(), &face(c, 2, 0)["person"], &face(c, 4, 0)["person"]), (Some("小林"), &Value::Null, &Value::Null));
+        assert!(face(c, 3, 0)["person"].is_i64());
+        cluster(c);
+        assert_eq!(who(c, 4), who(c, 3));
     }
 }

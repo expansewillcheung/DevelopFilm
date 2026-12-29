@@ -164,35 +164,70 @@ final class FaceEmbedder: @unchecked Sendable {
     static let shared = FaceEmbedder()
     static let modelDirectory = Catalog.supportDirectory.appending(path: "Models", directoryHint: .isDirectory)
 
-    private let loading: Task<MLModel?, Never>
+    private let loading: Task<Result<MLModel, Error>?, Never>
     let hasCustomModel: Bool
+    /// 记在每张脸上, 不同模型的特征不会拿来互相比较。0 = 系统特征
+    let modelID: Int64
     /// 余弦相似度阈值: 通用特征整体相似度偏高, 专用人脸模型 (ArcFace 类) 约 0.45
     var clusterThreshold: Float { hasCustomModel ? 0.45 : 0.88 }
 
-    init() {
+    init(directory: URL = FaceEmbedder.modelDirectory) {
         let fm = FileManager.default
-        let compiled = Self.modelDirectory.appending(path: "FaceEmbedding.mlmodelc")
-        let package = Self.modelDirectory.appending(path: "FaceEmbedding.mlpackage")
+        let compiled = directory.appending(path: "FaceEmbedding.mlmodelc")
+        let package = directory.appending(path: "FaceEmbedding.mlpackage")
         let found = [compiled, package].first { fm.fileExists(atPath: $0.path(percentEncoded: false)) }
         hasCustomModel = found != nil
+        modelID = found.map(Self.fingerprint) ?? 0
         loading = Task.detached(priority: .utility) {
             guard let found else { return nil }
             let c = MLModelConfiguration()
             c.computeUnits = .all
             do {
                 let url = found == package ? try await MLModel.compileModel(at: package) : compiled
-                return try await MLModel.load(contentsOf: url, configuration: c)
+                return .success(try await MLModel.load(contentsOf: url, configuration: c))
             } catch {
                 NSLog("FaceEmbedding 模型加载失败: %@", error.localizedDescription)
-                return nil
+                return .failure(error)
             }
         }
+    }
+
+    /// 按内容而不是修改时间辨认, 换电脑或还原备份后不会误当成新模型。只读每个文件的首尾, 权重很大也不慢
+    private static func fingerprint(_ url: URL) -> Int64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        func mix(_ d: some Sequence<UInt8>) { for b in d { h = (h ^ UInt64(b)) &* 0x100_0000_01b3 } }
+        let base = url.path(percentEncoded: false)
+        for name in ((try? FileManager.default.subpathsOfDirectory(atPath: base)) ?? []).sorted() where !name.hasSuffix(".DS_Store") {
+            guard let f = try? FileHandle(forReadingFrom: url.appending(path: name)), let size = try? f.seekToEnd() else { continue }
+            defer { try? f.close() }
+            mix(name.utf8)
+            mix(String(size).utf8)
+            for at in [0, size > 65536 ? size - 65536 : 0] {
+                try? f.seek(toOffset: at)
+                if let d = try? f.read(upToCount: 65536) { mix(d) }
+            }
+        }
+        return max(1, Int64(h >> 1))
+    }
+
+    /// 新分析的脸记下的模型: -1 = 模型没能载入, 没有特征, 修好后需要重新分析
+    var effectiveModel: Int64 {
+        get async { if case .failure = await loading.value { -1 } else { modelID } }
+    }
+
+    /// 需要告诉用户的事: 模型载入失败, 或图库里还有别的模型留下的脸
+    func notice(_ catalog: Catalog = .shared) async -> String? {
+        if case .failure(let e) = await loading.value {
+            return "自备的人脸模型无法载入: \(e.localizedDescription)\n新分析的照片暂时不会归入人物, 原有人物不受影响。请更换或移走模型并重新打开应用, 再重新分析全部照片。"
+        }
+        guard let n = try? await catalog.staleFaces(model: modelID), n > 0 else { return nil }
+        return "\(n) 张照片里的人脸不是用当前模型识别的, 暂不参与自动分组, 原有人物保持不变。请到「设置 › 选片与 AI」重新分析全部照片。"
     }
 
     func embed(_ face: CGImage) async -> [Float] {
         if hasCustomModel {
             // 自备模型失败时返回空, 不与系统特征混用: 两者维度和度量都不同
-            guard let m = await loading.value, let box = try? CoreMLModelContainer(model: m) else { return [] }
+            guard case .success(let m) = await loading.value, let box = try? CoreMLModelContainer(model: m) else { return [] }
             var r = CoreMLRequest(model: box)
             r.cropAndScaleAction = .scaleToFill
             guard let o = try? await r.perform(on: face, orientation: nil) else { return [] }

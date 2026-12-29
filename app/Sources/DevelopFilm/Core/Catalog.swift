@@ -361,19 +361,30 @@ final class Catalog: @unchecked Sendable {
     func deleteAlbum(_ id: Int64) async throws { try await run(["op": "delete_album", "id": id]) }
     func add(_ ids: [Int64], toAlbum id: Int64) async throws { try await run(["op": "add_to_album", "id": id, "ids": ids]) }
     func remove(_ ids: [Int64], fromAlbum id: Int64) async throws { try await run(["op": "remove_from_album", "id": id, "ids": ids]) }
-    func renamePerson(_ id: Int64, to name: String) async throws { try await run(["op": "rename_person", "id": id, "name": name]) }
-    func mergePerson(_ from: Int64, into: Int64) async throws { try await run(["op": "merge_people", "from": from, "into": into]) }
+
+    /// 以下人物操作都返回操作前的状态, 原样交给 restorePeople 即撤销; 后者同样返回状态, 供重做
+    private func people(_ request: [String: Any]) async throws -> String {
+        let state: String = try await call(request)
+        notify()
+        return state
+    }
+    /// 已有同名人物时合并到那个人
+    @discardableResult func renamePerson(_ id: Int64, to name: String) async throws -> String { try await people(["op": "rename_person", "id": id, "name": name]) }
+    @discardableResult func mergePerson(_ from: Int64, into: Int64) async throws -> String { try await people(["op": "merge_people", "from": from, "into": into]) }
+    @discardableResult func restorePeople(_ state: String) async throws -> String { try await people(["op": "restore_people", "state": state]) }
 
     /// 指定这些脸是谁; person 与 name 都为空 = 不属于任何人物。之后自动分组不会再改动它们
-    func assignFaces(_ faces: [Int64], person: Int64? = nil, name: String? = nil) async throws {
-        try await run(["op": "assign_faces", "faces": faces, "person": person as Any? ?? NSNull(), "name": name as Any? ?? NSNull()])
-    }
-    /// 返回移出的脸, 供撤销
-    func removeFaces(of person: Int64, in ids: [Int64]) async throws -> [Int64] {
-        let faces: [Int64] = try await call(["op": "remove_from_person", "id": person, "ids": ids])
+    @discardableResult func assignFaces(_ faces: [Int64], person: Int64? = nil, name: String? = nil) async throws -> String {
+        struct Assigned: Decodable { let before: String }
+        let r: Assigned = try await call(["op": "assign_faces", "faces": faces, "person": person as Any? ?? NSNull(), "name": name as Any? ?? NSNull()])
         notify()
-        return faces
+        return r.before
     }
+    @discardableResult func removeFaces(of person: Int64, in ids: [Int64]) async throws -> String {
+        try await people(["op": "remove_from_person", "id": person, "ids": ids, "pairs": AssetFilter.mergesPairs])
+    }
+    /// 有多少张照片的脸不是用这个模型分析的
+    func staleFaces(model: Int64) async throws -> Int { try await call(["op": "stale_faces", "model": model]) }
 
     func judge(strictness: Float) async throws { try await run(["op": "judge", "strictness": Double(strictness)]) }
     func acceptSuggestions(_ ids: [Int64]) async throws { try await run(["op": "accept_suggestions", "ids": ids]) }
@@ -391,7 +402,7 @@ final class Catalog: @unchecked Sendable {
     func undoPicks(_ a: AppliedPicks) async throws {
         try await run(["op": "undo_picks", "picked": a.picked, "rejected": a.rejected, "album": a.album as Any? ?? NSNull(), "added": a.added])
     }
-    func recluster() async throws { try await run(["op": "cluster", "threshold": Double(FaceEmbedder.shared.clusterThreshold)]) }
+    func recluster() async throws { try await run(["op": "cluster", "threshold": Double(FaceEmbedder.shared.clusterThreshold), "model": FaceEmbedder.shared.modelID]) }
     func resetAnalysis() async throws { try await run(["op": "reset_analysis"]) }
     func backup(to url: URL) async throws { try await run(["op": "backup", "to": url.path(percentEncoded: false)], quiet: true) }
 

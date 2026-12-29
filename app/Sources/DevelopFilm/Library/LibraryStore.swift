@@ -413,10 +413,27 @@ final class LibraryStore {
         guard case .person(let id) = filter.scope else { return }
         let ids = targets
         guard !ids.isEmpty else { return }
+        changePeople("移出人物") { try await Catalog.shared.removeFaces(of: id, in: ids) }
+    }
+
+    /// 改动人物归属并登记撤销。work 返回操作前的状态
+    func changePeople(_ name: String, _ work: @escaping @MainActor () async throws -> String) {
         perform {
-            let faces = try await Catalog.shared.removeFaces(of: id, in: ids)
-            self.undoStep("移出人物") { $0.perform { try await Catalog.shared.assignFaces(faces, person: id) } }
+            let state = try await work()
+            self.undoStep(name) { $0.restorePeople(name, Task { state }) }
         }
+    }
+    @ObservationIgnored private var restoringPeople: Task<String, Error>?
+    private func restorePeople(_ name: String, _ state: Task<String, Error>) {
+        // 撤销闭包必须同步登记重做, 而重做要用的状态异步才有; 连按 ⌘Z 时逐步进行, 不能抢先
+        let last = restoringPeople
+        let back = Task {
+            _ = await last?.result
+            return try await Catalog.shared.restorePeople(state.value)
+        }
+        restoringPeople = back
+        undoStep(name) { $0.restorePeople(name, back) }
+        perform { _ = try await back.value }
     }
 
     // MARK: 编辑同步与批处理

@@ -19,6 +19,7 @@ enum SelfTest {
             try await t.scenes()
             try await t.search()
             try await t.library()
+            try await t.people()
             try await t.recovery()
             try await t.huge()
             try await t.timings()
@@ -390,6 +391,58 @@ enum SelfTest {
                 let got = try await c.cells(f).map(\.id).sorted()
                 check(got == want, "「\(text)」 → \(got)")
             }
+        }
+
+        /// 人脸模型的提示, 以及人物操作的撤销与重做
+        func people() async throws {
+            print("\n人物")
+            let fm = FileManager.default, dir = URL.temporaryDirectory.appending(path: "df-people-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: dir) }
+            func fill(_ c: Catalog) async throws -> [Int64] {
+                _ = try await c.importItems((1...2).map { ["path": "/people-test/\($0).jpg", "name": "\($0).jpg"] })
+                let ids = try await c.cells(AssetFilter()).map(\.id).sorted()
+                for (i, id) in ids.enumerated() {
+                    let face: [String: Any] = ["rect": [0.1, 0.1, 0.2, 0.2], "quality": 0.9, "embedding": [Float(1 - i), Float(i)].base64]
+                    try await c.saveAnalysis(["id": id, "metrics": [String: Any](), "faces": [face], "tags": [Any](), "print": ""])
+                    try await c.assignFaces([try await c.detail(id)!.faces[0].id], name: i == 0 ? "甲" : "乙")
+                }
+                return ids
+            }
+            // 载入失败的模型: 有提示, 且新分析的脸会记成需要重新分析
+            let bad = dir.appending(path: "FaceEmbedding.mlmodelc")
+            try fm.createDirectory(at: bad, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: bad.appending(path: "coremldata.bin"))
+            let c = try Catalog(url: dir.appending(path: "Library.db"))
+            _ = try await fill(c)
+            let broken = FaceEmbedder(directory: dir), system = FaceEmbedder(directory: dir.appending(path: "none"))
+            let (text, mark) = (await broken.notice(c), await broken.effectiveModel)
+            check(text?.contains("无法载入") == true && mark == -1, "模型载入失败会提示")
+            check(broken.modelID == FaceEmbedder(directory: dir).modelID && broken.modelID > 0, "同一模型的编号不变")
+            try Data("y".utf8).write(to: bad.appending(path: "coremldata.bin"))
+            let changed = FaceEmbedder(directory: dir).modelID, stale = try await c.staleFaces(model: changed), quiet = await system.notice(c)
+            check(changed != broken.modelID && stale == 2 && quiet == nil, "换过模型: \(stale) 张需要重新分析")
+
+            // 撤销走界面用的同一套; 只在单独指定的空图库里进行, 不碰用户的图库
+            guard ProcessInfo.processInfo.environment["DEVELOPFILM_HOME"] != nil, try await Catalog.shared.counts().all == 0 else { return print("  跳过人物撤销: 需要用 DEVELOPFILM_HOME 指定空图库") }
+            let ids = try await fill(.shared)
+            func names() async -> [String?] {
+                try? await Task.sleep(for: .milliseconds(300))
+                var r: [String?] = []
+                for id in ids { r.append(try? await Catalog.shared.detail(id)?.faces.first?.name) }
+                return r
+            }
+            let a = try await Catalog.shared.detail(ids[0])!.faces[0].person!, b = try await Catalog.shared.detail(ids[1])!.faces[0].person!
+            await MainActor.run { LibraryStore.shared.changePeople("合并人物") { try await Catalog.shared.mergePerson(a, into: b) } }
+            var seen = [await names()]
+            await MainActor.run { LibraryStore.shared.changePeople("重命名人物") { try await Catalog.shared.renamePerson(b, to: "丙") } }
+            seen.append(await names())
+            // 连按两次撤销, 再连按两次重做
+            await MainActor.run { LibraryStore.shared.undoManager.undo(); LibraryStore.shared.undoManager.undo() }
+            seen.append(await names())
+            await MainActor.run { LibraryStore.shared.undoManager.redo(); LibraryStore.shared.undoManager.redo() }
+            seen.append(await names())
+            check(seen == [["乙", "乙"], ["丙", "丙"], ["甲", "乙"], ["丙", "丙"]], "合并与改名可连续撤销、重做")
+            try await Catalog.shared.remove(ids, moveFilesToTrash: false)
         }
 
         /// 图库文件层面的处理, 全部在临时目录里进行
