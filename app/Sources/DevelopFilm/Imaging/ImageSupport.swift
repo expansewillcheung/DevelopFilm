@@ -54,6 +54,11 @@ enum ImageSupport {
 
     /// ImageIO 解码 (已摆正)。embedded = true 时优先用内嵌预览, 速度快一个数量级。
     static func thumbnail(_ url: URL, pixel: Int, embedded: Bool = true) -> CGImage? {
+        if embedded, ["cr3", "cr2"].contains(url.pathExtension.lowercased()), let im = CanonRaw.thumbnail(url, pixel: pixel) { return im }
+        return systemThumbnail(url, pixel: pixel, embedded: embedded)
+    }
+
+    static func systemThumbnail(_ url: URL, pixel: Int, embedded: Bool = true) -> CGImage? {
         guard let s = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(s, CGImageSourceGetPrimaryImageIndex(s), [
             embedded ? kCGImageSourceCreateThumbnailFromImageIfAbsent : kCGImageSourceCreateThumbnailFromImageAlways: true,

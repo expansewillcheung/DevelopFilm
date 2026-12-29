@@ -18,6 +18,7 @@ enum SelfTest {
             try await t.sharpness()
             try await t.library()
             try await t.huge()
+            try await CanonSelfTest.run(t.check)
             try await t.timings()
         } catch {
             t.check(false, "运行中断: \(error.localizedDescription)")

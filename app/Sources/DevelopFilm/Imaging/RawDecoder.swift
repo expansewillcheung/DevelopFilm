@@ -65,8 +65,14 @@ final class RawDecoder: @unchecked Sendable {
 
     func prefetch(_ items: [(id: Int64, path: String)], maxPixel: CGFloat) {
         let wanted = Set(items.map(\.id))
+        // 取消会当场执行 load 里的取消回调, 它也要拿这把锁; 必须放开锁再取消, 否则主线程死锁
+        let stale = lock.withLock { () -> [Task<Void, Never>] in
+            let old = prefetching.filter { !wanted.contains($0.key) }
+            old.keys.forEach { prefetching[$0] = nil }
+            return Array(old.values)
+        }
+        stale.forEach { $0.cancel() }
         lock.withLock {
-            for (id, t) in prefetching where !wanted.contains(id) { t.cancel(); prefetching[id] = nil }
             for i in items where prefetching[i.id] == nil {
                 prefetching[i.id] = Task(priority: .utility) { [self] in
                     let edit = (try? await Catalog.shared.edit(for: i.id)) ?? .neutral
@@ -86,11 +92,12 @@ final class RawDecoder: @unchecked Sendable {
     }
 
     func trimCaches() {
-        lock.withLock {
+        let running = lock.withLock { () -> [Task<Void, Never>] in
             cache.removeAll()
-            prefetching.values.forEach { $0.cancel() }
-            prefetching.removeAll()
+            defer { prefetching.removeAll() }
+            return Array(prefetching.values)
         }
+        running.forEach { $0.cancel() }
         Renderer.shared.ciContext.clearCaches()
         ImageSupport.dropDecodeContext()
     }
@@ -141,13 +148,13 @@ final class RawDecoder: @unchecked Sendable {
         }
         // 没人再等时取消, 快速翻页不会积压过时的解码
         return try await withTaskCancellationHandler { try await job.task.value } onCancel: {
-            lock.withLock {
+            let last = lock.withLock { () -> Bool in
                 job.waiters -= 1
-                if job.waiters == 0 {
-                    job.task.cancel()
-                    if inflight[k] === job { inflight[k] = nil }
-                }
+                guard job.waiters == 0 else { return false }
+                if inflight[k] === job { inflight[k] = nil }
+                return true
             }
+            if last { job.task.cancel() }
         }
     }
 
@@ -159,7 +166,10 @@ final class RawDecoder: @unchecked Sendable {
         var last: Error = CatalogError(message: "RAW 解码失败: \(url.lastPathComponent)")
         let versions = Self.preferred(probe.supportedDecoderVersions)
         // 依次尝试: RAW 9 资源缺失或显存不足时, 渲染阶段才会失败, 因此回退必须包住实际渲染
-        for v in versions.isEmpty ? [probe.decoderVersion] : versions {
+        // 神经引擎偶尔一时载入失败 (例如另一个程序正在编译同一模型); 先重试一次, 免得同一批照片混用两代解码器
+        var pending = versions.isEmpty ? [probe.decoderVersion] : versions, retried = false
+        while !pending.isEmpty {
+            let v = pending.removeFirst()
             if Self.isRAW9(v), await !ensureResources(probe, version: v) { continue }
             do {
                 let start = ContinuousClock.now
@@ -172,6 +182,8 @@ final class RawDecoder: @unchecked Sendable {
                 // 场景线性: 不要苹果的影调曲线与色域映射, 那是后面胶片/显示映射的工作
                 f.boostAmount = 0
                 f.boostShadowAmount = 0
+                // 默认值会在扣除黑电平后再减约 0.004, 约 -5.5 EV 以下全部变成负数并被截成死黑
+                f.shadowBias = 0
                 f.isGamutMappingEnabled = false
                 f.extendedDynamicRangeAmount = 1 // 否则高于 1.0 的高光会被截掉
                 if f.isLocalToneMapSupported { f.localToneMapAmount = 0 }
@@ -193,6 +205,13 @@ final class RawDecoder: @unchecked Sendable {
             } catch {
                 try Task.checkCancellation()
                 last = error
+                if Self.isRAW9(v), !retried {
+                    retried = true
+                    pending.insert(v, at: 0)
+                    Self.log.error("\(Self.label(v)) 失败, 重试: \(error.localizedDescription)")
+                    try await Task.sleep(for: .milliseconds(200))
+                    continue
+                }
                 Self.log.error("\(Self.label(v)) 失败, 回退: \(error.localizedDescription)")
             }
         }

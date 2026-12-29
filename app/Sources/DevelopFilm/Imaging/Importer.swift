@@ -111,6 +111,14 @@ final class Importer: Sendable {
         return taken?.addingTimeInterval(f)
     }
 
+    /// 佳能 R6 Mark III 等机型不写 ISOSpeedRatings, 感光度只在较新的 EXIF 字段里
+    static func iso(_ exif: [CFString: Any]) -> Double? {
+        let v = (exif[kCGImagePropertyExifISOSpeedRatings] as? [Double])?.first
+        let rest = [kCGImagePropertyExifISOSpeed, kCGImagePropertyExifRecommendedExposureIndex, kCGImagePropertyExifStandardOutputSensitivity].lazy.compactMap { exif[$0] as? Double }
+        // 65535 表示超出旧字段的范围, 真实值在新字段
+        return ([v].compactMap { $0 }.filter { $0 > 0 && $0 < 65535 } + rest.filter { $0 > 0 }).first ?? v
+    }
+
     private static func read(_ source: URL) throws -> [String: Any] {
         guard let s = CGImageSourceCreateWithURL(source as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let p = CGImageSourceCopyPropertiesAtIndex(s, CGImageSourceGetPrimaryImageIndex(s), nil) as? [CFString: Any] else { throw CatalogError(message: "文件损坏或格式不受支持") }
@@ -134,7 +142,7 @@ final class Importer: Sendable {
         }
         set("camera", tiff[kCGImagePropertyTIFFModel])
         set("lens", exif[kCGImagePropertyExifLensModel] ?? aux[kCGImagePropertyExifAuxLensModel])
-        set("iso", (exif[kCGImagePropertyExifISOSpeedRatings] as? [Double])?.first)
+        set("iso", iso(exif))
         set("aperture", exif[kCGImagePropertyExifFNumber])
         set("shutter", exif[kCGImagePropertyExifExposureTime])
         set("focal", exif[kCGImagePropertyExifFocalLength])
