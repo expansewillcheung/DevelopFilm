@@ -1,24 +1,30 @@
 import AppKit
 import Foundation
 
-/// 命令行 `--tour <照片文件夹> <输出文件夹>`: 真实启动界面, 导入、分析、逐页打开并截图, 同时记录主线程卡顿。
+/// 设置环境变量 DEVELOPFILM_TOUR=<照片文件夹> DEVELOPFILM_TOUR_OUT=<输出文件夹> 后启动:
+/// 真实打开界面, 导入、分析、逐页截图, 同时记录主线程卡顿。DEVELOPFILM_TOUR=open 只检查「打开方式」冷启动。
 /// 只允许在用 DEVELOPFILM_HOME 指定的独立图库里运行, 不碰用户自己的图库。
+/// 路径不用命令行参数传: AppKit 会把它们当成要打开的文件。
 @MainActor enum UITour {
-    static var isRequested: Bool { CommandLine.arguments.contains("--tour") }
+    private static let env = ProcessInfo.processInfo.environment
+    static var isRequested: Bool { env["DEVELOPFILM_TOUR"] != nil }
     private static var output = URL.temporaryDirectory
     private static var failures = 0
     private static var worst = 0.0
     private static var lastBeat = 0.0
 
     static func start() {
-        let a = CommandLine.arguments
-        guard let i = a.firstIndex(of: "--tour"), a.count > i + 2, ProcessInfo.processInfo.environment["DEVELOPFILM_HOME"] != nil else {
-            print("用法: DEVELOPFILM_HOME=<临时目录> DevelopFilm --tour <照片文件夹> <输出文件夹>")
+        guard let input = env["DEVELOPFILM_TOUR"], let out = env["DEVELOPFILM_TOUR_OUT"], env["DEVELOPFILM_HOME"] != nil else {
+            print("巡检需要同时设置 DEVELOPFILM_HOME 与 DEVELOPFILM_TOUR_OUT")
             exit(2)
         }
-        setvbuf(stdout, nil, _IOLBF, 0)
-        output = URL(fileURLWithPath: a[i + 2], isDirectory: true)
+        output = URL(fileURLWithPath: out, isDirectory: true)
         try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        if input == "open" {
+            // 由 open(1) 启动, 没有终端, 结果写进文件
+            freopen(output.appending(path: "open.txt").path, "w", stdout)
+        }
+        setvbuf(stdout, nil, _IOLBF, 0)
         lastBeat = CACurrentMediaTime()
         let t = Timer(timeInterval: 0.004, repeats: true) { _ in
             MainActor.assumeIsolated {
@@ -29,7 +35,9 @@ import Foundation
         }
         RunLoop.main.add(t, forMode: .common)
         Task {
-            do { try await run(URL(fileURLWithPath: a[i + 1], isDirectory: true)) } catch { check(false, "中断: \(error.localizedDescription)") }
+            do {
+                if input == "open" { await openWith() } else { try await run(URL(fileURLWithPath: input, isDirectory: true)) }
+            } catch { check(false, "中断: \(error.localizedDescription)") }
             print(failures == 0 ? "\n巡检通过" : "\n巡检有 \(failures) 项失败")
             exit(failures == 0 ? 0 : 1)
         }
@@ -74,10 +82,17 @@ import Foundation
         worst = 0
     }
 
+    private static func openWith() async {
+        await wait("「打开方式」冷启动有主窗口", 10) { mainWindow != nil }
+        await wait("弹出导入面板并带上文件", 5) { LibraryStore.shared.showImport && !LibraryStore.shared.pendingImport.isEmpty }
+        await step("15-打开方式", settle: 1)
+    }
+
     private static func run(_ photos: URL) async throws {
         let store = LibraryStore.shared
         await wait("主窗口出现", 10) { mainWindow != nil }
         if mainWindow == nil { print("    窗口: \(NSApp.windows.map { "\(type(of: $0)) \($0.frame) 可见=\($0.isVisible)" })  屏幕: \(NSScreen.screens.map(\.frame))") }
+        guard mainWindow != nil else { return }
         mainWindow?.setFrame(NSRect(x: 40, y: 40, width: 1440, height: 860), display: true)
         await step("00-空图库")
 
@@ -92,7 +107,7 @@ import Foundation
         await store.reload()
         for c in store.cells {
             let d = try await Catalog.shared.detail(c.id)
-            print("    \(d?.name ?? "?")  \(c.width)×\(c.height)  评分 \(String(format: "%.2f", c.score))  建议 \(c.suggestion)  \(c.issues.labels.joined(separator: "、"))")
+            print("    \(d?.name ?? "?")  \(c.width)×\(c.height)  评分 \(String(format: "%.2f", c.score))  建议 \(c.suggestion)  组 \(c.group)  \((d?.faces ?? []).map { String(format: "脸[清晰%.2f 睁眼%.2f 视线%.2f 质量%.2f 人物%lld]", $0.sharp, $0.eyesOpen, $0.gaze, $0.quality, $0.person ?? -1) }.joined(separator: " "))  \(c.issues.labels.joined(separator: "、"))")
         }
         check(store.cells.count == result.added, "网格 \(store.cells.count) 张, 人物 \(store.people.count) 位, 主题 \(store.tags.map(\.tag).prefix(8).joined(separator: ","))")
         await step("01-网格", settle: 1.5)

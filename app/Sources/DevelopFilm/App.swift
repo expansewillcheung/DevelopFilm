@@ -19,7 +19,10 @@ struct DevelopFilmApp: App {
         Window("DevelopFilm", id: "library") {
             RootView()
                 .frame(minWidth: 900, minHeight: 600)
+                // 「打开方式」或拖到 Dock 图标。必须由场景接收: 交给 AppDelegate 的话, 冷启动时 SwiftUI 不会建窗口
+                .onOpenURL { LibraryStore.shared.openedFromFinder($0) }
         }
+        .handlesExternalEvents(matching: ["*"])
         .defaultSize(width: 1440, height: 900)
         .commands { LibraryCommands() }
 
@@ -56,11 +59,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         EditSession.current?.flushBlocking() // 防抖中的编辑落库
-    }
-
-    /// 从 Finder 拖到 Dock 图标或「打开方式」
-    func application(_ application: NSApplication, open urls: [URL]) {
-        LibraryStore.shared.beginImport(urls)
     }
 }
 

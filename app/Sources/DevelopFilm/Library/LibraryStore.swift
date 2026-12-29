@@ -466,6 +466,20 @@ final class LibraryStore {
         showImport = true
     }
 
+    /// 访达一次打开多个文件时逐个回调, 稍等收齐再弹导入面板
+    func openedFromFinder(_ url: URL) {
+        openedURLs.append(url)
+        openTask?.cancel()
+        openTask = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            beginImport(openedURLs)
+            openedURLs = []
+        }
+    }
+    @ObservationIgnored private var openedURLs: [URL] = []
+    @ObservationIgnored private var openTask: Task<Void, Never>?
+
     // MARK: 错误
 
     func perform(_ work: @escaping @MainActor () async throws -> Void) {
