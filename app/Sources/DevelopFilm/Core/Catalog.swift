@@ -315,7 +315,10 @@ final class Catalog: @unchecked Sendable {
         return try await onQueue { [self] in
             var n: Int64 = -1
             let p = df_catalog_query(handle, json, &n)
-            guard n >= 0 else { throw CatalogError(message: "图库查询失败") }
+            guard n >= 0 else {
+                // 使用途中损坏: 说清楚重新打开就会恢复
+                throw CatalogError(message: (try? damage()) == nil ? "图库查询失败" : "图库数据库文件损坏, 请退出并重新打开 DevelopFilm, 会自动检查并恢复")
+            }
             defer { df_cells_free(p, n) }
             return UnsafeBufferPointer(start: p, count: Int(n)).map(AssetCell.init)
         }
@@ -498,13 +501,32 @@ final class Catalog: @unchecked Sendable {
         return ids.isEmpty ? 0 : try await call(["op": "requeue", "ids": ids])
     }
 
-    /// 检查数据库文件是否完好, 只在打开图库时调用。返回问题描述
-    func damage() -> String? {
-        guard let p = df_catalog_call(handle, #"{"op":"check"}"#) else { return nil }
+    /// 检查数据库文件是否完好。返回损坏描述; 磁盘忙等原因没查成时抛出错误, 不算损坏也不算完好
+    func damage() throws -> String? {
+        let r: Reply<String> = try Self.decode(df_catalog_call(handle, #"{"op":"check"}"#))
+        if let e = r.error, !LibraryBackup.isDamage(e) { throw CatalogError(message: e) }
+        return r.ok ?? r.error
+    }
+    /// 一张照片都没有 (废纸篓里也没有)。只在打开图库时调用
+    func isEmpty() throws -> Bool {
+        let r: Reply<LibraryCounts> = try Self.decode(df_catalog_call(handle, #"{"op":"counts"}"#))
+        guard let n = r.ok else { throw CatalogError(message: r.error ?? "图库内部错误") }
+        return n.all + n.trash == 0
+    }
+
+    /// 与 core/src/catalog.rs 的 salvage 一致
+    struct Salvaged: Decodable { let assets: Int; let bare: Int; let edits: Int; let people: Int; let albums: Int }
+    /// 把损坏图库里还能读的内容写成新图库 to, 不改动 from
+    static func salvage(_ from: URL, to: URL) throws -> Salvaged {
+        let r: Reply<Salvaged> = try decode(df_catalog_salvage(from.path(percentEncoded: false), to.path(percentEncoded: false)))
+        guard let v = r.ok else { throw CatalogError(message: r.error ?? "图库内部错误") }
+        return v
+    }
+
+    private static func decode<T: Decodable>(_ p: UnsafeMutablePointer<CChar>?) throws -> T {
+        guard let p else { throw CatalogError(message: "图库内部错误") }
         defer { df_string_free(p) }
-        guard let r = try? JSONDecoder().decode(Reply<String>.self, from: Data(bytes: p, count: strlen(p))) else { return nil }
-        // 磁盘忙等其他错误不算损坏
-        return r.ok ?? r.error.flatMap { LibraryBackup.isDamage($0) ? $0 : nil }
+        return try JSONDecoder().decode(T.self, from: Data(bytes: p, count: strlen(p)))
     }
 
     // MARK: 管道

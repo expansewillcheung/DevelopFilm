@@ -67,9 +67,15 @@ fn stem(path: &str) -> String {
     path[..end].to_lowercase()
 }
 
+/// 当前的 user_version。在 migrate 里增加一级时必须同时改这里, 否则升级后的图库会打不开
+const VERSION: i64 = 3;
+
 /// 按 user_version 逐级升级旧图库
 fn migrate(c: &mut Connection) -> R<()> {
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v > VERSION {
+        return Err(refuse("这个图库由更新版本的 DevelopFilm 使用过, 请升级应用后再打开"));
+    }
     if v < 2 {
         let tx = c.transaction()?;
         tx.execute_batch("ALTER TABLE assets ADD COLUMN stem TEXT;")?;
@@ -262,6 +268,209 @@ fn ids_json(ids: &[i64]) -> String {
 }
 const IN_IDS: &str = "IN (SELECT value FROM json_each(?1))";
 
+fn refuse(why: &str) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(why.into())
+}
+
+/// 给用户看的出错原因。损坏时一定以「图库数据库文件损坏」开头: 界面据此决定是否恢复。
+/// 按错误码区分, 不看英文文字: 磁盘满、没权限、被占用等都不是损坏, 绝不能因此换掉图库
+pub fn explain(e: &rusqlite::Error) -> String {
+    use rusqlite::ErrorCode::*;
+    let why = match e.sqlite_error().map(|e| e.code) {
+        Some(DatabaseCorrupt | NotADatabase) => "图库数据库文件损坏, 请退出并重新打开 DevelopFilm, 会自动检查并恢复",
+        Some(DiskFull) => "磁盘空间不足",
+        Some(SystemIoFailure) => "读写磁盘出错",
+        Some(ReadOnly | PermissionDenied) => "没有写入图库文件夹的权限",
+        Some(DatabaseBusy | DatabaseLocked) => "图库正被另一个程序使用",
+        _ => return format!("数据库错误: {e}"),
+    };
+    format!("{why} ({e})")
+}
+
+/// 先写到 to.part, 检查完好并落盘后才改成正式名字: 中途断电或磁盘满都不会留下看似正常的坏备份
+fn backup(from: &Path, to: &str) -> R<()> {
+    let io = |e: std::io::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(e));
+    let part = format!("{to}.part");
+    let _ = std::fs::remove_file(&part);
+    let run = || -> R<()> {
+        // 用独立连接, 备份期间不挡住界面查询与写入
+        connect(from)?.execute("VACUUM INTO ?", [&part])?;
+        let m: String = Connection::open(&part)?.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if m != "ok" {
+            return Err(refuse(&format!("备份写出后检查没有通过, 已放弃这一份: {m}")));
+        }
+        std::fs::File::open(&part).and_then(|f| f.sync_all()).map_err(io)?;
+        std::fs::rename(&part, to).map_err(io)?;
+        if let Some(d) = Path::new(to).parent() {
+            let _ = std::fs::File::open(d).and_then(|d| d.sync_all()); // 改名本身也要落盘; 个别文件系统不支持
+        }
+        Ok(())
+    };
+    // 失败时不留下半份文件: 每小时重试一次, 会越积越多
+    run().inspect_err(|_| { let _ = std::fs::remove_file(&part); })
+}
+
+/// 没有完好的备份时, 从损坏的图库逐表抢救还能读出的记录, 写成一个新图库。源文件只读打开, 不改动。
+/// 返回 {assets: 完整读出的照片, bare: 只找回位置的照片, edits: 编辑参数坏了的照片, people: 丢了姓名的人物, albums: 丢了名字的相簿}
+pub fn salvage(from: &Path, to: &Path) -> R<Value> {
+    let src = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    src.busy_timeout(std::time::Duration::from_secs(10))?;
+    // 文件被截短时 SQLite 默认整个拒绝读; 打开这一项后仍可读剩下的部分 (连接是只读的, 不会真去改表结构)
+    // macOS 默认的防护模式会忽略它, 所以先关掉
+    src.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)?;
+    src.execute_batch("PRAGMA writable_schema=ON;")?;
+    let mut dst = Connection::open(to)?;
+    dst.execute_batch("PRAGMA foreign_keys=OFF;")?;
+    // 原样照搬表结构与版本号, 旧图库随后按正常流程升级
+    let version: i64 = src.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let schema: Vec<(String, String, String)> =
+        src.prepare("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<R<_>>()?;
+    let tx = dst.transaction()?;
+    for (_, name, sql) in schema.iter().filter(|s| s.0 == "table") {
+        tx.execute_batch(sql)?;
+        copy_table(&src, &tx, name)?;
+    }
+    tidy(&tx)?;
+    // 相簿成员关系在索引里还有完整的一份
+    copy_ends(&src, &tx, "album_assets(asset,album)", 2, ["SELECT asset,album FROM album_assets INDEXED BY i_aa ORDER BY asset,album", "SELECT asset,album FROM album_assets INDEXED BY i_aa ORDER BY asset DESC,album DESC"])?;
+
+    // 照片那一行读不出时, 索引里往往还有位置与时间: 按原编号补一行, 相簿与人物仍对得上, 只丢编辑与评分
+    let mut found: std::collections::BTreeMap<i64, (Option<String>, f64, bool, bool)> = Default::default();
+    ends(&src, ["SELECT id,path FROM assets INDEXED BY sqlite_autoindex_assets_1 ORDER BY path", "SELECT id,path FROM assets INDEXED BY sqlite_autoindex_assets_1 ORDER BY path DESC"],
+        |r| { found.entry(r.get(0)?).or_default().0 = Some(r.get(1)?); Ok(()) })?;
+    ends(&src, ["SELECT id,taken,trashed FROM assets INDEXED BY i_taken ORDER BY trashed,taken DESC,id DESC", "SELECT id,taken,trashed FROM assets INDEXED BY i_taken ORDER BY trashed DESC,taken,id"],
+        |r| { let f = found.entry(r.get(0)?).or_default(); (f.1, f.2) = (r.get(1)?, r.get(2)?); Ok(()) })?;
+    if version >= 2 {
+        ends(&src, ["SELECT id,raw FROM assets INDEXED BY i_stem ORDER BY stem,raw,trashed", "SELECT id,raw FROM assets INDEXED BY i_stem ORDER BY stem DESC,raw DESC,trashed DESC"],
+            |r| { found.entry(r.get(0)?).or_default().3 = r.get(1)?; Ok(()) })?;
+    }
+    let assets: i64 = tx.query_row("SELECT count(*) FROM assets", [], |r| r.get(0))?;
+    let mut bare = 0;
+    for (id, (path, taken, trashed, raw)) in found {
+        let Some(path) = path else { continue };
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        bare += tx.prepare_cached("INSERT OR IGNORE INTO assets(id,path,name,size,mtime,taken,width,height,raw,trashed,batch) VALUES(?,?,?,0,0,?,0,0,?,?,0)")?.execute(params![id, path, name, taken, raw, trashed])?;
+        if version >= 2 {
+            tx.prepare_cached("UPDATE assets SET stem=? WHERE id=? AND stem IS NULL")?.execute(params![stem(&path), id])?;
+        }
+    }
+    let edits = tx.execute("UPDATE assets SET edit=NULL,version=version+1 WHERE edit IS NOT NULL AND NOT json_valid(edit)", [])?;
+    // 人物或相簿的名字没了, 分组还在: 留下未命名的, 用户只需重新起名
+    let people = tx.execute("INSERT INTO people(id) SELECT DISTINCT person FROM faces WHERE person IS NOT NULL AND person NOT IN (SELECT id FROM people)", [])?;
+    let albums = tx.execute("INSERT INTO albums(id,name) SELECT DISTINCT album,'找回的相簿 '||album FROM album_assets WHERE album NOT IN (SELECT id FROM albums)", [])?;
+    tx.execute_batch("DELETE FROM faces WHERE asset NOT IN (SELECT id FROM assets); DELETE FROM tags WHERE asset NOT IN (SELECT id FROM assets);
+        DELETE FROM prints WHERE asset NOT IN (SELECT id FROM assets); DELETE FROM album_assets WHERE asset NOT IN (SELECT id FROM assets);")?;
+    // 分析结果可以重算: 不完整的重新排队
+    let mut lost: Vec<i64> = vec![];
+    ends(&src, ["SELECT asset,id FROM faces INDEXED BY i_face_asset ORDER BY asset,id", "SELECT asset,id FROM faces INDEXED BY i_face_asset ORDER BY asset DESC,id DESC"], |r| {
+        if !tx.prepare_cached("SELECT 1 FROM faces WHERE id=?")?.exists([r.get::<_, i64>(1)?])? { lost.push(r.get(0)?) }
+        Ok(())
+    })?;
+    tx.execute(&format!("UPDATE assets SET analyzed=0 WHERE id {IN_IDS}"), [ids_json(&lost)])?;
+    tx.execute("UPDATE assets SET analyzed=0,metrics=NULL WHERE analyzed=1 AND (metrics IS NULL OR NOT json_valid(metrics))", [])?;
+    for (_, _, sql) in schema.iter().filter(|s| s.0 != "table") {
+        tx.execute_batch(sql)?;
+    }
+    tx.execute_batch(&format!("PRAGMA user_version={version};"))?;
+    tx.commit()?;
+    Ok(json!({"assets": assets, "bare": bare, "edits": edits, "people": people, "albums": albums}))
+}
+
+/// 坏页里读出的数值可能离谱 (评分 -93、时间变成文字): 界面查询遇到一个就整个失败, 所以逐列归位
+fn tidy(c: &Connection) -> R<()> {
+    const U32: i64 = u32::MAX as i64;
+    for (col, lo, hi) in [("rating", 0, 5), ("flag", -1, 1), ("suggestion", -1, 1), ("favorite", 0, 1), ("trashed", 0, 1), ("raw", 0, 1), ("analyzed", 0, 3), ("issues", 0, U32), ("version", 0, U32),
+        ("width", 0, U32), ("height", 0, U32), ("size", 0, i64::MAX), ("grp", i64::MIN, i64::MAX), ("batch", 0, U32)] {
+        c.execute(&format!("UPDATE assets SET {col}=0 WHERE typeof({col})<>'integer' OR {col} NOT BETWEEN {lo} AND {hi}"), [])?;
+    }
+    for col in ["taken", "score", "mtime"] {
+        c.execute(&format!("UPDATE assets SET {col}=0 WHERE typeof({col}) NOT IN ('real','integer')"), [])?;
+    }
+    for (col, ok) in [("camera", "text"), ("lens", "text"), ("edit", "text"), ("metrics", "text"), ("iso", "real"), ("aperture", "real"), ("shutter", "real"), ("focal", "real")] {
+        c.execute(&format!("UPDATE assets SET {col}=NULL WHERE typeof({col}) NOT IN ('{ok}','null')"), [])?;
+    }
+    c.execute_batch("DELETE FROM assets WHERE typeof(path)<>'text' OR typeof(name)<>'text'; DELETE FROM prints WHERE typeof(v)<>'blob'; DELETE FROM albums WHERE typeof(name)<>'text';
+        UPDATE people SET name=NULL WHERE typeof(name) NOT IN ('text','null');
+        DELETE FROM faces WHERE typeof(asset)<>'integer' OR typeof(v) NOT IN ('blob','null') OR typeof(person) NOT IN ('integer','null');")?;
+    for col in ["x", "y", "w", "h", "quality", "eyes", "gaze", "sharp"] {
+        c.execute(&format!("DELETE FROM faces WHERE typeof({col}) NOT IN ('real','integer')"), [])?;
+    }
+    Ok(())
+}
+
+/// 只有损坏才跳过; 磁盘读写出错等可能是暂时的, 必须中止, 否则会把读得到的数据当成丢了
+fn skippable(e: rusqlite::Error) -> R<()> {
+    use rusqlite::ErrorCode::*;
+    match e.sqlite_error().map(|s| s.code) {
+        // Unknown: 索引本身已不存在; None: 坏页里读出的类型或编码不对
+        Some(DatabaseCorrupt | Unknown) | None => Ok(()),
+        _ => Err(e),
+    }
+}
+
+/// 坏页里的文字可能不是合法 UTF-8, 直接取会 panic。这一格记为空; 必填的列为空时整行不要
+fn value(r: &rusqlite::Row, i: usize) -> R<Sql> {
+    use rusqlite::types::ValueRef::*;
+    Ok(match r.get_ref(i)? {
+        Null => Sql::Null,
+        Integer(v) => Sql::Integer(v),
+        Real(v) => Sql::Real(v),
+        Text(t) => std::str::from_utf8(t).map_or(Sql::Null, |t| Sql::Text(t.into())),
+        Blob(b) => Sql::Blob(b.into()),
+    })
+}
+
+fn copy_table(src: &Connection, dst: &Connection, t: &str) -> R<()> {
+    let n = dst.prepare(&format!("SELECT * FROM \"{t}\""))?.column_count();
+    let Ok(mut q) = src.prepare(&format!("SELECT rowid,* FROM \"{t}\" WHERE rowid>? ORDER BY rowid")) else {
+        // WITHOUT ROWID 的表没有连续编号可跳, 从两头各读到坏处为止
+        let key: Vec<String> = dst.prepare("SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk")?.query_map([t], |r| r.get(0))?.collect::<R<_>>()?;
+        return copy_ends(src, dst, &format!("\"{t}\""), n, [&format!("SELECT * FROM \"{t}\" ORDER BY {}", key.join(",")), &format!("SELECT * FROM \"{t}\" ORDER BY {} DESC", key.join(" DESC,"))]);
+    };
+    let mut ins = dst.prepare(&format!("INSERT OR IGNORE INTO \"{t}\" VALUES({})", vec!["?"; n].join(",")))?;
+    // 读到坏处就把编号加一再试, 直到越过坏掉的那几页。编号不复用, 但不会特别稀疏
+    let (mut last, mut misses) = (0i64, 0);
+    while misses < 200_000 {
+        let r = (|| -> R<()> {
+            let mut rows = q.query([last])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                if id <= last {
+                    return Err(rusqlite::Error::InvalidQuery); // 坏掉的页会让顺序错乱
+                }
+                let v = (1..=n).map(|i| value(r, i)).collect::<R<Vec<_>>>()?;
+                ins.execute(params_from_iter(v))?;
+                (last, misses) = (id, 0);
+            }
+            Ok(())
+        })();
+        let Err(e) = r else { return Ok(()) };
+        skippable(e)?;
+        (last, misses) = (last + 1, misses + 1);
+    }
+    Ok(())
+}
+
+/// 正序读到坏处为止, 再倒序读到坏处为止
+fn ends(src: &Connection, queries: [&str; 2], mut f: impl FnMut(&rusqlite::Row) -> R<()>) -> R<()> {
+    for q in queries {
+        let r = src.prepare(q).and_then(|mut s| {
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? { f(r)? }
+            Ok(())
+        });
+        match r {
+            Ok(()) => return Ok(()),
+            Err(e) => skippable(e)?,
+        }
+    }
+    Ok(())
+}
+fn copy_ends(src: &Connection, dst: &Connection, into: &str, n: usize, queries: [&str; 2]) -> R<()> {
+    let mut ins = dst.prepare(&format!("INSERT OR IGNORE INTO {into} VALUES({})", vec!["?"; n].join(",")))?;
+    ends(src, queries, |r| ins.execute(params_from_iter((0..n).map(|i| value(r, i)).collect::<R<Vec<_>>>()?)).map(|_| ()))
+}
+
 fn connect(path: &Path) -> R<Connection> {
     let c = Connection::open(path)?;
     c.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -372,7 +581,7 @@ impl Catalog {
 
     pub fn call(&self, request: &str) -> Result<Value, String> {
         let op: Op = serde_json::from_str(request).map_err(|e| format!("请求格式错误: {e}"))?;
-        self.run(op).map_err(|e| format!("数据库错误: {e}"))
+        self.run(op).map_err(|e| explain(&e))
     }
 
     fn run(&self, op: Op) -> R<Value> {
@@ -384,11 +593,7 @@ impl Catalog {
             return pick::preview(&self.path, r);
         }
         if let Op::Backup { to } = &op {
-            // 用独立连接, 备份期间不挡住界面查询与写入
-            let part = format!("{to}.part");
-            let _ = std::fs::remove_file(&part);
-            connect(&self.path)?.execute("VACUUM INTO ?", [&part])?;
-            std::fs::rename(&part, to).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            backup(&self.path, to)?;
             return Ok(json!(null));
         }
         if let Op::Compact = op {
@@ -978,6 +1183,213 @@ mod tests {
             let found = Catalog::open(&q).map(|b| b.call(r#"{"op":"check"}"#).map_or(true, |v| !v.is_null())).unwrap_or(true);
             assert!(found, "第 {p} 页损坏没有发现");
         }
+    }
+    /// 写坏符合条件的页, 返回页数
+    fn spoil(p: &Path, hit: impl Fn(usize, &[u8]) -> bool) -> usize {
+        let mut d = std::fs::read(p).unwrap();
+        let mut n = 0;
+        for (i, page) in d.chunks_mut(4096).enumerate().skip(1) {
+            if hit(i, page) { page.fill(0x5a); n += 1; }
+        }
+        std::fs::write(p, d).unwrap();
+        n
+    }
+    fn has(page: &[u8], s: &str) -> bool { page.windows(s.len()).any(|w| w == s.as_bytes()) }
+    /// 照片表里含编辑内容的叶子页, 每 5 页坏一页
+    fn spoil_edits(p: &Path) -> usize { spoil(p, |i, b| b[0] == 0x0d && i % 5 == 0 && has(b, "exposure")) }
+
+    /// 有编辑、评分、人物、相簿的图库, 存成一个没有日志的文件
+    fn rich(t: &Tmp, n: usize) -> std::path::PathBuf {
+        let c = &t.0;
+        fill(c, n);
+        let all: Vec<i64> = (1..=n as i64).collect();
+        c.call(&json!({"op":"mark","ids":all,"rating":4}).to_string()).unwrap();
+        c.call(&json!({"op":"save_edit","ids":all,"edit":json!({"exposure":1,"pad":"x".repeat(200)}).to_string()}).to_string()).unwrap();
+        c.call(r#"{"op":"create_album","name":"旅行相簿"}"#).unwrap();
+        c.call(&json!({"op":"add_to_album","id":1,"ids":all}).to_string()).unwrap();
+        analyze(c, 1, &[(0.1, E1)]);
+        analyze(c, 2, &[(0.1, E1)]);
+        cluster(c);
+        c.call(&json!({"op":"rename_person","id":pid(c, 0),"name":"小林"}).to_string()).unwrap();
+        let p = t.1.join("damaged.db");
+        c.call(&json!({"op":"backup","to":p}).to_string()).unwrap();
+        p
+    }
+    fn rescued(t: &Tmp, from: &Path) -> (Value, Catalog) {
+        let to = t.1.join("rescued.db");
+        let before = std::fs::read(from).unwrap();
+        let v = salvage(from, &to).unwrap();
+        assert!(before == std::fs::read(from).unwrap(), "抢救不能改动原文件");
+        let c = Catalog::open(&to).unwrap();
+        assert_eq!(c.call(r#"{"op":"check"}"#).unwrap(), Value::Null);
+        let orphans: i64 = c.write.lock().unwrap().query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(orphans, 0);
+        (v, c)
+    }
+
+    #[test]
+    fn salvage_keeps_everything_when_only_an_index_is_bad() {
+        let t = open("s1");
+        let p = rich(&t, 2000);
+        let root: usize = Connection::open(&p).unwrap().query_row("SELECT rootpage FROM sqlite_master WHERE name='i_taken'", [], |r| r.get(0)).unwrap();
+        assert_eq!(spoil(&p, |i, _| i + 1 == root), 1);
+        let (v, c) = rescued(&t, &p);
+        assert_eq!(v, json!({"assets":2000,"bare":0,"edits":0,"people":0,"albums":0}));
+        assert_eq!(ids(&c, Filter { min_rating: 4, ..f("edited") }).len(), 2000);
+        assert_eq!(people(&c), [(Some("小林".into()), 2)]);
+        assert_eq!(c.call(r#"{"op":"albums"}"#).unwrap()[0]["count"], 2000);
+    }
+    #[test]
+    fn salvage_skips_bad_rows_and_keeps_the_photos() {
+        let t = open("s2");
+        let p = rich(&t, 2000);
+        assert!(spoil_edits(&p) > 5);
+        let (v, c) = rescued(&t, &p);
+        let (whole, bare) = (v["assets"].as_u64().unwrap() as usize, v["bare"].as_u64().unwrap() as usize);
+        assert!(bare > 0 && whole > 1000, "{v}");
+        assert_eq!(whole + bare, 2000, "每张照片都还在图库里");
+        let edited = ids(&c, f("edited"));
+        assert_eq!(edited.len(), whole);
+        assert_eq!(c.call(r#"{"op":"albums"}"#).unwrap()[0]["count"], 2000);
+        // 补回的照片能正常显示、打开、重新编辑
+        let lost = ids(&c, f("all")).into_iter().find(|i| !edited.contains(i)).unwrap();
+        let d = c.call(&json!({"op":"detail","id":lost}).to_string()).unwrap();
+        assert_eq!((d["path"].as_str().unwrap(), d["taken"].as_f64().unwrap()), (format!("/p/{}.ARW", lost - 1).as_str(), (lost - 1) as f64));
+        assert_eq!(d["raw"], (lost - 1) % 2 == 0);
+        c.call(&json!({"op":"save_edit","ids":[lost],"edit":"{}"}).to_string()).unwrap();
+        fill(&c, 2001);
+        assert_eq!(ids(&c, f("all")).len(), 2001);
+    }
+    /// 各种坏法: 整页清零、内容错乱、换成别的页、文件变短。抢救不能崩溃, 得到的图库必须完好可用
+    #[test]
+    fn salvage_survives_any_damage() {
+        let t = open("s5");
+        let p = rich(&t, 600);
+        let good = std::fs::read(&p).unwrap();
+        let pages = good.len() / 4096;
+        let mut seed = 7u64;
+        let mut next = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed as usize % n };
+        let mut whole = 0;
+        for k in 0..60 {
+            let mut bad = good.clone();
+            for _ in 0..1 + next(4) {
+                let (a, b) = (1 + next(pages - 1), 1 + next(pages - 1));
+                match k % 4 {
+                    0 => bad[a * 4096..(a + 1) * 4096].fill(0),
+                    1 => for _ in 0..40 { bad[a * 4096 + next(4096)] = next(256) as u8 },
+                    2 => bad.copy_within(b * 4096..(b + 1) * 4096, a * 4096),
+                    _ => bad.truncate((bad.len() / 4096 - 1 - next(5)) * 4096 + 100),
+                }
+            }
+            std::fs::write(&p, bad).unwrap();
+            let to = t.1.join(format!("r{k}.db"));
+            let v = salvage(&p, &to).unwrap_or_else(|e| panic!("第 {k} 次: {e}"));
+            let c = Catalog::open(&to).unwrap();
+            assert_eq!(c.call(r#"{"op":"check"}"#).unwrap(), Value::Null, "第 {k} 次");
+            for op in [r#"{"op":"people"}"#, r#"{"op":"albums"}"#, r#"{"op":"counts"}"#, r#"{"op":"paths"}"#, r#"{"op":"tags","limit":9}"#, r#"{"op":"cluster","threshold":0.8}"#, r#"{"op":"judge","strictness":0.5}"#] {
+                c.call(op).unwrap_or_else(|e| panic!("第 {k} 次 {op}: {e}"));
+            }
+            for id in ids(&c, f("all")).into_iter().step_by(20).chain([1, 2]) {
+                c.call(&json!({"op":"detail","id":id}).to_string()).unwrap_or_else(|e| panic!("第 {k} 次 {id}: {e}"));
+            }
+            whole += v["assets"].as_u64().unwrap();
+        }
+        assert!(whole > 60 * 600 * 8 / 10, "大部分照片应完整读出, 实际 {whole}");
+    }
+    #[test]
+    fn salvage_keeps_groups_when_names_are_lost() {
+        let t = open("s3");
+        let p = rich(&t, 50);
+        assert!(spoil(&p, |_, b| has(b, "小林") || has(b, "旅行相簿")) >= 2);
+        let (v, c) = rescued(&t, &p);
+        assert_eq!((&v["people"], &v["albums"], &v["assets"]), (&json!(1), &json!(1), &json!(50)));
+        assert_eq!(c.call(r#"{"op":"albums"}"#).unwrap()[0]["count"], 50);
+        assert_eq!(people(&c), [(None, 2)]);
+    }
+    #[test]
+    fn salvage_upgrades_old_library() {
+        let t = open("s4");
+        let p = t.1.join("old.db");
+        let o = Connection::open(&p).unwrap();
+        o.execute_batch(SCHEMA).unwrap();
+        o.execute_batch("INSERT INTO assets(path,name,taken,batch,raw,rating) VALUES('/a/Z.NEF','Z.NEF',0,1,1,5),('/a/Z.jpg','Z.jpg',0,1,0,0); PRAGMA user_version=1;").unwrap();
+        drop(o);
+        let (v, c) = rescued(&t, &p);
+        assert_eq!(v["assets"], 2);
+        assert_eq!(ids(&c, Filter { pairs: true, min_rating: 5, ..f("all") }), [1]);
+    }
+    #[test]
+    fn closing_folds_the_log_into_the_file() {
+        let t = open("cl");
+        let p = t.1.join("one.db");
+        let c = Catalog::open(&p).unwrap();
+        fill(&c, 100);
+        drop(c);
+        // macOS 的 SQLite 关闭后保留日志文件, 但应已清空; 替换图库时只搬主文件, 依赖这一点
+        assert_eq!(std::fs::metadata(t.1.join("one.db-wal")).map_or(0, |m| m.len()), 0);
+    }
+    #[test]
+    fn failed_backup_leaves_nothing_behind() {
+        let t = open("fb");
+        let p = rich(&t, 2000);
+        assert!(spoil_edits(&p) > 5);
+        let to = t.1.join("new.db");
+        let left = || std::fs::read_dir(&t.1).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with("new.db")).collect::<Vec<_>>();
+        let e = Catalog::open(&p).unwrap().call(&json!({"op":"backup","to":to}).to_string()).unwrap_err();
+        assert!(e.starts_with("图库数据库文件损坏"), "{e}");
+        assert!(left().is_empty(), "{:?}", left());
+        // 正常的备份是单个文件, 不带日志
+        t.0.call(&json!({"op":"backup","to":to}).to_string()).unwrap();
+        assert_eq!(left(), ["new.db"]);
+    }
+    #[test]
+    fn only_real_damage_is_called_damage() {
+        let e = |code| explain(&rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some("malformed, not a database".into())));
+        for code in [11, 26, 11 | 1 << 8, 11 | 3 << 8] { assert!(e(code).starts_with("图库数据库文件损坏"), "{code}"); }
+        // 出错、无权限、占用、锁定、只读、读写失败、磁盘满、打不开
+        for code in [1, 3, 5, 6, 8, 10, 10 | 33 << 8, 13, 14, 23] { assert!(!e(code).contains("损坏"), "{code}"); }
+        let t = open("d");
+        let q = t.0.write.lock().unwrap().query_row("SELECT value FROM json_each('{')", [], |r| r.get::<_, i64>(0)).unwrap_err();
+        assert!(q.to_string().contains("malformed") && !explain(&q).contains("损坏"));
+        std::fs::write(t.1.join("bad.db"), [0x5a; 8192]).unwrap();
+        assert!(explain(&Catalog::open(&t.1.join("bad.db")).err().unwrap()).starts_with("图库数据库文件损坏"));
+    }
+    #[test]
+    fn newer_library_is_refused_untouched() {
+        let t = open("nv");
+        let p = t.1.join("new.db");
+        drop(Catalog::open(&p).unwrap());
+        Connection::open(&p).unwrap().execute_batch("PRAGMA user_version=99;").unwrap();
+        let e = explain(&Catalog::open(&p).err().unwrap());
+        assert!(e.contains("请升级应用") && !e.contains("损坏"), "{e}");
+        assert_eq!(Connection::open(&p).unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 99);
+    }
+    /// 只用于测量: N=100000 cargo test --release big_library -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn big_library_timing() {
+        let t = open("big");
+        let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+        fill(&t.0, n);
+        // 接近真实的体积: 每张一份特征、两张脸、两个标签, 三成有编辑
+        t.0.write.lock().unwrap().execute_batch("BEGIN;
+            WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<50) INSERT INTO people(name) SELECT 'P'||i FROM s;
+            INSERT INTO prints SELECT id,randomblob(3072) FROM assets;
+            INSERT INTO faces(asset,x,y,w,h,quality,eyes,gaze,sharp,person,v) SELECT id,0.1,0.1,0.2,0.2,0.5,0.5,0.5,0.5,1+id%50,randomblob(2048) FROM assets;
+            INSERT INTO faces(asset,x,y,w,h,quality,eyes,gaze,sharp,person,v) SELECT id,0.5,0.1,0.2,0.2,0.5,0.5,0.5,0.5,1+id%49,randomblob(2048) FROM assets;
+            INSERT INTO tags SELECT id,'t'||(id%40),0.5 FROM assets; INSERT INTO tags SELECT id,'u'||(id%30),0.5 FROM assets;
+            UPDATE assets SET analyzed=1,metrics='{\"sharp\":0.9,\"aesthetic\":0.6}'; UPDATE assets SET edit='{\"pad\":\"'||hex(randomblob(200))||'\"}' WHERE id%3=0; COMMIT;").unwrap();
+        let p = t.1.join("lib.db");
+        let time = |what: &str, f: &mut dyn FnMut()| { let s = std::time::Instant::now(); f(); println!("{what}: {:.0} ms", s.elapsed().as_secs_f64() * 1e3); };
+        time("备份 (含检查与落盘)", &mut || { t.0.call(&json!({"op":"backup","to":p}).to_string()).unwrap(); });
+        println!("{n} 张, {} MB", std::fs::metadata(&p).unwrap().len() >> 20);
+        for _ in 0..3 {
+            let mut c = None;
+            time("打开", &mut || c = Some(Catalog::open(&p).unwrap()));
+            time("quick_check", &mut || assert!(c.as_ref().unwrap().call(r#"{"op":"check"}"#).unwrap().is_null()));
+        }
+        spoil(&p, |i, b| b[0] == 0x0d && i % 50 == 0 && has(b, "ILCE"));
+        time("抢救", &mut || println!("{}", salvage(&p, &t.1.join("r.db")).unwrap()));
     }
     #[test]
     fn migrates_v2_library() {

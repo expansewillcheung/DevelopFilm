@@ -19,6 +19,7 @@ enum SelfTest {
             try await t.scenes()
             try await t.search()
             try await t.library()
+            try await t.recovery()
             try await t.huge()
             try await t.timings()
         } catch {
@@ -418,7 +419,7 @@ enum SelfTest {
             do {
                 let (c, note) = try LibraryBackup.open(in: dir)
                 let works = (try? await c.detail(1)) != nil
-                check(note?.contains("没有完好的备份") == true && works, "部分损坏且无备份: 继续使用并提示, 不换成空图库")
+                check(note?.contains("没有完好的备份") == true && works, "部分损坏且无备份: 保住能读的内容并提示, 不换成空图库")
             }
             try await Task.sleep(for: .milliseconds(300))
             for tail in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: db.path + tail) }
@@ -469,6 +470,170 @@ enum SelfTest {
             let keys = [kCGImagePropertyIPTCCity, kCGImagePropertyIPTCSubLocation, kCGImagePropertyIPTCCountryPrimaryLocationName, kCGImagePropertyGPSDictionary]
             check(has(text(false), keys) == [false, false, false, false] && has(text(false), [kCGImagePropertyIPTCHeadline]) == [true], "不保留地点: 城市、街道、国家与 GPS 都去掉, 标题保留")
             check(has(text(true), keys) == [true, true, true, true], "保留地点时原样写出")
+        }
+
+        /// 备份与恢复: 在每一步模拟断电, 再重新打开。全部在临时目录里进行
+        func recovery() async throws {
+            print("\n图库备份与恢复")
+            let fm = FileManager.default, root = URL.temporaryDirectory.appending(path: "df-recovery-\(UUID().uuidString)")
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { LibraryBackup.onStep = nil; try? fm.removeItem(at: root) }
+            var serial = 0
+            func fresh() -> URL { serial += 1; return root.appending(path: "\(serial)", directoryHint: .isDirectory) }
+            func items(_ r: Range<Int>) -> [[String: Any]] { r.map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] } }
+            func names(_ d: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: d.path)) ?? []).sorted() }
+            func db(_ d: URL) -> URL { d.appending(path: "Library.db") }
+            func count(_ u: URL) async -> Int { (try? await Catalog(url: u).counts().all) ?? -1 }
+
+            // 样板: 备份里 10 张, 当前图库 20 张, 且后 10 张还在日志里 (上次没有正常退出)
+            let live = fresh(), base = fresh()
+            try fm.createDirectory(at: live, withIntermediateDirectories: true)
+            do {
+                let (c, _) = try LibraryBackup.open(in: live)
+                _ = try await c.importItems(items(0..<10))
+                try await LibraryBackup.make(c, in: live)
+                try await c.compact()
+                _ = try await c.importItems(items(10..<20))
+                try fm.copyItem(at: live, to: base)
+                try fm.removeItem(atPath: db(base).path + "-shm")
+            }
+            let backup = LibraryBackup.list(in: base)[0]
+            func sample(_ change: (URL) throws -> Void) throws -> URL { let d = fresh(); try fm.copyItem(at: base, to: d); try change(d); return d }
+            func ruin(_ d: URL) throws {
+                try fm.removeItem(atPath: db(d).path + "-wal")
+                try Data(repeating: 0x5a, count: 9000).write(to: db(d))
+            }
+
+            /// 正常走一遍, 并把每一步之后的磁盘状态存下来
+            func run(_ d: URL) throws -> (states: [URL], note: String?) {
+                var states: [URL] = []
+                LibraryBackup.onStep = { let s = fresh(); try? fm.copyItem(at: d, to: s); states.append(s) }
+                defer { LibraryBackup.onStep = nil }
+                let note = try LibraryBackup.open(in: d).note
+                return (states, note)
+            }
+            /// 从任何一步断电的状态重新打开 (恢复途中再断一次也算), 结果都必须正确
+            func survives(_ title: String, _ start: URL, _ ok: (URL, String?) async throws -> Bool) async throws {
+                func walk(_ d: URL, depth: Int) async throws -> (Int, [String]) {
+                    let copy = fresh()
+                    try fm.copyItem(at: d, to: copy)
+                    let r = try run(copy)
+                    var bad: [String] = [], n = 1
+                    if try await !ok(copy, r.note) { bad.append("\(names(d)) → \(names(copy)) \(r.note ?? "无提示")") }
+                    let rest = names(copy).filter { $0.hasPrefix("restor") || $0.hasPrefix("Library-checking") }
+                    if !rest.isEmpty { bad.append("残留 \(rest)") }
+                    // 用户接着改动、再次打开: 不会又被恢复一次
+                    let before = await count(db(copy))
+                    do { _ = try await Catalog(url: db(copy)).importItems(items(9000..<9001)) }
+                    let again = try LibraryBackup.open(in: copy)
+                    let after = try await again.catalog.counts().all
+                    if after != before + 1 || again.note != nil { bad.append("再次打开后 \(before) → \(after), \(again.note ?? "")") }
+                    if depth > 0 { for s in r.states { let x = try await walk(s, depth: depth - 1); n += x.0; bad += x.1 } }
+                    return (n, bad)
+                }
+                let (n, bad) = try await walk(start, depth: 2)
+                check(bad.isEmpty && n > 10, "\(title): \(n) 种中断状态都正确" + (bad.first.map { ", 失败 \(bad.count) 处, 如 \($0)" } ?? ""))
+            }
+            /// 原图库连同日志都另存了
+            func keptAll(_ d: URL, _ why: String) async -> Bool {
+                for n in names(d) where n.hasPrefix("Library-\(why)") && n.hasSuffix(".db") { if await count(d.appending(path: n)) == 20 { return true } }
+                return false
+            }
+            let wanted = try sample { try LibraryBackup.scheduleRestore($0.appending(path: "Backups/" + backup.lastPathComponent), in: $0) }
+            try await survives("恢复到所选备份", wanted) { d, note in
+                // 收尾只差删记号时中断, 会再提示一次; 完全做完后没有提示也对
+                let n = await count(db(d)), kept = await keptAll(d, "恢复前")
+                return n == 10 && kept
+            }
+            let ruined = try sample(ruin), bytes = try Data(contentsOf: db(ruined))
+            try await survives("损坏后自动恢复", ruined) { d, _ in
+                let n = await count(db(d))
+                return n == 10 && names(d).contains { $0.hasPrefix("Library-损坏") && (try? Data(contentsOf: d.appending(path: $0))) == bytes }
+            }
+            try await survives("图库文件不见了", try sample { try fm.removeItem(at: db($0)) }) { d, _ in await count(db(d)) == 10 }
+
+            // 没有备份, 只有一部分能读
+            let partial = fresh()
+            try fm.createDirectory(at: partial, withIntermediateDirectories: true)
+            do {
+                let c = try Catalog(url: partial.appending(path: "full.db"))
+                _ = try await c.importItems(items(0..<3000))
+                try await c.saveEdit({ var e = Edit(); e.exposure = 1; return e }(), for: (1...3000).map { Int64($0) })
+                try await c.backup(to: db(partial))
+            }
+            var d = try Data(contentsOf: db(partial)), spoiled = 0
+            for p in stride(from: 4096, to: d.count, by: 4096) where d[p] == 0x0d && p / 4096 % 7 == 0 { d.replaceSubrange(p..<p + 4096, with: Data(repeating: 0x5a, count: 4096)); spoiled += 1 }
+            try d.write(to: db(partial))
+            for n in names(partial) where n.hasPrefix("full") { try fm.removeItem(at: partial.appending(path: n)) }
+            try await survives("部分损坏且无备份 (\(spoiled) 页)", partial) { x, _ in
+                let c = try Catalog(url: db(x)), n = try await c.counts()
+                return n.all == 3000 && n.edited > 2000 && n.edited < 3000 && names(x).contains { $0.hasPrefix("Library-损坏") && (try? Data(contentsOf: x.appending(path: $0)))?.dropFirst(4096).elementsEqual(d.dropFirst(4096)) == true }
+            }
+            let told = try run(partial).note ?? ""
+            check(told.contains("编辑、评分与标记没能读出") && told.contains("保留为"), "抢救后说明: \(told)")
+
+            // 各种异常的起始状态
+            func opened(_ title: String, _ change: (URL) throws -> Void, _ ok: (Int, String?, URL) async throws -> Bool) async throws {
+                let d = try sample(change)
+                defer { for b in LibraryBackup.list(in: d) { try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: b.path) } }
+                do {
+                    let (c, note) = try LibraryBackup.open(in: d)
+                    let n = try await c.counts().all
+                    check(try await ok(n, note, d), "\(title): \(n) 张, \(note ?? "无提示")")
+                } catch { check(try await ok(-1, error.localizedDescription, d), "\(title): \(error.localizedDescription)") }
+            }
+            func lock(_ d: URL) throws { try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: LibraryBackup.list(in: d)[0].path) }
+            func intact(_ d: URL) -> Bool { !names(d).contains { $0.hasPrefix("Library-") || $0.hasPrefix("restor") } }
+            try await opened("正常打开", { _ in }) { n, note, _ in n == 20 && note == nil }
+            try await opened("旧版本留下的备份", { try ruin($0)
+                let old = LibraryBackup.list(in: $0)[0].path
+                let p = Process(); (p.executableURL, p.arguments) = (URL(fileURLWithPath: "/usr/bin/sqlite3"), [old, "DROP INDEX i_stem; ALTER TABLE assets DROP COLUMN stem; ALTER TABLE faces DROP COLUMN fixed; ALTER TABLE people DROP COLUMN pinned; PRAGMA user_version=1;"])
+                try p.run(); p.waitUntilExit()
+                if p.terminationStatus != 0 { throw CatalogError(message: "无法准备旧版备份") }
+            }) { n, note, _ in n == 10 && note?.contains("已自动恢复") == true }
+            try await opened("空文件", { try fm.removeItem(atPath: db($0).path + "-wal"); try Data().write(to: db($0)) }) { n, note, _ in n == 10 && note?.contains("空文件") == true }
+            try await opened("只剩日志", { try fm.removeItem(at: db($0)) }) { n, note, d in n == 10 && note != nil && names(d).contains { $0.hasPrefix("Library-损坏") && $0.hasSuffix("-wal") } }
+            try await opened("图库损坏而备份暂时读不到", { try ruin($0); try lock($0) }) { n, note, d in n == -1 && note?.contains("没有改动任何文件") == true && intact(d) }
+            try await opened("所选备份暂时读不到", { try LibraryBackup.scheduleRestore(LibraryBackup.list(in: $0)[0], in: $0); try lock($0) }) { n, note, d in n == 20 && note?.contains("没有恢复") == true && note?.contains("已损坏") == false && intact(d) }
+            try await opened("所选备份已不在", { try LibraryBackup.scheduleRestore(backup.deletingLastPathComponent().appending(path: "Library-20200101-000000.db"), in: $0) }) { n, note, d in n == 20 && note?.contains("没有恢复") == true && intact(d) }
+            try await opened("所在磁盘没接", { try fm.removeItem(at: db($0)); try fm.createSymbolicLink(atPath: db($0).path, withDestinationPath: "/Volumes/没接的磁盘/Library.db") }) { n, note, d in n == -1 && note?.contains("接好磁盘") == true && intact(d) }
+            try await opened("跳过空的备份", { try ruin($0); _ = try Catalog(url: LibraryBackup.folder(in: $0).appending(path: "Library-20991231-000000.db")) }) { n, _, _ in n == 10 }
+            try await opened("跳过坏的备份", { try ruin($0); try Data(repeating: 0x5a, count: 9000).write(to: LibraryBackup.folder(in: $0).appending(path: "Library-20991231-000000.db")) }) { n, _, _ in n == 10 }
+            check(!["磁盘空间不足 (database or disk is full)", "图库正被另一个程序使用 (database is locked)", "数据库错误: malformed JSON", "unable to open database file: /malformed/not a database"].contains(where: LibraryBackup.isDamage), "暂时性错误不当成损坏")
+
+            // 备份的保留与到期
+            let format = DateFormatter(); (format.locale, format.dateFormat) = (Locale(identifier: "en_US_POSIX"), "yyyyMMdd-HHmmss")
+            let now = format.date(from: "20260630-200000")!
+            func b(_ t: Date, _ size: Int = 100) -> (url: URL, size: Int) { (URL(fileURLWithPath: "/b/Library-\(format.string(from: t)).db"), size) }
+            var all: [(url: URL, size: Int)] = [], most = 0
+            for day in 0..<60 { // 每天自动一份, 按真实顺序逐日清理
+                let t = now.addingTimeInterval(Double(day - 59) * 86400)
+                all.append(b(t))
+                let drop = Set(LibraryBackup.surplus(all, now: t)); all.removeAll { drop.contains($0.url) }
+                most = max(most, all.count)
+            }
+            func ages(_ l: [(url: URL, size: Int)]) -> [Int] { l.compactMap { LibraryBackup.date(of: $0.url).map { Int(now.timeIntervalSince($0) / 86400 + 0.5) } }.sorted() }
+            check(Array(ages(all).prefix(4)) == [0, 1, 2, 3] && ages(all).last! >= 14 && most <= 8, "60 天后留下 \(ages(all)) 天前的备份, 最多 \(most) 份")
+            let oldest = ages(all)
+            for i in 1...6 { all.append(b(now.addingTimeInterval(Double(i) * 60))); let drop = Set(LibraryBackup.surplus(all, now: now.addingTimeInterval(Double(i) * 60))); all.removeAll { drop.contains($0.url) } }
+            check(Set(oldest).isSubset(of: Set(ages(all))), "一天内再手动备份 6 次, 旧的一份不少: \(ages(all))")
+            let shrunk = [b(now.addingTimeInterval(-90 * 86400), 9000)] + (0..<40).map { b(now.addingTimeInterval(Double(-$0) * 86400), 100) }
+            check(!LibraryBackup.surplus(shrunk, now: now).contains(shrunk[0].url), "图库突然变小时留住原来最大的一份")
+            let mine = (0..<9).map { (url: URL(fileURLWithPath: "/b/我的\($0).db"), size: 1) } + [(url: URL(fileURLWithPath: "/b/我的-20200101-000000.db"), size: 1)]
+            check(LibraryBackup.surplus(mine + all, now: now).allSatisfy { !$0.lastPathComponent.hasPrefix("我的") }, "不清理用户自己放进来的文件")
+            let due = fresh(), folder = LibraryBackup.folder(in: due)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            func put(_ n: String) throws { try Data([1]).write(to: folder.appending(path: n)) }
+            try put("Library-20990101-000000.db")
+            let future = LibraryBackup.isDue(in: due, now: now)
+            try put("我的.db"); try put("Library-20260630-190000.db")
+            check(future && !LibraryBackup.isDue(in: due, now: now) && LibraryBackup.isDue(in: due, now: now.addingTimeInterval(86400)), "到期判断不受将来日期或其他文件影响")
+            // 中途退出留下的半份备份
+            let half = LibraryBackup.folder(in: live).appending(path: "Library-20260101-000000.db.part"), busy = LibraryBackup.folder(in: live).appending(path: "Library-20260102-000000.db.part")
+            for u in [half, busy] { try Data([1]).write(to: u) }
+            try fm.setAttributes([.modificationDate: Date.now.addingTimeInterval(-2 * 86400)], ofItemAtPath: half.path)
+            do { try await LibraryBackup.make(Catalog(url: db(live)), in: live) }
+            check(!fm.fileExists(atPath: half.path) && fm.fileExists(atPath: busy.path), "清理残留的半份备份, 不碰正在写的")
         }
 
         /// 边长超过 GPU 纹理上限的全景图
