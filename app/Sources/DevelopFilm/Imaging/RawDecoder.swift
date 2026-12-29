@@ -60,6 +60,7 @@ final class RawDecoder: @unchecked Sendable {
     func source(id: Int64, path: String, edit: Edit, maxPixel: CGFloat?) async throws -> RenderSource {
         let s = try await load(key(id, path, edit, maxPixel), gate: interactive)
         if edit.needsPeople { await prepareRetouch(s, id: id) }
+        if edit.lighting.needsRelief { await prepareRelief(s, id: id) }
         return s
     }
 
@@ -351,5 +352,5 @@ final class RawDecoder: @unchecked Sendable {
 
 extension Edit {
     /// 需要人脸几何或分割蒙版才能正确渲染
-    var needsPeople: Bool { !beauty.isNeutral || masks.contains { $0.kind != .linear && $0.kind != .radial } }
+    var needsPeople: Bool { !beauty.isNeutral || lighting.needsRelief || masks.contains { $0.kind != .linear && $0.kind != .radial } }
 }

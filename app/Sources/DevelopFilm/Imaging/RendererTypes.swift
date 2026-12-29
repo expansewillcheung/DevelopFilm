@@ -22,10 +22,16 @@ final class RenderSource: @unchecked Sendable {
         get { lock.withLock { _masks } }
         set { lock.withLock { _masks = newValue } }
     }
+    /// 打光用的立体信息, 格式见 ReliefBuilder。没有时按平面处理
+    var relief: MTLTexture? {
+        get { lock.withLock { _relief } }
+        set { lock.withLock { _relief = newValue } }
+    }
 
     private let lock = NSLock()
     private var _faces: [FaceGeometry]
     private var _masks: MTLTexture?
+    private var _relief: MTLTexture?
 
     init(texture: MTLTexture, fullSize: CGSize, isRaw: Bool, faces: [FaceGeometry] = [], masks: MTLTexture? = nil) {
         self.texture = texture
@@ -82,6 +88,8 @@ final class StageCache {
     /// 已写入液化位移场的印章, 以及当前有效的是 field0 还是 field1
     var stamps: [DFStampUniforms] = []
     var fieldIndex = 0
+    /// 各灯的投影, 每通道一盏
+    var shadows: MTLTexture?
 
     init(_ source: RenderSource) {
         self.source = source
@@ -123,6 +131,19 @@ extension MTLDevice {
         d.usage = [.shaderRead, .shaderWrite]
         d.storageMode = storage
         guard let t = makeTexture(descriptor: d) else { throw RendererError.resource("\(w)×\(h) 纹理") }
+        return t
+    }
+}
+
+extension MTLDevice {
+    /// 打光投影: 两层四通道, 共 DF_MAX_LIGHTS 盏灯
+    func shadowTexture(_ w: Int, _ h: Int) throws -> MTLTexture {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        d.textureType = .type2DArray
+        d.arrayLength = (Int(DF_MAX_LIGHTS) + 3) / 4
+        d.usage = [.shaderRead, .shaderWrite]
+        d.storageMode = .private
+        guard let t = makeTexture(descriptor: d) else { throw RendererError.resource("投影纹理") }
         return t
     }
 }

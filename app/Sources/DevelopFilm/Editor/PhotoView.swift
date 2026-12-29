@@ -170,6 +170,7 @@ private struct InspectorView: View {
                 case .adjust: AdjustPanel(session: session)
                 case .film: FilmPanel(session: session)
                 case .portrait: PortraitPanel(session: session)
+                case .light: LightPanel(session: session)
                 case .crop: CropPanel(session: session)
                 }
             }

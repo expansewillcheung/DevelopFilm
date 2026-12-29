@@ -10,13 +10,14 @@ final class EditSession {
     private(set) static weak var current: EditSession?
 
     enum Tab: String, CaseIterable, Identifiable {
-        case adjust, film, portrait, crop
+        case adjust, film, portrait, light, crop
         var id: Self { self }
         var title: String {
             switch self {
             case .adjust: "调整"
             case .film: "胶片"
             case .portrait: "人像"
+            case .light: "打光"
             case .crop: "裁剪"
             }
         }
@@ -80,6 +81,7 @@ final class EditSession {
     var healRadius: Float = 0.012
     var pointer: CGPoint?
     var selectedMask: UUID?
+    var selectedLight: UUID?
     var selectedSpot: Int?
     var cropAspect: CGFloat? // 输出画面宽高比, nil = 自由
 
@@ -89,6 +91,7 @@ final class EditSession {
     private(set) var asShotKelvin: Float?
     private(set) var filmPreviews: [String: CGImage] = [:]
     private(set) var hasPeople = false
+    private(set) var hasSubject = false
 
     @ObservationIgnored var redraw: () -> Void = {}
     /// 一步撤销: 本张之前的编辑, 或一次「同步到所选」改动的其他照片
@@ -180,6 +183,7 @@ final class EditSession {
         if let old = source { // 换更清晰的源时保留已算好的人脸与蒙版 (都以 UV 存储)
             if s.faces.isEmpty { s.faces = old.faces }
             if s.masks == nil { s.masks = old.masks }
+            if s.relief == nil { s.relief = old.relief }
         }
         source = s
         sourceSize = s.fullSize
@@ -215,6 +219,7 @@ final class EditSession {
         canRedo = !redoStack.isEmpty
         if let m = selectedMask, !e.masks.contains(where: { $0.id == m }) { selectedMask = nil }
         if let s = selectedSpot, s >= e.spots.count { selectedSpot = nil }
+        if let l = selectedLight, !e.lighting.lights.contains(where: { $0.id == l }) { selectedLight = nil }
         if (e.noise, e.colorNoise) != (old.noise, old.colorNoise) { redecode() }
         if needsPeople { ensureRetouch() }
         requestRender()
@@ -445,6 +450,7 @@ final class EditSession {
             guard (e.noise, e.colorNoise) == (edit.noise, edit.colorNoise) else { return requestRender() }
             s.faces = source?.faces ?? s.faces
             s.masks = source?.masks ?? s.masks
+            s.relief = source?.relief ?? s.relief
             fullSource = s
             requestRender()
         }
@@ -467,7 +473,7 @@ final class EditSession {
     }
 
     private var needsPeople: Bool {
-        !edit.beauty.isNeutral || edit.masks.contains { $0.kind.needsAnalysis }
+        !edit.beauty.isNeutral || edit.lighting.needsRelief || edit.masks.contains { $0.kind.needsAnalysis }
     }
 
     private var retouchReady = false
@@ -483,13 +489,16 @@ final class EditSession {
         guard !retouchReady, let s = source else { return }
         busy = "正在识别人物…"
         await RawDecoder.shared.prepareRetouch(s, id: assetID)
+        await RawDecoder.shared.prepareRelief(s, id: assetID)
         busy = nil
         guard !Task.isCancelled else { return }
         retouchReady = true
         hasPeople = !s.faces.isEmpty
+        hasSubject = s.containsSubject
         for t in [source, fullSource].compactMap({ $0 }) where t !== s {
             t.faces = s.faces
             t.masks = s.masks
+            t.relief = s.relief
         }
         requestRender()
     }
@@ -534,9 +543,10 @@ final class EditSession {
     private func tabChanged() {
         if !isEditing || tab != .portrait { tool = .pan }
         if !isEditing || tab != .adjust { selectedMask = nil }
+        if !isEditing || tab != .light { selectedLight = nil }
         if showsFrame { zoom = 1; center = CGPoint(x: 0.5, y: 0.5) }
         if isEditing, source != nil {
-            if tab == .portrait { ensureRetouch() }
+            if tab == .portrait || tab == .light { ensureRetouch() }
             if tab == .film { refreshFilmPreviews() }
             analyzeIfNeeded()
         }
@@ -650,6 +660,7 @@ final class EditSession {
         base.spots = []
         base.beauty = .neutral
         base.masks = []
+        base.lighting = .neutral
         base.noise = 0
         base.colorNoise = 0
         guard base.hashValue != previewKey else { return }
@@ -736,6 +747,8 @@ final class EditSession {
         } else if let m = selectedMask {
             selectedMask = nil
             update("deleteMask") { $0.masks.removeAll { $0.id == m } }
+        } else if let l = selectedLight {
+            deleteLight(l)
         } else { return false }
         endGesture()
         return true

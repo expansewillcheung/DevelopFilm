@@ -189,6 +189,7 @@ import Vision
         await wait("自动美颜", 15) { !s.edit.beauty.isNeutral }
         await step("08-人像", settle: 1.2)
         try await beautySpill(s.assetID, s.edit.beauty)
+        try await relight(s)
         s.tab = .crop
         s.setAngle(6)
         await step("09-裁剪", settle: 1)
@@ -480,6 +481,50 @@ import Vision
         let (base, unit, wide) = (try await shot(nil), try await shot(try cube("tour-unit", "", 1)), try await shot(try cube("tour-wide", "DOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2", 2)))
         func gap(_ a: [SIMD4<Float>], _ b: [SIMD4<Float>]) -> Float { zip(a, b).map { max(abs($0.x - $1.x), abs($0.y - $1.y), abs($0.z - $1.z)) }.max() ?? 1 }
         check(gap(base, unit) > 0.1 && gap(unit, wide) < 0.01, String(format: "LUT 输入范围 0–2: 与等价表最大差 %.4f", gap(unit, wide)))
+    }
+
+    /// 预设、撤销、落库、同步, 以及代理图与全尺寸图的光影一致。结束时还原, 不影响后面的导出
+    private static func relight(_ s: EditSession) async throws {
+        s.tab = .light
+        let clean = s.edit
+        for p in LightPreset.allCases {
+            s.applyPreset(p)
+            check(!s.edit.lighting.lights.isEmpty && s.edit.lighting.lights.allSatisfy { $0.x.isFinite && $0.y.isFinite }, "\(p.title)")
+            s.undo()
+            check(s.edit == clean, "\(p.title): 一步撤销")
+        }
+        s.applyPreset(.rembrandt)
+        guard let first = s.edit.lighting.lights.first else { return }
+        let frame = s.renderedFrames
+        worst = 0
+        for i in 0..<100 {
+            s.updateLight(first.id, "position") { $0.x = 0.2 + Float(i) / 200 }
+            try await Task.sleep(for: .milliseconds(8))
+        }
+        s.endGesture()
+        check(s.renderedFrames - frame > 10, String(format: "拖动灯光 %d 帧, 主线程最长停顿 %.0f ms, GPU %.1f ms", s.renderedFrames - frame, worst * 1000, s.gpuMilliseconds))
+        s.undo()
+        check(s.edit.lighting.lights.first == first, "拖动灯光一步撤销")
+        await step("08-打光", settle: 1)
+        await s.flush()?.value
+        check(try await Catalog.shared.edit(for: s.assetID) == s.edit, "灯光已落库")
+        if let d = try await Catalog.shared.detail(s.assetID) {
+            var e = Edit.neutral
+            e.lighting = s.edit.lighting
+            let size = CGSize(width: 900, height: (900 * s.sourceSize.height / s.sourceSize.width).rounded())
+            var shots: [[SIMD4<Float>]] = []
+            for pixel in [1024, nil] as [CGFloat?] {
+                let src = try await RawDecoder.shared.source(id: d.id, path: d.path, edit: e, maxPixel: pixel)
+                check(src.relief != nil, "解码时备好立体信息")
+                let o = try await Renderer.shared.render(src, edit: e, viewport: CGRect(x: 0, y: 0, width: 1, height: 1), size: size, showFrame: false, histogram: false)
+                shots.append(try await Renderer.shared.pixels(of: o.texture))
+            }
+            let gap = zip(shots[0], shots[1]).map { abs($0.x - $1.x) + abs($0.y - $1.y) + abs($0.z - $1.z) }.reduce(0, +) / Float(shots[0].count * 3) * 255
+            check(gap < 1.5, String(format: "预览图与全尺寸图打光一致, 平均差 %.2f/255 (线性)", gap))
+        }
+        s.undo()
+        check(s.edit == clean, "打光已还原")
+        s.tab = .portrait
     }
 
     /// 磨皮只应作用于皮肤: 头部以上高度、两侧的背景必须保持不变

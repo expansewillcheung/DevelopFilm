@@ -14,6 +14,7 @@ enum SelfTest {
             let source = try t.portrait(width: 1536, height: 1024)
             try await t.neutral(source)
             try await t.fields(source)
+            try await t.lighting()
             try await t.tiles()
             try await t.sharpness()
             try await t.library()
@@ -245,6 +246,85 @@ enum SelfTest {
             check(restored.mean < pushed.mean * 0.5, String(format: "液化还原  %.3f → %.3f", pushed.mean, restored.mean))
         }
 
+        /// 虚拟打光
+        func lighting() async throws {
+            print("\n虚拟打光")
+            let s = try portrait(width: 1536, height: 1024)
+            s.relief = try await ReliefBuilder.make(s, url: nil)
+            let base = try await render(s, .neutral)
+            var lit = Edit.neutral
+            lit.lighting.lights = [.init()]
+            let one = try await render(s, lit)
+            check(one.allSatisfy { v in (0..<4).allSatisfy { v[$0].isFinite } }, "输出无 NaN/Inf")
+            check(Self.difference(one, base).max > 10, String(format: "默认灯光可见  最大 %.1f", Self.difference(one, base).max))
+            check(zip(one, base).allSatisfy { $0.x >= $1.x - 0.002 && $0.y >= $1.y - 0.002 }, "灯光只增亮, 投影不会比原片更暗")
+            for (name, change) in [("关闭", { $0.isOn = false }), ("强度 0", { $0.intensity = 0 })] as [(String, (inout Edit.Light) -> Void)] {
+                var e = lit
+                change(&e.lighting.lights[0])
+                check(try await render(s, e) == base, "\(name)的灯不改变画面")
+            }
+            let fields: [(String, (inout Edit) -> Void)] = [
+                ("压暗原有光线", { $0.lighting.ambient = -40 }), ("立体感", { $0.lighting.relief = 0 }), ("平行光", { $0.lighting.lights[0].kind = .directional }),
+                ("只照主体", { $0.lighting.lights[0].target = .subject }), ("只照背景", { $0.lighting.lights[0].target = .background }),
+                ("位置", { $0.lighting.lights[0].x = 0.7 }), ("前后距离", { $0.lighting.lights[0].height = -60 }), ("强度", { $0.lighting.lights[0].intensity = 80 }),
+                ("色温", { $0.lighting.lights[0].kelvin = 3000 }), ("柔和度", { $0.lighting.lights[0].softness = 0 }), ("照射范围", { $0.lighting.lights[0].range = 90 }),
+                ("投影", { $0.lighting.lights[0].shadow = 0 }), ("第二盏灯", { $0.lighting.lights.append(.init(x: 0.8)) }),
+            ]
+            // 改动后与清空缓存重算逐位相同, 带胶片时同样如此
+            var stale: [String] = []
+            for (name, change) in fields {
+                var e = lit
+                change(&e)
+                let d = Self.difference(try await render(s, e), one)
+                check(d.max > 2, String(format: "%@  最大 %.1f 平均 %.2f", name, d.max, d.mean))
+                var from = lit
+                (from.film, e.film) = (.init(), .init())
+                let before = try await render(s, from), reused = try await render(s, e)
+                r.trimCaches()
+                if try await render(s, e) != reused || reused == before { stale.append(name) }
+            }
+            check(stale.isEmpty, "调灯后胶片画面随之更新, 且与重新计算一致 \(stale.joined(separator: ", "))")
+            // 版本号恰好相同时也不能沿用旧胶片
+            r.trimCaches()
+            var glow = Edit.neutral, a = lit
+            (glow.glow, glow.film, a.film) = (60, .init(), .init())
+            _ = try await render(s, a)
+            let swapped = try await render(s, glow)
+            r.trimCaches()
+            check(try await render(s, glow) == swapped, "关灯同时开柔光: 胶片不沿用旧画面")
+
+            var mono = lit
+            mono.monochrome = true
+            mono.lighting.lights[0].kelvin = 2500
+            check(try await render(s, mono).allSatisfy { abs($0.x - $0.y) < 0.003 && abs($0.y - $0.z) < 0.003 }, "黑白画面里灯光没有颜色")
+
+            // 放大查看与整幅同一处一致
+            var pair = lit
+            pair.lighting.lights.append(.init(kind: .directional, x: 0.95, y: 0.2, kelvin: 3200, shadow: 80))
+            let whole = try await render(s, pair)
+            let part = try await r.pixels(of: r.render(s, edit: pair, viewport: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), size: CGSize(width: 576, height: 384), showFrame: false, histogram: false).texture)
+            let same = (0..<384).flatMap { y in (0..<576).map { whole[(y + 192) * 1152 + $0 + 288] } }
+            let zoom = Self.difference(part, same)
+            check(zoom.max < 1, String(format: "局部视口与整幅一致  最大 %.2f/255", zoom.max))
+            var flip = pair
+            flip.crop.flipped = true
+            let mirrored = try await render(s, flip)
+            let back = (0..<768).flatMap { y in (0..<1152).map { mirrored[y * 1152 + 1151 - $0] } }
+            check(Self.difference(back, whole).max < 1.5, String(format: "翻转后光影跟随照片  最大 %.2f/255", Self.difference(back, whole).max))
+
+            // 编辑的存取与同步
+            check(Edit(json: pair.json) == pair, "灯光随编辑存取")
+            check(Edit(json: "{\"exposure\":1}").lighting == .neutral, "旧编辑没有灯光字段时取默认值")
+            var other = Edit.neutral
+            other.crop.turns = 1
+            let synced = other.applyingLook(of: pair)
+            check(synced.lighting == pair.lighting && synced.crop == other.crop, "同步带上灯光, 保留各自裁剪")
+            // 没有立体信息时按平面照亮, 不出错
+            let flat = try portrait(width: 768, height: 512)
+            let plain = try await render(flat, .neutral)
+            check(Self.difference(try await render(flat, lit), plain).max > 10, "没有立体信息时仍可打光")
+        }
+
         /// 分块导出与整幅渲染一致, 接缝不可见
         func tiles() async throws {
             print("\n分块导出")
@@ -253,6 +333,9 @@ enum SelfTest {
             (e.clarity, e.shadows, e.vignette, e.sharpen) = (30, 40, -30, 30)
             e.beauty.smooth = 50
             e.film = .init()
+            s.relief = try await ReliefBuilder.make(s, url: nil)
+            e.lighting.ambient = -30
+            e.lighting.lights = [.init(shadow: 90), .init(kind: .directional, x: 0.95, y: 0.2, kelvin: 3200, shadow: 80)]
             let image = try await r.renderFull(s, edit: e, longEdge: nil) { _ in }
             check(image.extent == CGRect(x: 0, y: 0, width: 3600, height: 2400), "尺寸 \(Int(image.extent.width))×\(Int(image.extent.height))")
             let whole = try await r.render(s, edit: e, viewport: CGRect(x: 0, y: 0, width: 1, height: 1), size: s.fullSize, showFrame: false, histogram: false)
@@ -401,6 +484,15 @@ enum SelfTest {
             try await measure("裁剪 + 影调") { i in var e = Edit(); e.crop.angle = Float(i); e.shadows = 30; return e }
             try await measure("磨皮 + 影调") { i in var e = Edit(); e.exposure = Float(i) * 0.1; e.beauty.smooth = 50; return e }
             try await measure("胶片 + 影调") { i in var e = Edit(); e.exposure = Float(i) * 0.1; e.film = .init(); return e }
+            s.relief = try await ReliefBuilder.make(s, url: nil)
+            for n in [1, 3, 8] {
+                try await measure("拖动灯光 (\(n) 盏)") { i in var e = Edit(); e.lighting.lights = (0..<n).map { .init(x: Float(i + $0) * 0.05) }; return e }
+            }
+            try await measure("灯光强度 (3 盏)") { i in var e = Edit(); e.lighting.lights = (0..<3).map { .init(x: Float($0) * 0.3, intensity: 40 + Float(i)) }; return e }
+            try await measure("拖动灯光 + 胶片") { i in var e = Edit(); e.film = .init(); e.lighting.lights = [.init(x: Float(i) * 0.05)]; return e }
+            let begin = Date()
+            for _ in 0..<5 { _ = try await ReliefBuilder.make(s, url: nil) }
+            print(String(format: "  推算立体信息  %.0f ms", Date().timeIntervalSince(begin) * 200))
             var full = Edit()
             full.film = .init()
             full.shadows = 30

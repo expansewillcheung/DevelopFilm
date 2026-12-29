@@ -13,6 +13,7 @@ struct CanvasOverlays: View {
                 case .crop: CropOverlay(session: session)
                 case .adjust: if let i = session.edit.masks.firstIndex(where: { $0.id == session.selectedMask }) { MaskOverlay(session: session, index: i) }
                 case .portrait: if session.tool == .heal { SpotOverlay(session: session) }
+                case .light: LightOverlay(session: session)
                 case .film: EmptyView()
                 }
                 if session.tool != .pan, let p = session.pointer {

@@ -6,7 +6,7 @@ import MetalPerformanceShaders
 import os
 import simd
 
-/// GPU 渲染器。阶段: warp → 底层/皮肤频段 → develop → 柔光 → 胶片 → finish。
+/// GPU 渲染器。阶段: warp → 底层/皮肤频段 → develop → 打光 → 柔光 → 胶片 → finish。
 /// 编码在一条串行队列上进行 (不到 1 ms), GPU 工作异步完成。
 final class Renderer: @unchecked Sendable {
     static let shared = Renderer()
@@ -59,10 +59,10 @@ final class Renderer: @unchecked Sendable {
     private var films: [(key: FilmTables.Key, tables: FilmTables)] = []
     private var luts: [String: LUT] = [:]
     private let noise, blank, neutralGuide: MTLTexture
-    private let blankLUT: MTLTexture
+    private let blankLUT, blankShadow: MTLTexture
     private static let log = Logger(subsystem: "DevelopFilm", category: "Renderer")
 
-    private static let kernels = ["liquifyStamp", "warp", "resample", "guidePrep", "guideCoefficients", "skinPrep", "develop", "glowMix",
+    private static let kernels = ["liquifyStamp", "warp", "resample", "guidePrep", "guideCoefficients", "skinPrep", "develop", "warpRelief", "lightShadow", "relight", "glowMix",
                                   "filmExpose", "filmScatter", "filmHalation", "filmInhibit", "filmDevelop", "noiseFill",
                                   "finish", "histogram", "sharpnessStats"]
 
@@ -90,6 +90,7 @@ final class Renderer: @unchecked Sendable {
             blank = try device.workTexture(1, 1, .rgba16Float, storage: .shared)
             neutralGuide = try device.workTexture(1, 1, .rgba16Float, storage: .shared)
             blankLUT = try makeTable(device, [Float](repeating: 0, count: 32), 2, 2, 2)
+            blankShadow = try device.shadowTexture(1, 1)
             let texel = MTLRegionMake2D(0, 0, 1, 1)
             blank.replace(region: texel, mipmapLevel: 0, withBytes: [Float16](repeating: 0, count: 4), bytesPerRow: 8)
             // a = 1, b = 0: 底层等于原值
@@ -438,6 +439,14 @@ final class Renderer: @unchecked Sendable {
         var scene = developed
         var sceneVersion = [cache.version("develop")]
 
+        // 虚拟打光: 放在胶片之前, 新光线同样经过柔光、颗粒与光晕
+        if edit.lighting.isActive {
+            let lit = try texture("light")
+            try relight(pass, cache, scene, lit, upstream: sceneVersion, source: source, edit: edit, faces: faces, transform: transform, aspect: aspect)
+            scene = lit
+            sceneVersion += [-1, cache.version("light")] // 加标记, 不与只开柔光时的版本混淆
+        }
+
         // 5. 柔光镜: 在胶片之前, 与真实拍摄一致
         if edit.glow > 0 {
             let glow = try texture("glow")
@@ -481,6 +490,59 @@ final class Renderer: @unchecked Sendable {
             (fu.lutMin, fu.lutScale) = (SIMD4(table.lo, 0), SIMD4(1 / (table.hi - table.lo), 0))
         }
         try pass.run("finish", [scene, curves, lut, output], width: w, height: h) { $0.set(fu, 0) }
+    }
+
+    /// 立体信息与投影都在整张原图上计算, 与视口、裁剪、分块无关, 所以预览与导出一致。
+    private func relight(_ pass: Pass, _ cache: StageCache, _ scene: MTLTexture, _ out: MTLTexture, upstream: [Int], source: RenderSource, edit: Edit,
+                         faces: [FaceGeometry], transform: CGAffineTransform, aspect: Float) throws {
+        let u = Uniforms.lighting(edit, transform: transform, aspect: aspect, relief: .source)
+        func bytes(_ v: DFLightingUniforms) -> Data { withUnsafeBytes(of: v) { Data($0) } }
+        var (relief, shadows) = (blank, blankShadow)
+        var versions = upstream
+        if u.count > 0, let raw = source.relief {
+            // 1. 随瘦脸与液化一起变形
+            relief = try cache.textures.get("relief", raw.width, raw.height, .rgba16Float, device)
+            struct Key: Hashable { var relief: ObjectIdentifier; var strokes: [Edit.LiquifyStroke]; var shape: [Float]; var faces: [FaceGeometry] }
+            let b = edit.beauty
+            if cache.needsUpdate("relief", Key(relief: ObjectIdentifier(raw), strokes: edit.strokes, shape: [b.slim, b.jaw, b.chin, b.eyes, b.nose], faces: faces)) {
+                var w = DFWarpUniforms()
+                (w.m, w.aspect) = (SIMD4(1, 0, 0, 1), aspect)
+                (w.slim, w.jaw, w.chin, w.eyes, w.nose) = (b.slim / 100, b.jaw / 100, b.chin / 100, b.eyes / 100, b.nose / 100)
+                w.faceCount = UInt32(faces.count)
+                w.hasLiquify = edit.strokes.isEmpty ? 0 : 1
+                let field = edit.strokes.isEmpty ? blank : try liquify(pass, cache, edit.strokes, aspect: aspect)
+                try pass.run("warpRelief", [raw, field, relief], width: relief.width, height: relief.height) {
+                    $0.set(w, 0)
+                    $0.set(array: faces.map { Uniforms.face($0, aspect: CGFloat(aspect)) }, 1)
+                }
+            }
+            // 2. 投影。只取决于灯的位置与形状, 调强度和色温时不重算
+            if edit.lighting.lights.contains(where: { $0.isOn && $0.intensity > 0 && $0.shadow > 0 }) {
+                var map = cache.shadows ?? blankShadow
+                if map.width != relief.width || map.height != relief.height { map = try device.shadowTexture(relief.width, relief.height) }
+                (cache.shadows, shadows) = (map, map)
+                var k = u
+                (k.m, k.t, k.reliefM, k.reliefT, k.ambient) = (.zero, .zero, .zero, .zero, 0)
+                withUnsafeMutableBytes(of: &k.lights) { raw in
+                    for i in raw.bindMemory(to: DFLightUniforms.self).indices {
+                        let at = i * MemoryLayout<DFLightUniforms>.stride
+                        var l = raw.load(fromByteOffset: at, as: DFLightUniforms.self)
+                        l.color = SIMD4(0, 0, 0, l.color.w > 0 ? 1 : 0)
+                        raw.storeBytes(of: l, toByteOffset: at, as: DFLightUniforms.self)
+                    }
+                }
+                if cache.needsUpdate("shadow", Dependent(upstream: [cache.version("relief")], value: bytes(k))) {
+                    try pass.run("lightShadow", [relief, map], width: map.width, height: map.height) { $0.set(k, 0) }
+                }
+            }
+            versions += [cache.version("relief"), cache.version("shadow")]
+        } else {
+            versions += [-1, -1]
+        }
+        // 3. 着色
+        if cache.needsUpdate("light", Dependent(upstream: versions, value: bytes(u))) {
+            try pass.run("relight", [scene, relief, out, shadows], width: out.width, height: out.height) { $0.set(u, 0) }
+        }
     }
 
     /// 高斯模糊。σ 较大时先缩小, 代价与 σ 无关; 结果可能是低分辨率, 由采样器放大。

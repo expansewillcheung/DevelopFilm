@@ -244,7 +244,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         case 33 where s.tool != .pan: s.scaleBrush(1 / 1.12) // [
         case 30 where s.tool != .pan: s.scaleBrush(1.12) // ]
         case 53: // Esc: 先退出工具, 再退出编辑
-            if s.tool != .pan { s.tool = .pan } else if s.selectedMask != nil { s.selectedMask = nil } else { LibraryStore.shared.isEditing = false }
+            if s.tool != .pan { s.tool = .pan } else if s.selectedMask != nil { s.selectedMask = nil } else if s.selectedLight != nil { s.selectedLight = nil } else { LibraryStore.shared.isEditing = false }
         case 123 where onCanvas: LibraryStore.shared.step(-1)
         case 124 where onCanvas: LibraryStore.shared.step(1)
         case 36 where onCanvas, 76 where onCanvas: LibraryStore.shared.isEditing = false

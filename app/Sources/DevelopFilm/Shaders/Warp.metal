@@ -161,3 +161,33 @@ kernel void resample(texture2d<float, access::sample> src [[texture(0)]],
     }
     dst.write(acc / float(taps * taps), gid);
 }
+
+/// 把原图坐标的立体信息 (法线 xy, 高度, 主体权重) 按 warp 的同一套映射重采样, 瘦脸和液化后光影仍贴合。
+/// u.m / u.t 为单位变换时, 得到覆盖整张原图的版本, 与裁剪、缩放、分块无关。
+kernel void warpRelief(texture2d<float, access::sample> src [[texture(0)]],
+                       texture2d<float, access::sample> field [[texture(1)]],
+                       texture2d<float, access::write> dst [[texture(2)]],
+                       constant DFWarpUniforms &u [[buffer(0)]],
+                       constant DFFaceUniforms *faces [[buffer(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    float2 size = float2(dst.get_width(), dst.get_height());
+    float2 uv = (float2(gid) + 0.5f) / size;
+    float2x2 m = float2x2(u.m.xy, u.m.zw);
+    float2 asp = float2(u.aspect, 1.0f);
+    float2 s = reshapeFaces((m * uv + u.t) * asp, u, faces) / asp;
+    if (u.hasLiquify != 0) { s += field.sample(kLinear, s).xy; }
+
+    // 输出比立体纹理小时按足迹平均
+    float2 tex = float2(src.get_width(), src.get_height());
+    float foot = max(length(m[0] * tex) / size.x, length(m[1] * tex) / size.y);
+    uint n = uint(clamp(ceil(foot / 1.5f), 1.0f, 8.0f));
+    float4 acc = float4(0.0f);
+    for (uint y = 0; y < n; ++y) {
+        for (uint x = 0; x < n; ++x) {
+            float2 q = s + m * (((float2(x, y) + 0.5f) / float(n) - 0.5f) / size);
+            // 画面以外: 法线朝向镜头, 高度 0, 非主体
+            if (all(q >= 0.0f) && all(q <= 1.0f)) { acc += src.sample(kLinear, q); }
+        }
+    }
+    dst.write(acc / float(n * n), gid);
+}
