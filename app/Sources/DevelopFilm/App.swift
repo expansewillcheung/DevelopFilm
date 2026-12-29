@@ -19,10 +19,7 @@ struct DevelopFilmApp: App {
         Window("DevelopFilm", id: "library") {
             RootView()
                 .frame(minWidth: 900, minHeight: 600)
-                // 「打开方式」或拖到 Dock 图标。必须由场景接收: 交给 AppDelegate 的话, 冷启动时 SwiftUI 不会建窗口
-                .onOpenURL { LibraryStore.shared.openedFromFinder($0) }
         }
-        .handlesExternalEvents(matching: ["*"])
         .defaultSize(width: 1440, height: 900)
         .commands { LibraryCommands() }
 
@@ -57,16 +54,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    /// 由 LibraryCommands 提供。冷启动时如果系统要求打开文件, SwiftUI 不会自动建主窗口, 需要自己打开
+    static var openLibrary: (() -> Void)?
+
+    /// 访达「打开方式」或拖到 Dock 图标
+    func application(_ application: NSApplication, open urls: [URL]) {
+        LibraryStore.shared.beginImport(urls)
+        Self.openLibrary?()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         EditSession.current?.flushBlocking() // 防抖中的编辑落库
     }
 }
 
 struct LibraryCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
     private var store: LibraryStore { .shared }
     private var hasTarget: Bool { store.openAsset != nil || !store.selection.isEmpty }
 
     var body: some Commands {
+        let _ = (AppDelegate.openLibrary = { openWindow(id: "library") })
         CommandGroup(replacing: .newItem) {
             Button("导入…", systemImage: "square.and.arrow.down") { store.beginImport() }
                 .keyboardShortcut("i", modifiers: [.command, .shift])

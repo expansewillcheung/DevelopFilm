@@ -1,3 +1,4 @@
+import CoreML
 import CoreGraphics
 import CoreImage
 import Foundation
@@ -47,6 +48,9 @@ enum ImageSupport {
             kCGImageSourceShouldCacheImmediately: true,
         ] as CFDictionary)
     }
+
+    /// RAW 9 与部分 Vision 模型只能在神经引擎上运行 (虚拟机里没有)
+    static let hasNeuralEngine = MLComputeDevice.allComputeDevices.contains { if case .neuralEngine = $0 { true } else { false } }
 
     /// CIContext 写入 Metal 纹理时首行对应图像顶部还是底部。实测一次, 不依赖文档含糊之处。
     private static let topDown: Bool = {

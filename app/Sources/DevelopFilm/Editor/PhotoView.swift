@@ -70,7 +70,7 @@ struct PhotoView: View {
     private func stage(_ s: EditSession) -> some View {
         VStack(spacing: 0) {
             ZStack {
-                if s.frame == nil, let p = s.placeholder {
+                if !s.hasFrame, let p = s.placeholder {
                     Image(decorative: p, scale: 1).resizable().scaledToFit().padding(s.isEditing ? 20 : 0)
                 }
                 CanvasView(session: s, tool: s.tool, isZoomed: s.zoom > 1)

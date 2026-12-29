@@ -8,20 +8,24 @@ struct SliderRow: View {
     private let neutral: Float
     private let format: FloatingPointFormatStyle<Float>
     @FocusState private var isFocused: Bool
+    /// 创建时的取值。界面只读它: 在 body 里读 binding 会订阅整个编辑模型, 任何滑块一动全部重算
+    private let current: Float
+    private var owner: ObjectIdentifier?
 
     init(_ title: String, value: Binding<Float>, range: ClosedRange<Float>, neutral: Float = 0,
          format: FloatingPointFormatStyle<Float> = .number.precision(.fractionLength(0))) {
         self.title = title
         _value = value
+        current = value.wrappedValue
         self.range = range
         self.neutral = neutral
         self.format = format
     }
 
-    private var isModified: Bool { abs(value - neutral) > 1e-4 }
+    private var isModified: Bool { abs(current - neutral) > 1e-4 }
     private var step: Float { (range.upperBound - range.lowerBound) / 100 }
     private var clamped: Binding<Float> {
-        Binding { value } set: { set($0) }
+        Binding { current } set: { set($0) }
     }
     private func set(_ v: Float) {
         guard v.isFinite else { return }
@@ -54,7 +58,7 @@ struct SliderRow: View {
             }
             .labelsHidden()
             .controlSize(.small)
-            .accessibilityValue(Text(value.formatted(format)))
+            .accessibilityValue(Text(current.formatted(format)))
             .accessibilityAdjustableAction { direction in
                 switch direction {
                 case .increment: nudge(1)
@@ -76,6 +80,18 @@ struct SliderRow: View {
             return .handled
         }
         .contextMenu { Button("复位", systemImage: "arrow.counterclockwise") { value = neutral } }
+    }
+}
+
+extension SliderRow: Equatable {
+    nonisolated static func == (a: SliderRow, b: SliderRow) -> Bool {
+        a.owner != nil && a.owner == b.owner && a.title == b.title && a.current == b.current && a.range == b.range && a.neutral == b.neutral
+    }
+    /// 数值未变时跳过更新。`owner` 是绑定背后的对象, 换了照片必须重建。
+    func skippingUnchanged(owner: AnyObject) -> some View {
+        var row = self
+        row.owner = ObjectIdentifier(owner)
+        return row.equatable()
     }
 }
 

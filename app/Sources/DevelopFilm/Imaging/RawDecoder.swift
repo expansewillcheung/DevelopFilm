@@ -182,6 +182,7 @@ final class RawDecoder: @unchecked Sendable {
                 if k.noise > 0, !f.isLuminanceNoiseReductionSupported { image = Self.denoise(image, k.noise) }
                 if k.color > 0, !f.isColorNoiseReductionSupported { image = Self.denoiseColor(image, k.color) }
                 let t = try await ImageSupport.texture(from: image)
+                if Self.isRAW9(v), try await Self.isFlat(t) { throw CatalogError(message: "解码模型不可用, 返回了纯色画面") }
                 let e = image.extent
                 let portrait = (e.width > e.height) != (native.width > native.height)
                 let full = portrait ? CGSize(width: native.height, height: native.width) : native
@@ -241,10 +242,27 @@ final class RawDecoder: @unchecked Sendable {
         return matrix(half, CIVector(x: 2, y: 0, z: 0, w: 0), CIVector(x: 0, y: 2, z: 0, w: 0), CIVector(x: 0, y: 0, z: 2, w: 0)).cropped(to: im.extent)
     }
 
+    /// RAW 9 模型无法运行时 Core Image 不报错, 而是填满同一种颜色。真实照片总有噪声, 散布的采样点不可能完全相同。
+    private static func isFlat(_ t: MTLTexture) async throws -> Bool {
+        let r = Renderer.shared, n = 4
+        guard t.width > 64, t.height > 64, let b = r.device.makeBuffer(length: n * n * 16, options: .storageModeShared),
+              let cb = r.queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() else { return false }
+        for i in 0..<(n * n) {
+            blit.copy(from: t, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: t.width * (2 * (i % n) + 1) / (2 * n), y: t.height * (2 * (i / n) + 1) / (2 * n), z: 0),
+                      sourceSize: MTLSize(width: 1, height: 1, depth: 1), to: b, destinationOffset: i * 16, destinationBytesPerRow: 16, destinationBytesPerImage: 16)
+        }
+        blit.endEncoding()
+        try await ImageSupport.finish(cb)
+        let p = b.contents()
+        return (1..<(n * n)).allSatisfy { p.load(fromByteOffset: $0 * 16, as: UInt64.self) == p.load(as: UInt64.self) }
+    }
+
     // MARK: 解码器版本
 
     private static func preferred(_ supported: [CIRAWDecoderVersion]) -> [CIRAWDecoderVersion] {
-        [.version9, .version9DNG, .version8, .version8DNG, .version7, .version7DNG, .version6, .version6DNG].filter(supported.contains)
+        [.version9, .version9DNG, .version8, .version8DNG, .version7, .version7DNG, .version6, .version6DNG]
+            .filter { supported.contains($0) && (ImageSupport.hasNeuralEngine || !isRAW9($0)) }
     }
     private static func isRAW9(_ v: CIRAWDecoderVersion) -> Bool { v == .version9 || v == .version9DNG }
     private static func label(_ v: CIRAWDecoderVersion) -> String {

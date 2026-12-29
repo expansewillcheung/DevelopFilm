@@ -3,8 +3,8 @@ import UniformTypeIdentifiers
 
 extension EditSession {
     func row(_ title: String, _ path: WritableKeyPath<Edit, Float>, _ range: ClosedRange<Float> = -100...100, neutral: Float = 0,
-             format: FloatingPointFormatStyle<Float> = .number.precision(.fractionLength(0))) -> SliderRow {
-        SliderRow(title, value: binding(path), range: range, neutral: neutral, format: format)
+             format: FloatingPointFormatStyle<Float> = .number.precision(.fractionLength(0))) -> some View {
+        SliderRow(title, value: binding(path), range: range, neutral: neutral, format: format).skippingUnchanged(owner: self)
     }
     /// 任一字段偏离默认值
     func isModified(_ paths: [PartialKeyPath<Edit>]) -> Bool {

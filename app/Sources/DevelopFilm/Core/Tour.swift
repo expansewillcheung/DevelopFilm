@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Vision
 
 /// 设置环境变量 DEVELOPFILM_TOUR=<照片文件夹> DEVELOPFILM_TOUR_OUT=<输出文件夹> 后启动:
 /// 真实打开界面, 导入、分析、逐页截图, 同时记录主线程卡顿。DEVELOPFILM_TOUR=open 只检查「打开方式」冷启动。
@@ -119,6 +120,13 @@ import Foundation
         await step("03-选片")
         store.isCulling = false
 
+        for name in ["obama.jpg", "astronaut.jpg"] {
+            do {
+                let found = try await DetectFaceRectanglesRequest().perform(on: photos.appending(path: name))
+                print("    \(name): Vision 直接检测到 \(found.count) 张脸")
+            } catch { print("    \(name): Vision 人脸检测报错 \(error)") }
+        }
+
         print("\n单张")
         for c in store.cells where c.isRaw {
             guard let d = try await Catalog.shared.detail(c.id) else { continue }
@@ -138,16 +146,15 @@ import Foundation
         guard let s = EditSession.current else { check(false, "没有编辑会话"); return }
 
         print("\n拖动滑块 (每 8 ms 一次)")
-        var frames = 0, last = s.frame.map { ObjectIdentifier($0.texture as AnyObject) }
+        let firstFrame = s.renderedFrames
         worst = 0
         let dragStart = CACurrentMediaTime()
         for i in 0..<200 {
             s.update("tour") { $0.exposure = sin(Float(i) / 20) }
             try await Task.sleep(for: .milliseconds(8))
-            let now = s.frame.map { ObjectIdentifier($0.texture as AnyObject) }
-            if now != last { frames += 1; last = now }
         }
         s.endGesture()
+        let frames = s.renderedFrames - firstFrame
         let fps = Double(frames) / (CACurrentMediaTime() - dragStart)
         check(frames > 10, String(format: "%.0f 帧/秒, 主线程最长停顿 %.0f ms, GPU %.1f ms", fps, worst * 1000, s.gpuMilliseconds))
         worst = 0

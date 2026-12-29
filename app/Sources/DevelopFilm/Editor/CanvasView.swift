@@ -47,7 +47,6 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         delegate = self
         isPaused = true
         enableSetNeedsDisplay = true
-        framebufferOnly = false // Core Image 直接写入 drawable
         colorPixelFormat = .rgba16Float
         colorspace = TexturePresenter.linearP3
         clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
@@ -90,21 +89,31 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         DispatchQueue.main.async { [weak self] in self?.syncSize() }
     }
 
+    /// 只画一个贴图矩形。这里在主线程上, 不经过 Core Image: 它编码更慢, 写入 drawable 时方向也相反。
+    private static let pipeline: MTLRenderPipelineState? = {
+        let device = Renderer.shared.device
+        let d = MTLRenderPipelineDescriptor()
+        let library = device.makeDefaultLibrary()
+        d.vertexFunction = library?.makeFunction(name: "presentVertex")
+        d.fragmentFunction = library?.makeFunction(name: "presentFragment")
+        d.colorAttachments[0].pixelFormat = .rgba16Float
+        return try? device.makeRenderPipelineState(descriptor: d)
+    }()
+
     func draw(in view: MTKView) {
-        let r = Renderer.shared
-        guard let drawable = currentDrawable, let commands = r.queue.makeCommandBuffer() else { return }
-        let target = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
-        var image = CIImage(color: .clear).cropped(to: target)
-        if let s = session, let f = s.frame, let t = CIImage(mtlTexture: f.texture, options: [.colorSpace: TexturePresenter.linearP3]) {
+        guard let pass = currentRenderPassDescriptor, let drawable = currentDrawable, let commands = Renderer.shared.queue.makeCommandBuffer(),
+              let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
+        if let s = session, let f = s.frame, let pipeline = Self.pipeline {
             let rect = f.showFrame == s.showsFrame ? destination(f, s) : lastDestination ?? destination(f, s)
             lastDestination = rect
-            // CIImage 与目标纹理的首行都是 y = 0, 两次翻转抵消, 这里直接用左上原点坐标
-            let k = CGSize(width: rect.width / t.extent.width, height: rect.height / t.extent.height)
-            image = t.transformed(by: CGAffineTransform(a: k.width, b: 0, c: 0, d: k.height, tx: rect.minX, ty: rect.minY))
-                .composited(over: image)
-                .cropped(to: target)
+            let (w, h) = (CGFloat(drawable.texture.width), CGFloat(drawable.texture.height))
+            var ndc = SIMD4<Float>(Float(rect.minX / w * 2 - 1), Float(1 - rect.minY / h * 2), Float(rect.width / w * 2), Float(-rect.height / h * 2))
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBytes(&ndc, length: MemoryLayout.size(ofValue: ndc), index: 0)
+            encoder.setFragmentTexture(f.texture, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
-        r.ciContext.render(image, to: drawable.texture, commandBuffer: commands, bounds: target, colorSpace: TexturePresenter.linearP3)
+        encoder.endEncoding()
         commands.present(drawable)
         commands.commit()
     }

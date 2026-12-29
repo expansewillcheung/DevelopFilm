@@ -39,8 +39,11 @@ final class EditSession {
     /// source 不参与观察, 界面用它判断是否可操作
     var hasSource: Bool { sourceSize != .zero }
     private(set) var histogram: [UInt32]?
-    private(set) var gpuMilliseconds = 0.0
-    private(set) var frame: Frame?
+    /// 每帧都变, 不参与界面观察: 画布由 redraw 通知重绘
+    @ObservationIgnored private(set) var gpuMilliseconds = 0.0
+    @ObservationIgnored private(set) var frame: Frame?
+    @ObservationIgnored private(set) var renderedFrames = 0
+    private(set) var hasFrame = false
     private(set) var canUndo = false
     private(set) var canRedo = false
 
@@ -341,7 +344,9 @@ final class EditSession {
                 let out = try await Renderer.shared.render(s, edit: e, viewport: viewport, size: size, showFrame: frameMode, histogram: isEditing)
                 guard !closed else { return }
                 frame = Frame(texture: out.texture, viewport: viewport, showFrame: frameMode)
-                placeholder = nil
+                renderedFrames += 1
+                if !hasFrame { hasFrame = true }
+                if placeholder != nil { placeholder = nil }
                 if let h = out.histogram { histogram = h }
                 gpuMilliseconds = out.gpuMilliseconds
                 redraw()
