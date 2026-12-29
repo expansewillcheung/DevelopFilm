@@ -242,7 +242,12 @@ final class Catalog: @unchecked Sendable {
     static let didChange = Notification.Name("DevelopFilm.catalogDidChange")
 
     /// 用环境变量 DEVELOPFILM_HOME 指定独立图库 (巡检与调试用), 不影响默认图库
-    private static let home = ProcessInfo.processInfo.environment["DEVELOPFILM_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+    private static let home: URL? = {
+        if let p = ProcessInfo.processInfo.environment["DEVELOPFILM_HOME"], !p.isEmpty { return URL(fileURLWithPath: p, isDirectory: true) }
+        // 单元测试绝不能碰用户的图库
+        if NSClassFromString("XCTestCase") != nil { return URL.temporaryDirectory.appending(path: "DevelopFilmTests-\(ProcessInfo.processInfo.processIdentifier)", directoryHint: .isDirectory) }
+        return nil
+    }()
 
     static let supportDirectory: URL = {
         let u = home?.appending(path: "Support", directoryHint: .isDirectory) ?? URL.applicationSupportDirectory.appending(path: "DevelopFilm", directoryHint: .isDirectory)

@@ -224,7 +224,26 @@ final class EditSession {
         apply(e)
     }
 
-    func resetEdit() { cropBase = nil; update("reset") { $0 = .neutral } }
+    func resetEdit() { cropBase = nil; perform("还原编辑", "reset") { $0 = .neutral } }
+
+    /// 一步完成的操作 (自动、粘贴、还原)。单张查看时也能用快捷键触发, 那时 ⌘Z 归图库管, 所以要在图库登记
+    private func perform(_ name: String, _ key: String, _ change: (inout Edit) -> Void) {
+        let before = edit
+        endGesture()
+        update(key, change)
+        endGesture()
+        if !LibraryStore.shared.isEditing, edit != before { LibraryStore.shared.registerEditUndo(name, [(assetID, before)]) }
+    }
+
+    /// 图库撤销批量编辑时, 若这张正打开着, 界面与数据库一起换
+    func replace(with e: Edit) {
+        cropBase = nil
+        endGesture()
+        update("replace") { $0 = e }
+        endGesture()
+    }
+    var isReady: Bool { isLoaded }
+    static func waitForSaves() async { await saveChain?.value }
 
     func binding<V>(_ path: WritableKeyPath<Edit, V>, key: String? = nil) -> Binding<V> {
         let key = key ?? "\(path.hashValue)"
@@ -262,8 +281,9 @@ final class EditSession {
     }
 
     /// 退出前同步等待落盘。保存任务不依赖主线程, 所以可以阻塞; 超时兜底防止退不出去。
-    func flushBlocking() {
-        guard let t = flush() else { return }
+    /// 刚离开单张视图时会话已关闭, 但保存可能还在进行, 所以没有当前会话也要等
+    static func flushBlocking() {
+        guard let t = current?.flush() ?? saveChain else { return }
         let done = DispatchSemaphore(value: 0)
         Task.detached { await t.value; done.signal() }
         _ = done.wait(timeout: .now() + 3)
@@ -516,8 +536,7 @@ final class EditSession {
         run("自动增强…") { [self] s in
             let r = try await AutoAdjust.analyze(s, id: assetID)
             report = r
-            update("auto") { $0.merge(r.tone) }
-            endGesture()
+            perform("自动调整", "auto") { $0.merge(r.tone) }
         }
     }
 
@@ -528,8 +547,7 @@ final class EditSession {
             let r = try await AutoAdjust.analyze(s, id: assetID)
             report = r
             guard let b = r.beauty else { return LibraryStore.shared.present(EditorMessage("没有找到清晰的人脸")) }
-            update("autoBeauty") { $0.beauty = b.scaled(BeautyLevel.current) }
-            endGesture()
+            perform("自动美颜", "autoBeauty") { $0.beauty = b.scaled(BeautyLevel.current) }
         }
     }
 
@@ -551,8 +569,7 @@ final class EditSession {
     func copyEdit() { LibraryStore.shared.copiedEdit = edit }
     func pasteEdit() {
         guard let c = LibraryStore.shared.copiedEdit else { return }
-        update("paste") { $0 = $0.applyingLook(of: c) }
-        endGesture()
+        perform("粘贴编辑", "paste") { $0 = $0.applyingLook(of: c) }
     }
 
     var syncTargets: [Int64] { LibraryStore.shared.selection.filter { $0 != assetID }.sorted() }

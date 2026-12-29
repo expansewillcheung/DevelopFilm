@@ -1,0 +1,63 @@
+@testable import DevelopFilm
+import Vision
+import XCTest
+
+/// Vision 分析与选片。人脸相关的精度只有真机 (带神经引擎) 才有意义, 虚拟机上只检查不出错。
+final class AnalysisTests: TestCase {
+    private func analyze(_ name: String, in c: Catalog, taken: Double) async throws -> Int64 {
+        let u = try TestData.small(name)
+        let known = Set(try await c.cells(AssetFilter()).map(\.id))
+        _ = try await c.importItems([item(u.path, taken: taken)])
+        let now = try await c.cells(AssetFilter()).map(\.id)
+        let id = try XCTUnwrap(now.first { !known.contains($0) })
+        let image = try XCTUnwrap(ImageSupport.thumbnail(u, pixel: 1600))
+        try await c.saveAnalysis(await PhotoAnalyzer.analyze(image, id: id))
+        return id
+    }
+
+    func testBurstKeepsOneSharpFrame() async throws {
+        let c = try Catalog(url: dir.appending(path: "t.db"))
+        let a = try await analyze("burst-1.jpg", in: c, taken: 100)
+        let blur = try await analyze("burst-2-blur.jpg", in: c, taken: 100.2)
+        let b = try await analyze("burst-3.jpg", in: c, taken: 101)
+        let over = try await analyze("over.jpg", in: c, taken: 5000)
+        let under = try await analyze("under.jpg", in: c, taken: 9000)
+        try await c.judge(strictness: 0.5)
+        let cells = Dictionary(uniqueKeysWithValues: try await c.cells(AssetFilter()).map { ($0.id, $0) })
+        for (n, id) in [("清晰", a), ("模糊", blur), ("移动", b), ("过曝", over), ("欠曝", under)] {
+            let x = try XCTUnwrap(cells[id])
+            print("  \(n): 评分 \(x.score) 建议 \(x.suggestion) \(x.issues.labels)")
+        }
+        XCTAssertNotEqual(cells[a]?.group, 0)
+        XCTAssertEqual(Set([a, blur, b].map { cells[$0]?.group }).count, 1, "三连拍应为一组")
+        XCTAssertEqual(cells[blur]?.suggestion, .reject)
+        XCTAssertTrue(cells[blur]?.issues.contains(.blur) == true)
+        XCTAssertEqual([a, b].filter { cells[$0]?.suggestion == .pick }.count, 1, "组内只留一张")
+        XCTAssertTrue(cells[over]?.issues.contains(.overexposed) == true)
+        XCTAssertNotEqual(cells[over]?.suggestion, .pick)
+        XCTAssertTrue(cells[under]?.issues.contains(.underexposed) == true)
+    }
+
+    /// 真机: 正脸人像应找到一张脸, 睁眼, 且不判为视线偏离
+    func testPortraitFace() async throws {
+        try XCTSkipUnless(ImageSupport.hasNeuralEngine, "虚拟机没有神经引擎")
+        for name in ["portrait-1.jpg", "portrait-2.jpg", "portrait-3.jpg"] {
+            let image = try XCTUnwrap(ImageSupport.thumbnail(TestData.photo("photos/" + name), pixel: 1600))
+            let faces = await FaceAnalyzer.analyze(image, handler: .init(image))
+            print("  \(name): " + faces.map { "睁眼 \($0.eyesOpen) 视线 \($0.gaze) 质量 \($0.quality)" }.joined(separator: "; "))
+            XCTAssertEqual(faces.count, 1, name)
+            XCTAssertGreaterThan(faces.first?.eyesOpen ?? 0, 0.35, "\(name) 误判为闭眼")
+            XCTAssertGreaterThan(faces.first?.gaze ?? 0, 0.35, "\(name) 误判为视线偏离")
+        }
+    }
+
+    /// 没有人的照片不应识别出人脸
+    func testNoFalseFaces() async throws {
+        try XCTSkipUnless(ImageSupport.hasNeuralEngine, "虚拟机没有神经引擎")
+        for name in ["coffee.png", "beach-daylight.jpg", "ice.jpg", "earth-limb.jpg"] {
+            let image = try XCTUnwrap(ImageSupport.thumbnail(TestData.photo("photos/" + name), pixel: 1600))
+            let faces = await FaceAnalyzer.analyze(image, handler: .init(image))
+            XCTAssertEqual(faces.count, 0, name)
+        }
+    }
+}

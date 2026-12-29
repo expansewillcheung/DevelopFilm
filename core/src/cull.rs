@@ -113,6 +113,14 @@ pub fn normalize(v: &mut [f32]) {
     }
 }
 
+/// 两个归一化矩形的交并比
+pub fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    let side = |i: usize| ((a[i] + a[i + 2]).min(b[i] + b[i + 2]) - a[i].max(b[i])).max(0.0);
+    let both = side(0) * side(1);
+    let all = a[2] * a[3] + b[2] * b[3] - both;
+    if all > 0.0 { both / all } else { 0.0 }
+}
+
 /// `strictness` 0..1: 越高, 建议保留的越少。`shots` 须按机身、时间排序。
 pub fn judge(shots: &[Shot], strictness: f32) -> Vec<Verdict> {
     let mut out = Vec::with_capacity(shots.len());

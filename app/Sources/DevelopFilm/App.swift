@@ -72,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         CrashGuard.shared.quit()
-        EditSession.current?.flushBlocking() // 防抖中的编辑落库
+        EditSession.flushBlocking() // 防抖中的编辑落库
     }
 }
 

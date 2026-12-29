@@ -87,12 +87,13 @@ fn migrate(c: &mut Connection) -> R<()> {
 /// 条件「有同名 RAW 的 JPEG/HEIF」
 const HIDDEN_TWIN: &str = "(a.raw=0 AND EXISTS(SELECT 1 FROM assets r WHERE r.stem=a.stem AND r.raw=1 AND r.trashed=a.trashed))";
 
-/// 合并显示时, 对 RAW 的操作同时作用于被隐藏的同名文件
+/// 合并显示时, 对 RAW 的操作同时作用于被隐藏的同名文件。
+/// 废纸篓状态不同的不算一对 (与 HIDDEN_TWIN 一致), 否则清空废纸篓会带走仍在图库里的 JPEG
 fn with_twins(c: &Connection, ids: Vec<i64>, pairs: bool) -> R<Vec<i64>> {
     if !pairs {
         return Ok(ids);
     }
-    c.prepare_cached("SELECT value FROM json_each(?1) UNION SELECT b.id FROM assets a JOIN assets b ON b.stem=a.stem AND b.raw=0 WHERE a.raw=1 AND a.id IN (SELECT value FROM json_each(?1))")?
+    c.prepare_cached("SELECT value FROM json_each(?1) UNION SELECT b.id FROM assets a JOIN assets b ON b.stem=a.stem AND b.raw=0 AND b.trashed=a.trashed WHERE a.raw=1 AND a.id IN (SELECT value FROM json_each(?1))")?
         .query_map([ids_json(&ids)], |r| r.get(0))?
         .collect()
 }
@@ -409,12 +410,19 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             if n == 0 {
                 return Ok(Value::Null); // 分析期间照片被移除
             }
+            // 重新分析会换掉所有人脸: 已命名的归属按脸框重叠转给新脸, 否则换模型后名字全丢
+            let mut named: Vec<([f32; 4], i64)> = c
+                .prepare_cached("SELECT f.x,f.y,f.w,f.h,f.person FROM faces f JOIN people p ON p.id=f.person WHERE f.asset=? AND p.name IS NOT NULL")?
+                .query_map([id], |r| Ok(([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?], r.get(4)?)))?
+                .collect::<R<_>>()?;
             exec("DELETE FROM faces WHERE asset=?", &[&id])?;
             exec("DELETE FROM tags WHERE asset=?", &[&id])?;
             for f in &faces {
                 let mut e = floats(&f.embedding);
                 cull::normalize(&mut e);
-                exec("INSERT INTO faces(asset,x,y,w,h,quality,eyes,gaze,sharp,v) VALUES(?,?,?,?,?,?,?,?,?,?)", &[&id, &f.rect[0], &f.rect[1], &f.rect[2], &f.rect[3], &f.quality, &f.eyes_open, &f.gaze, &f.sharp, &(!e.is_empty()).then(|| blob(&e))])?;
+                let best = named.iter().enumerate().map(|(k, n)| (k, cull::overlap(&n.0, &f.rect))).max_by(|a, b| a.1.total_cmp(&b.1)).filter(|b| b.1 > 0.4);
+                let person = best.map(|(k, _)| named.swap_remove(k).1);
+                exec("INSERT INTO faces(asset,person,x,y,w,h,quality,eyes,gaze,sharp,v) VALUES(?,?,?,?,?,?,?,?,?,?,?)", &[&id, &person, &f.rect[0], &f.rect[1], &f.rect[2], &f.rect[3], &f.quality, &f.eyes_open, &f.gaze, &f.sharp, &(!e.is_empty()).then(|| blob(&e))])?;
             }
             for (t, conf) in &tags {
                 exec("INSERT OR REPLACE INTO tags VALUES(?,?,?)", &[&id, t, conf])?;
@@ -429,10 +437,11 @@ fn write(c: &Connection, op: Op) -> R<Value> {
         Op::SkipAnalysis { id } => json!(exec("UPDATE assets SET analyzed=1 WHERE id=?", &[&id])?),
         Op::ResetAnalysis => json!(exec("UPDATE assets SET analyzed=0", &[])?),
         Op::Judge { strictness } => {
-            // 有同名 RAW 的 JPEG 不参与: 否则两者会被当成连拍, 其中一张被建议淘汰
-            exec(&format!("UPDATE assets AS a SET grp=0,suggestion=0,issues=issues&~128 WHERE {HIDDEN_TWIN} AND (grp<>0 OR suggestion<>0)"), &[])?;
+            // 有同名 RAW 的 JPEG 不参与: 否则两者会被当成连拍, 其中一张被建议淘汰。
+            // 没有分析结果的 (读不到、外置盘离线) 也不参与: 它们得分为 0, 会被建议淘汰
+            exec(&format!("UPDATE assets AS a SET grp=0,suggestion=0,issues=issues&~128 WHERE ({HIDDEN_TWIN} OR a.metrics IS NULL) AND (grp<>0 OR suggestion<>0)"), &[])?;
             let shots: Vec<Shot> = c
-                .prepare_cached(&format!("SELECT a.id,a.taken,a.score,a.issues,coalesce(a.camera,''),p.v FROM assets a LEFT JOIN prints p ON p.asset=a.id WHERE a.analyzed=1 AND a.trashed=0 AND NOT {HIDDEN_TWIN} ORDER BY 5,a.taken,a.id"))?
+                .prepare_cached(&format!("SELECT a.id,a.taken,a.score,a.issues,coalesce(a.camera,''),p.v FROM assets a LEFT JOIN prints p ON p.asset=a.id WHERE a.analyzed=1 AND a.metrics IS NOT NULL AND a.trashed=0 AND NOT {HIDDEN_TWIN} ORDER BY 5,a.taken,a.id"))?
                 .query_map([], |r| Ok(Shot { id: r.get(0)?, taken: r.get(1)?, score: r.get(2)?, issues: r.get(3)?, camera: r.get(4)?, print: r.get::<_, Option<Vec<u8>>>(5)?.map(|b| unblob(&b)).unwrap_or_default() }))?
                 .collect::<R<_>>()?;
             // 只写有变化的行, 重复评判几乎零写入
@@ -500,8 +509,8 @@ fn write(c: &Connection, op: Op) -> R<Value> {
         Op::AddToAlbum { id, ids } => json!(exec("INSERT OR IGNORE INTO album_assets SELECT ?2,value FROM json_each(?1)", &[&ids_json(&ids), &id])?),
         Op::RemoveFromAlbum { id, ids } => json!(exec(&format!("DELETE FROM album_assets WHERE album=?2 AND asset {IN_IDS}"), &[&ids_json(&ids), &id])?),
         Op::Relocate { items } => {
-            // 新位置若已作为另一张照片导入过, 保持原样, 不合并
-            let mut up = c.prepare_cached("UPDATE OR IGNORE assets SET path=?,name=?,stem=? WHERE id=?")?;
+            // 新位置若已作为另一张照片导入过, 保持原样, 不合并。之前读不到而跳过分析的重新排队
+            let mut up = c.prepare_cached("UPDATE OR IGNORE assets SET path=?,name=?,stem=?,analyzed=(analyzed AND metrics IS NOT NULL) WHERE id=?")?;
             let mut n = 0;
             for i in &items {
                 n += up.execute(params![i.path, i.name, stem(&i.path), i.id])?;
@@ -657,6 +666,57 @@ mod tests {
         assert_eq!(ids(c, Filter { id: pid, ..f("person") }).len(), 3);
         assert_eq!(c.call(r#"{"op":"tags","limit":5}"#).unwrap()[0]["count"], 3);
         assert_eq!(c.call(r#"{"op":"detail","id":2}"#).unwrap()["faces"][0]["name"], "小林");
+    }
+    #[test]
+    fn twins_keep_to_same_trash_state() {
+        // 关闭「合并显示」时只删了 RAW: 清空废纸篓不能把仍在图库里的 JPEG 原文件带走
+        let t = open("tt"); let c = &t.0;
+        c.call(r#"{"op":"import","items":[{"path":"/a/X.CR3","name":"X.CR3","raw":true},{"path":"/a/X.JPG","name":"X.JPG"}]}"#).unwrap();
+        c.call(r#"{"op":"mark","ids":[1],"trashed":true,"pairs":false}"#).unwrap();
+        assert_eq!(c.call(r#"{"op":"twins","ids":[1]}"#).unwrap(), json!([1]));
+        c.call(r#"{"op":"mark","ids":[1],"rating":3,"pairs":true}"#).unwrap();
+        assert_eq!(c.query(&f("all")).unwrap()[0].rating, 0);
+    }
+    #[test]
+    fn names_survive_reanalysis() {
+        let t = open("rn"); let c = &t.0;
+        fill(c, 2);
+        let save = |id: i64, x: f32, e: &str| {
+            c.call(&json!({"op":"save_analysis","id":id,"metrics":{"sharp":0.8},"faces":[{"rect":[x,0.1,0.3,0.3],"quality":0.9,"embedding":e},{"rect":[0.65,0.6,0.2,0.2],"quality":0.5,"embedding":"AAAAAAAAgD8="}],"tags":[],"print":""}).to_string()).unwrap();
+        };
+        save(1, 0.1, "AACAPwAAAAA=");
+        save(2, 0.1, "AACAPwAAAAA=");
+        c.call(r#"{"op":"cluster","threshold":0.8}"#).unwrap();
+        let who = c.call(r#"{"op":"detail","id":1}"#).unwrap()["faces"][0]["person"].as_i64().unwrap();
+        c.call(&json!({"op":"rename_person","id":who,"name":"小林"}).to_string()).unwrap();
+        // 换了人脸模型后重新分析: 特征维度不同, 脸框略有偏移
+        c.call(r#"{"op":"reset_analysis"}"#).unwrap();
+        save(1, 0.12, "AACAPwAAAAAAAAAA");
+        save(2, 0.12, "AACAPwAAAAAAAAAA");
+        c.call(r#"{"op":"cluster","threshold":0.8}"#).unwrap();
+        for id in [1, 2] {
+            let d = c.call(&json!({"op":"detail","id":id}).to_string()).unwrap();
+            assert_eq!((&d["faces"][0]["name"], &d["faces"][1]["name"]), (&json!("小林"), &Value::Null));
+        }
+        // 脸已经不在原处: 不张冠李戴
+        c.call(&json!({"op":"save_analysis","id":1,"metrics":{},"faces":[{"rect":[0.6,0.1,0.3,0.3],"embedding":""}],"tags":[],"print":""}).to_string()).unwrap();
+        assert_eq!(c.call(r#"{"op":"detail","id":1}"#).unwrap()["faces"][0]["name"], Value::Null);
+    }
+    #[test]
+    fn unreadable_photo_is_not_judged() {
+        let t = open("u"); let c = &t.0;
+        fill(c, 2);
+        c.call(r#"{"op":"skip_analysis","id":1}"#).unwrap();
+        // 旧版本留下的错误建议也要清掉
+        c.write.lock().unwrap().execute_batch("UPDATE assets SET suggestion=-1 WHERE id=1").unwrap();
+        c.call(r#"{"op":"judge","strictness":0.5}"#).unwrap();
+        c.call(r#"{"op":"accept_suggestions","ids":[1,2]}"#).unwrap();
+        assert!(ids(c, f("rejects")).is_empty());
+        // 找回文件后重新排队分析
+        let pending = || c.call(r#"{"op":"pending","limit":9}"#).unwrap().as_array().unwrap().len();
+        assert_eq!(pending(), 1);
+        c.call(r#"{"op":"relocate","items":[{"id":1,"path":"/q/0.ARW","name":"0.ARW"}]}"#).unwrap();
+        assert_eq!(pending(), 2);
     }
     #[test]
     fn albums() {

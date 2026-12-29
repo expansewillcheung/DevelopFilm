@@ -3,6 +3,8 @@
 #   scripts/build.sh            发布版, 产物在 build/DevelopFilm.app
 #   scripts/build.sh --run      构建后启动
 #   scripts/build.sh --test     构建后运行自检 (GPU 与 CPU 参考实现对照 + 性能数据)
+#   scripts/build.sh --xcode    只编译 Rust 与着色器、下载测试照片, 然后打开 Xcode (⌘R 运行, ⌘U 测试)
+#   scripts/build.sh --prepare  同上, 但不下载也不打开
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -28,6 +30,17 @@ for f in app/Sources/DevelopFilm/Shaders/*.metal; do
         -I app/Sources/CDFCore/include -c "$f" -o "$o" && AIR+=("$o") || BAD="${BAD:-} $(basename "$f")"
 done
 [[ -n "${BAD:-}" ]] || xcrun -sdk macosx metallib "${AIR[@]}" -o build/shaders/default.metallib
+
+if [[ "${1:-}" == --xcode || "${1:-}" == --prepare ]]; then
+    [[ -z "${BAD:-}" ]] || fail "着色器编译失败:$BAD"
+    if [[ $1 == --xcode ]]; then
+        echo "▸ 测试照片"
+        scripts/fetch-testdata.sh || echo "部分照片缺失, 相关测试会跳过"
+        open app/Package.swift
+    fi
+    echo "✓ 可以在 Xcode 里运行与测试了"
+    exit 0
+fi
 
 echo "▸ Swift"
 # libdfcore.a 改动后 SwiftPM 不会自动重新链接

@@ -3,7 +3,8 @@
 pub fn parse_cube(text: &str) -> Result<(usize, Vec<f32>), String> {
     let (mut n3, mut n1, mut data) = (0usize, 0usize, Vec::<[f32; 3]>::new());
     let (mut lo, mut hi) = ([0f32; 3], [1f32; 3]);
-    for (no, line) in text.lines().enumerate() {
+    // 有些软件导出的 .cube 带 UTF-8 BOM
+    for (no, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.split('#').next().unwrap().trim();
         let mut w = line.split_whitespace();
         let Some(k) = w.next() else { continue };
@@ -92,6 +93,7 @@ mod tests {
         let t = "TITLE \"x\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
         let (n, d) = parse_cube(t).unwrap();
         assert_eq!((n, d.len(), &d[4..8]), (2, 32, &[1.0, 0.0, 0.0, 1.0][..]));
+        assert!(parse_cube(&format!("\u{feff}{}", &t[10..])).is_ok(), "带 BOM 的文件");
         assert!(parse_cube("LUT_3D_SIZE 2\n0 0 0").is_err());
         assert!(parse_cube("LUT_3D_SIZE 99999999\n0 0 0").is_err());
         assert_eq!(parse_cube("LUT_1D_SIZE 2\n0 0 0\n1 1 1").unwrap().0, 33);

@@ -431,7 +431,7 @@ final class LibraryStore {
     }
     func cancelBatch() { batchTask?.cancel() }
 
-    private func registerEditUndo(_ name: String, _ edits: [(Int64, Edit)]) {
+    func registerEditUndo(_ name: String, _ edits: [(Int64, Edit)]) {
         undoManager.registerUndo(withTarget: self) { store in
             MainActor.assumeIsolated { store.restoreEdits(name, edits) }
         }
@@ -444,7 +444,13 @@ final class LibraryStore {
         undoManager.registerUndo(withTarget: self) { store in MainActor.assumeIsolated { store.restoreEdits(name, box.edits) } }
         undoManager.setActionName(name)
         perform {
+            await EditSession.waitForSaves()
             for (id, e) in edits {
+                if let s = EditSession.current, s.assetID == id, s.isReady {
+                    box.edits.append((id, s.edit))
+                    s.replace(with: e)
+                    continue
+                }
                 let now = try await Catalog.shared.edit(for: id)
                 box.edits.append((id, now))
                 try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])

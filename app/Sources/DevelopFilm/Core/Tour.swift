@@ -120,7 +120,7 @@ import Vision
         await step("03-选片")
         store.isCulling = false
 
-        for name in ["obama.jpg"] where ImageSupport.hasNeuralEngine {
+        for name in ["portrait-1.jpg"] where ImageSupport.hasNeuralEngine {
             do {
                 let found = try await DetectFaceRectanglesRequest().perform(on: photos.appending(path: name))
                 print("    \(name): Vision 直接检测到 \(found.count) 张脸")
@@ -148,8 +148,9 @@ import Vision
             await step("04-查看-\(c.id)")
         }
         // 有人脸的一张用来走编辑流程
-        var target = store.cells.first?.id
-        for c in store.cells { if try await Catalog.shared.detail(c.id)?.faces.isEmpty == false { target = c.id; break } }
+        var target = byName["portrait-1.jpg"]?.id
+        if target == nil { target = store.cells.first?.id }
+        for c in store.cells where byName["portrait-1.jpg"] == nil { if try await Catalog.shared.detail(c.id)?.faces.isEmpty == false { target = c.id; break } }
         store.openAsset = target
         await wait("人像首帧", 20) { EditSession.current?.assetID == target && EditSession.current?.frame != nil }
         store.isEditing = true

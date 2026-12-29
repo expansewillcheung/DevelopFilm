@@ -99,6 +99,11 @@ final class Exporter: Sendable {
         }
     }
 
+    /// IPTC 里以文字写明地点的字段, 与 GPS 一样受「保留拍摄地点」控制
+    private static let placeKeys = [kCGImagePropertyIPTCCity, kCGImagePropertyIPTCSubLocation, kCGImagePropertyIPTCProvinceState, kCGImagePropertyIPTCCountryPrimaryLocationCode,
+                                    kCGImagePropertyIPTCCountryPrimaryLocationName, kCGImagePropertyIPTCContentLocationCode, kCGImagePropertyIPTCContentLocationName,
+                                    kCGImagePropertyIPTCExtLocationCreated, kCGImagePropertyIPTCExtLocationShown].map { $0 as String }
+
     private static func metadata(_ url: URL, _ o: ExportOptions) -> [AnyHashable: Any] {
         guard o.keepMetadata, let s = CGImageSourceCreateWithURL(url as CFURL, nil),
               let p = CGImageSourceCopyPropertiesAtIndex(s, CGImageSourceGetPrimaryImageIndex(s), nil) as? [String: Any] else { return [:] }
@@ -115,7 +120,10 @@ final class Exporter: Sendable {
             tiff[kCGImagePropertyTIFFSoftware as String] = "DevelopFilm"
             out[kCGImagePropertyTIFFDictionary as String] = tiff
         }
-        if let iptc = p[kCGImagePropertyIPTCDictionary as String] { out[kCGImagePropertyIPTCDictionary as String] = iptc }
+        if var iptc = p[kCGImagePropertyIPTCDictionary as String] as? [String: Any] {
+            if !o.keepLocation { for k in placeKeys { iptc[k] = nil } }
+            out[kCGImagePropertyIPTCDictionary as String] = iptc
+        }
         if o.keepLocation, let gps = p[kCGImagePropertyGPSDictionary as String] { out[kCGImagePropertyGPSDictionary as String] = gps }
         return out
     }

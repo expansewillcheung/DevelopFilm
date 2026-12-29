@@ -12,6 +12,7 @@ final class Renderer: @unchecked Sendable {
     static let shared = Renderer()
 
     let device: MTLDevice
+    let library: MTLLibrary
     let queue: MTLCommandQueue
     let ciContext: CIContext
 
@@ -65,10 +66,11 @@ final class Renderer: @unchecked Sendable {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             fatalError("此 Mac 没有可用的 Metal GPU")
         }
-        guard let library = device.makeDefaultLibrary() else {
-            fatalError("找不到 default.metallib。请用 scripts/build.sh 构建, 并从 DevelopFilm.app 内运行")
+        guard let library = Self.findLibrary(device) else {
+            fatalError("找不到 default.metallib。请先运行 scripts/build.sh --xcode, 或从 build/DevelopFilm.app 内运行")
         }
         self.device = device
+        self.library = library
         self.queue = queue
         ciContext = CIContext(mtlCommandQueue: queue, options: [
             .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!,
@@ -102,6 +104,18 @@ final class Renderer: @unchecked Sendable {
         } catch {
             fatalError("渲染器初始化失败: \(error.localizedDescription)")
         }
+    }
+
+    /// 正式版从 App 包里取。在 Xcode 里运行或测试时没有 App 包, 改用脚本编译到 build/shaders 的那份
+    private static func findLibrary(_ device: MTLDevice) -> MTLLibrary? {
+        if let l = device.makeDefaultLibrary(), l.functionNames.contains(kernels[0]) { return l }
+        #if DEBUG
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() } // app/Sources/DevelopFilm/Imaging/Renderer.swift
+        return try? device.makeLibrary(URL: root.appending(path: "build/shaders/default.metallib"))
+        #else
+        return nil
+        #endif
     }
 
     private static let grainBlur: Float = 0.65
@@ -593,7 +607,7 @@ final class Renderer: @unchecked Sendable {
 
     // MARK: - 用户 LUT
 
-    private static let lutDirectory = URL.applicationSupportDirectory.appending(path: "DevelopFilm/LUTs", directoryHint: .isDirectory)
+    private static let lutDirectory = Catalog.supportDirectory.appending(path: "LUTs", directoryHint: .isDirectory)
 
     static func loadUserLUTs() -> [String] {
         let files = (try? FileManager.default.contentsOfDirectory(at: lutDirectory, includingPropertiesForKeys: nil)) ?? []

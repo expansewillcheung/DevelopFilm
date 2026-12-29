@@ -2,7 +2,7 @@ name: build
 # macOS runner 按 10 倍计费, 所以只在源码变化时触发, 并取消被新提交取代的运行
 on:
   push:
-    paths: ["app/Sources/**", "core/**", "scripts/**", ".github/workflows/build.yml"]
+    paths: ["app/Sources/**", "app/Tests/**", "app/Package.swift", "app/.swiftpm/**", "core/**", "scripts/**", "testdata/**", ".github/workflows/build.yml"]
   workflow_dispatch:
 concurrency:
   group: build-${{ github.ref }}
@@ -10,9 +10,17 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  # 与平台无关的部分放在便宜的 Linux 上
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust 测试
+        run: cargo test --release --manifest-path core/Cargo.toml
   mac:
     runs-on: xcode-27
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
       - name: Metal 工具链
@@ -27,40 +35,25 @@ jobs:
       - name: 准备巡检照片
         if: always()
         run: |
-          mkdir -p "$RUNNER_TEMP/photos" && cd "$RUNNER_TEMP/photos"
-          sk=https://raw.githubusercontent.com/scikit-image/scikit-image/v0.24.0/skimage/data
-          raw=https://raw.githubusercontent.com/letmaik/rawpy/main/test
-          curl -fsSL --retry 3 --parallel -O $sk/astronaut.png -O $sk/coffee.png -O $sk/chelsea.png -O $sk/rocket.jpg \
-            -O $raw/iss030e122639.NEF -O $raw/RAW_CANON_5DMARK2_PREPROD.CR2
-          fr=https://raw.githubusercontent.com/ageitgey/face_recognition/master/examples
-          curl -fsSL --retry 3 --parallel -O $fr/obama.jpg -O $fr/obama2.jpg -O $fr/biden.jpg -O $fr/two_people.jpg
-          python3 -m pip install -q --break-system-packages pillow
-          python3 - <<'PY'
-          from PIL import Image, ImageFilter, ImageEnhance
-          a = Image.open("obama.jpg").convert("RGB")
-          def save(im, name, t):
-              e = Image.Exif(); e[0x0132] = t; e.get_ifd(0x8769)[0x9003] = t
-              im.save(name, quality=93, exif=e)
-          # 同一瞬间的连拍: 清晰、糊、略微移动
-          save(a, "burst-1.jpg", "2026:05:01 10:00:00")
-          save(a.filter(ImageFilter.GaussianBlur(a.width / 250)), "burst-2-blur.jpg", "2026:05:01 10:00:00")
-          save(a.rotate(1.5, Image.BICUBIC).crop((60, 60, a.width - 60, a.height - 60)), "burst-3.jpg", "2026:05:01 10:00:01")
-          save(ImageEnhance.Brightness(a).enhance(2.6), "over.jpg", "2026:05:02 10:00:00")
-          for n in ("astronaut", "coffee", "chelsea"): save(Image.open(n + ".png").convert("RGB"), n + ".jpg", "2026:05:03 10:00:00")
-          PY
-          sips -s format heic coffee.png --out coffee-heic.heic >/dev/null
-          sips -s format jpeg -Z 1200 iss030e122639.NEF --out iss030e122639.JPG >/dev/null
-          rm -- *.png; ls -la
+          scripts/fetch-testdata.sh
+          ls -la build/testdata/*
+      - name: 单元测试 (与 Xcode ⌘U 相同)
+        if: always()
+        run: |
+          set -o pipefail
+          cd app && xcodebuild test -scheme DevelopFilm -destination 'platform=macOS' -derivedDataPath "$RUNNER_TEMP/dd" 2>&1 \
+            | grep -vE '^(    |$|(Swift|Compile|Copy|Write|Create|Process|Emit|Register|Link|Ld|Code|Ext|Validate|Build description))' | tail -n 400
+        timeout-minutes: 10
       - name: 界面巡检
         if: always()
         env:
           DEVELOPFILM_HOME: ${{ runner.temp }}/home
-          DEVELOPFILM_TOUR: ${{ runner.temp }}/photos
+          DEVELOPFILM_TOUR: ${{ github.workspace }}/build/testdata/photos
           DEVELOPFILM_TOUR_OUT: ${{ runner.temp }}/shots
         run: |
           code=0; build/DevelopFilm.app/Contents/MacOS/DevelopFilm || code=$?
           open -W -a "$PWD/build/DevelopFilm.app" --env DEVELOPFILM_HOME="$RUNNER_TEMP/home2" --env DEVELOPFILM_TOUR=open \
-            --env DEVELOPFILM_TOUR_OUT="$DEVELOPFILM_TOUR_OUT" "$DEVELOPFILM_TOUR/astronaut.jpg" "$DEVELOPFILM_TOUR/coffee.jpg" || true
+            --env DEVELOPFILM_TOUR_OUT="$DEVELOPFILM_TOUR_OUT" "$DEVELOPFILM_TOUR/portrait-1.jpg" "$DEVELOPFILM_TOUR/coffee.png" || true
           cat "$DEVELOPFILM_TOUR_OUT/open.txt"; ! grep -q "✗" "$DEVELOPFILM_TOUR_OUT/open.txt"
           exit $code
         timeout-minutes: 6

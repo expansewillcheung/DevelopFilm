@@ -93,9 +93,9 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
     private static let pipeline: MTLRenderPipelineState? = {
         let device = Renderer.shared.device
         let d = MTLRenderPipelineDescriptor()
-        let library = device.makeDefaultLibrary()
-        d.vertexFunction = library?.makeFunction(name: "presentVertex")
-        d.fragmentFunction = library?.makeFunction(name: "presentFragment")
+        let library = Renderer.shared.library
+        d.vertexFunction = library.makeFunction(name: "presentVertex")
+        d.fragmentFunction = library.makeFunction(name: "presentFragment")
         d.colorAttachments[0].pixelFormat = .rgba16Float
         return try? device.makeRenderPipelineState(descriptor: d)
     }()

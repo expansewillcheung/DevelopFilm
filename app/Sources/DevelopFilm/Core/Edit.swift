@@ -130,6 +130,8 @@ extension Edit {
     var json: String {
         let e = JSONEncoder()
         e.outputFormatting = .sortedKeys
+        // 万一混进 NaN, 只损失那一个字段 (读取时跳过), 不能让整份编辑变成空的
+        e.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
         return (try? e.encode(self)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
 

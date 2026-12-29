@@ -45,8 +45,20 @@ enum LibraryBackup {
             try? fm.removeItem(at: mark)
             let from = folder(in: support).appending(path: name)
             if fm.fileExists(atPath: from.path) {
+                // 先复制成临时文件并确认能打开, 再动现有图库: 磁盘满或备份损坏时原图库必须原样可用
+                let staged = support.appending(path: "Library-restoring.db")
+                func clean() { for tail in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: staged.path + tail) } }
+                clean()
+                defer { clean() }
+                do {
+                    try fm.copyItem(at: from, to: staged)
+                    _ = try Catalog(url: staged)
+                } catch {
+                    return (try Catalog(url: db), "所选备份无法使用 (\(error.localizedDescription)), 图库没有改动。")
+                }
                 let old = try setAside(db, "恢复前")
-                try fm.copyItem(at: from, to: db)
+                // 连同校验时可能留下的 -wal 一起搬
+                for tail in ["-wal", "-shm", ""] where fm.fileExists(atPath: staged.path + tail) { try fm.moveItem(atPath: staged.path + tail, toPath: db.path + tail) }
                 return (try Catalog(url: db), "图库已恢复到所选备份。恢复前的图库保留为「\(old)」。")
             }
         }
