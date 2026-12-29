@@ -1,0 +1,177 @@
+import CoreGraphics
+import Foundation
+import Observation
+import Vision
+
+/// 后台逐张分析: Vision (系统 Core ML 模型) + Metal 清晰度 → 写入图库 → 归组评判与人脸聚类。
+@MainActor @Observable final class AnalysisQueue {
+    static let shared = AnalysisQueue()
+    private(set) var pending = 0
+    private(set) var total = 0
+    private(set) var isRunning = false
+    var isPaused = false { didSet { if !isPaused { start() } } }
+    @ObservationIgnored private var again = false
+
+    func start() {
+        guard !isPaused else { return }
+        guard !isRunning else { again = true; return }
+        isRunning = true
+        Task(priority: .utility) { await loop() }
+    }
+
+    private func loop() async {
+        var worked = false
+        repeat {
+            again = false
+            pending = (try? await Catalog.shared.counts().pending) ?? 0
+            total = pending
+            while !isPaused, let batch = try? await Catalog.shared.pending(limit: 48), !batch.isEmpty {
+                worked = true
+                var stuck = true
+                await withTaskGroup(of: Bool.self) { g in
+                    var it = batch.makeIterator()
+                    for _ in 0..<Self.width { if let p = it.next() { g.addTask(priority: .utility) { await Self.process(p) } } }
+                    while let ok = await g.next() {
+                        if ok { stuck = false }
+                        pending = max(0, pending - 1)
+                        if !isPaused, let p = it.next() {
+                            await Self.cooldown()
+                            g.addTask(priority: .utility) { await Self.process(p) }
+                        }
+                    }
+                }
+                if stuck { break } // 数据库写不进去时不要空转
+            }
+        } while again && !isPaused
+        if worked { await finish() }
+        pending = (try? await Catalog.shared.counts().pending) ?? 0
+        isRunning = false
+        if again { start() }
+    }
+
+    private func finish() async {
+        let s = UserDefaults.standard.object(forKey: "cullStrictness") as? Double ?? 0.5
+        try? await Catalog.shared.judge(strictness: Float(s))
+        try? await Catalog.shared.recluster()
+    }
+
+    private nonisolated static var width: Int {
+        let p = ProcessInfo.processInfo
+        return p.isLowPowerModeEnabled || p.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue ? 1 : 3
+    }
+    private nonisolated static func cooldown() async {
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious: try? await Task.sleep(for: .milliseconds(500))
+        case .critical: try? await Task.sleep(for: .seconds(5))
+        default: break
+        }
+    }
+
+    /// 返回是否已写入数据库 (包括标记为跳过)
+    private nonisolated static func process(_ p: Catalog.Pending) async -> Bool {
+        let url = URL(fileURLWithPath: p.path)
+        // 上两次都在分析这张时退出, 多半是它让系统框架崩溃
+        guard CrashGuard.shared.enter(p.id) else { return (try? await Catalog.shared.skipAnalysis(p.id)) != nil }
+        defer { CrashGuard.shared.leave(p.id) }
+        do {
+            var made = ImageSupport.thumbnail(url, pixel: 1600, embedded: p.raw)
+            // 少数机型只内嵌很小的预览, 会被误判为模糊
+            if p.raw, made.map({ max($0.width, $0.height) < 1000 }) ?? true { made = ImageSupport.thumbnail(url, pixel: 1600, embedded: false) ?? made }
+            guard let image = made else { throw CatalogError(message: "无法读取") }
+            try await Catalog.shared.saveAnalysis(await PhotoAnalyzer.analyze(image, id: p.id))
+            return true
+        } catch {
+            return (try? await Catalog.shared.skipAnalysis(p.id)) != nil
+        }
+    }
+}
+
+/// 损坏的文件可能让 Vision / ImageIO 直接中止进程, 若不记录, 每次启动都会在同一张上再次崩溃。
+/// 分析前把编号写进文件, 完成后抹掉; 连续两次没能抹掉的照片不再分析。
+final class CrashGuard: @unchecked Sendable {
+    static let shared = CrashGuard()
+    private let lock = NSLock()
+    private let file = Catalog.supportDirectory.appending(path: "analyzing.json")
+    private var strikes: [Int64: Int]
+
+    init() { strikes = (try? JSONDecoder().decode([Int64: Int].self, from: Data(contentsOf: file))) ?? [:] }
+
+    func enter(_ id: Int64) -> Bool {
+        lock.withLock {
+            if strikes[id, default: 0] >= 2 { strikes[id] = nil; write(); return false }
+            strikes[id, default: 0] += 1
+            write()
+            return true
+        }
+    }
+    func leave(_ id: Int64) { lock.withLock { strikes[id] = nil; write() } }
+    /// 正常退出时打断的分析不算崩溃
+    func quit() { lock.withLock { try? FileManager.default.removeItem(at: file) } }
+    private func write() { try? JSONEncoder().encode(strikes).write(to: file) }
+}
+
+enum PhotoAnalyzer {
+    static func analyze(_ image: CGImage, id: Int64) async -> [String: Any] {
+        let handler = ImageRequestHandler(image)
+        async let faces = FaceAnalyzer.analyze(image, handler: handler)
+        async let look = try? await handler.perform(CalculateImageAestheticsScoresRequest())
+        async let classes = try? await handler.perform(ClassifyImageRequest())
+        async let print = try? await handler.perform(GenerateImageFeaturePrintRequest())
+        // 没有神经引擎时这个请求会在 Vision 内部直接中止进程, 无法用 try 捕获, 只能事先避开
+        async let smudge = ImageSupport.hasNeuralEngine ? try? await handler.perform(DetectLensSmudgeRequest()) : nil
+        let found = await faces
+
+        // 清晰度: 有人脸看双眼一带, 否则取 3×3 分区里最清楚的一格 (主体未必居中, 浅景深也不误判)
+        let eyes = found.map { f -> CGRect in
+            let g = f.geometry
+            return CGRect(x: g.rect.minX + g.rect.width * 0.1, y: g.rect.minY + g.rect.height * 0.15, width: g.rect.width * 0.8, height: g.rect.height * 0.45)
+                .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        }.map { $0.isNull ? CGRect(x: 0, y: 0, width: 1, height: 1) : $0 }
+        let grid = (0..<9).map { CGRect(x: Double($0 % 3) / 3, y: Double($0 / 3) / 3, width: 1.0 / 3, height: 1.0 / 3) }
+        let sharp = await Renderer.shared.sharpness(of: image, regions: eyes + grid)
+        let ok = sharp.count == eyes.count + 9
+        let whole = ok ? sharp.suffix(9).max() ?? 0 : 0.5
+
+        var faceItems: [[String: Any]] = []
+        for (i, f) in found.enumerated() {
+            let r = f.geometry.rect
+            let e = await { () async -> [Float] in
+                guard let c = FaceAnalyzer.alignedCrop(image, f.geometry) else { return [] }
+                return await FaceEmbedder.shared.embed(c)
+            }()
+            faceItems.append(["rect": [r.minX, r.minY, r.width, r.height].map { Double($0) }, "quality": Double(f.quality), "eyes_open": Double(f.eyesOpen),
+                              "gaze": Double(f.gaze), "sharp": Double(ok ? sharp[i] : 0.5), "embedding": e.base64])
+        }
+        let light = exposure(image)
+        let l = await look
+        let tags = (await classes ?? []).filter { $0.confidence > 0.3 && $0.hasMinimumPrecision(0.7, forRecall: 0.01) }.sorted { $0.confidence > $1.confidence }.prefix(8)
+        let metrics: [String: Any] = [
+            "sharp": Double(whole), "aesthetic": Double(l?.overallScore ?? 0), "utility": l?.isUtility ?? false, "smudge": Double((await smudge)?.confidence ?? 0),
+            "clip_high": Double(light.high), "clip_low": Double(light.low), "ev": Double(light.ev),
+        ]
+        return ["id": id, "metrics": metrics, "faces": faceItems, "tags": tags.map { [$0.identifier, Double($0.confidence)] as [Any] }, "print": (await print)?.floats.base64 ?? ""]
+    }
+
+    private static func exposure(_ image: CGImage) -> (high: Float, low: Float, ev: Float) {
+        let k = 160 / CGFloat(max(image.width, image.height))
+        let (w, h) = (max(1, Int(CGFloat(image.width) * k)), max(1, Int(CGFloat(image.height) * k)))
+        guard let c = ImageSupport.bitmap(w, h, ImageSupport.sRGB) else { return (0, 0, 0) }
+        c.interpolationQuality = .medium
+        c.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return (0, 0, 0) }
+        var hi = 0, lo = 0
+        var sum: Float = 0
+        for y in 0..<h {
+            for x in 0..<w {
+                let q = p + y * c.bytesPerRow + x * 4
+                // 三个通道都溢出才算真正死白, 单通道饱和多半是鲜艳颜色
+                if min(q[0], q[1], q[2]) >= 252 { hi += 1 }
+                if max(q[0], q[1], q[2]) <= 6 { lo += 1 }
+                let l = 0.2126 * pow(Float(q[0]) / 255, 2.2) + 0.7152 * pow(Float(q[1]) / 255, 2.2) + 0.0722 * pow(Float(q[2]) / 255, 2.2)
+                sum += log2(max(l, 1e-4) / 0.184)
+            }
+        }
+        let n = Float(w * h)
+        return (Float(hi) / n, Float(lo) / n, sum / n)
+    }
+}
