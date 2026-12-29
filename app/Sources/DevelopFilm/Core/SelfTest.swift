@@ -437,6 +437,8 @@ enum SelfTest {
                 check(n == 3000 && note?.contains("已自动恢复") == true, "中间页损坏: 恢复到完好的备份, \(n) 张")
             }
 
+            try await PickSelfTest.run(in: dir) { check($0, $1) }
+
             // 找回照片
             func lost(_ id: Int64, _ path: String, mtime: Double = 100, taken: Double = 100) -> Catalog.Located {
                 Catalog.Located(id: id, path: path, name: "A.ARW", size: 9, mtime: mtime, taken: taken)

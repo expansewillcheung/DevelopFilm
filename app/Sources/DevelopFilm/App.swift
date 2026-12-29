@@ -6,7 +6,8 @@ enum Main {
     @MainActor static func main() {
         if CommandLine.arguments.contains("--self-test") {
             Task.detached { exit(await SelfTest.run()) }
-            dispatchMain()
+            // 不能用 dispatchMain(): 主队列会离开主线程, 发到 OperationQueue.main 的通知会互相等死
+            while true { CFRunLoopRun() }
         }
         DevelopFilmApp.main()
     }
@@ -153,6 +154,8 @@ struct LibraryCommands: Commands {
             Divider()
             Button("接受全部 AI 建议", systemImage: "sparkles") { store.acceptSuggestions() }
                 .keyboardShortcut("y", modifiers: [.command, .shift])
+            Button("自动选图…", systemImage: "sparkles.rectangle.stack") { store.showPicker = true }
+                .disabled(store.cells.isEmpty || store.sidebar == .people || store.sidebar == nil || store.filter.scope == .trash)
             Button("更正人脸…", systemImage: "person.crop.circle.badge.questionmark") { store.correctFaces() }
                 .disabled(!hasTarget)
             Divider()

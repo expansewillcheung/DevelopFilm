@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Mutex};
 
+mod pick;
+
 type R<T> = rusqlite::Result<T>;
 
 /// 与 include/dfcore.h 的 DFCell 一致。
@@ -142,6 +144,10 @@ pub struct Filter {
     pub kind: String,
     /// 只看含任一问题位的照片
     pub issues: u32,
+    /// AI 建议: 1 选中, -1 淘汰, 0 不限。已手动标记的不算
+    pub suggestion: i8,
+    /// 每组连拍只留最好的一张
+    pub best: bool,
     /// taken / score / name / added
     pub sort: String,
     pub ascending: bool,
@@ -186,6 +192,10 @@ enum Op {
     ResetAnalysis,
     Judge { strictness: f32 },
     AcceptSuggestions { ids: Vec<i64> },
+    /// 自动选图: 只给出结果与理由, 不写库
+    Choose(pick::Request),
+    ApplyPicks(pick::Apply),
+    UndoPicks(pick::Applied),
     Cluster { threshold: f32 },
     People { #[serde(default)] pairs: bool },
     RenamePerson { id: i64, name: String },
@@ -313,6 +323,10 @@ impl Catalog {
             q += " AND (a.issues & ?)<>0";
             args.push((f.issues as i64).into());
         }
+        if f.suggestion != 0 {
+            q += " AND a.flag=0 AND a.suggestion=?";
+            args.push((f.suggestion.signum() as i64).into());
+        }
         if !f.tag.is_empty() {
             q += " AND a.id IN (SELECT asset FROM tags WHERE tag=?)";
             args.push(f.tag.clone().into());
@@ -341,7 +355,19 @@ impl Catalog {
                 bits: b(10, 1)? | b(11, 2)? | b(12, 4)? | b(13, 8)? | b(15, 16)?, version: r.get(14)?,
             })
         })?;
-        rows.collect()
+        let mut cells: Vec<Cell> = rows.collect::<R<_>>()?;
+        if f.best {
+            // 在当前结果里比较: 用户选中的优先, 其次评分。最好的那张不在范围内时, 整组也不会消失
+            let mut top: std::collections::HashMap<i64, Cell> = Default::default();
+            for c in cells.iter().filter(|c| c.group != 0) {
+                let t = top.entry(c.group).or_insert(*c);
+                if c.flag.cmp(&t.flag).then(c.score.total_cmp(&t.score)).then(t.id.cmp(&c.id)).is_gt() {
+                    *t = *c;
+                }
+            }
+            cells.retain(|c| c.group == 0 || top[&c.group].id == c.id);
+        }
+        Ok(cells)
     }
 
     pub fn call(&self, request: &str) -> Result<Value, String> {
@@ -353,6 +379,9 @@ impl Catalog {
         let read_only = matches!(op, Op::Detail { .. } | Op::Edit { .. } | Op::Pending { .. } | Op::People { .. } | Op::Albums { .. } | Op::Check | Op::Unreachable | Op::Tags { .. } | Op::Paths | Op::Twins { .. } | Op::Counts { .. });
         if read_only {
             return read(&self.read.lock().unwrap(), op);
+        }
+        if let Op::Choose(r) = &op {
+            return pick::preview(&self.path, r);
         }
         if let Op::Backup { to } = &op {
             // 用独立连接, 备份期间不挡住界面查询与写入
@@ -516,6 +545,8 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             exec(&format!("UPDATE assets AS a SET flag=(SELECT r.flag FROM assets r WHERE r.stem=a.stem AND r.raw=1 AND r.trashed=a.trashed) WHERE a.flag=0 AND {HIDDEN_TWIN} AND a.stem IN (SELECT stem FROM assets WHERE id {IN_IDS})"), &[&ids_json(&ids)])?;
             json!(n)
         }
+        Op::ApplyPicks(a) => json!(pick::apply(c, a)?),
+        Op::UndoPicks(a) => { pick::undo(c, a)?; json!(null) }
         Op::Cluster { threshold } => {
             let rows: Vec<(i64, Vec<f32>, f32, Option<i64>, bool, bool)> = c
                 .prepare_cached("SELECT f.id,f.v,f.quality,f.person,p.name IS NOT NULL OR p.pinned IS 1,f.fixed FROM faces f LEFT JOIN people p ON p.id=f.person WHERE f.v IS NOT NULL AND NOT (f.fixed=1 AND f.person IS NULL)")?
@@ -632,9 +663,9 @@ fn write(c: &Connection, op: Op) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Tmp(Catalog, std::path::PathBuf);
+    pub(super) struct Tmp(pub(super) Catalog, std::path::PathBuf);
     impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.1); } }
-    fn open(tag: &str) -> Tmp {
+    pub(super) fn open(tag: &str) -> Tmp {
         // cargo test 默认并行; 目录必须每次调用都唯一, 否则 Drop 会删掉另一个测试正在用的库
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -647,8 +678,8 @@ mod tests {
         let items: Vec<_> = (0..n).map(|i| json!({"path":format!("/p/{i}.ARW"),"name":format!("IMG_{i}.ARW"),"taken":i as f64,"raw":i%2==0,"camera":"ILCE-7M4"})).collect();
         c.call(&json!({"op":"import","items":items}).to_string()).unwrap();
     }
-    fn ids(c: &Catalog, f: Filter) -> Vec<i64> { c.query(&f).unwrap().iter().map(|c| c.id).collect() }
-    fn f(scope: &str) -> Filter { Filter { scope: scope.into(), ..Default::default() } }
+    pub(super) fn ids(c: &Catalog, f: Filter) -> Vec<i64> { c.query(&f).unwrap().iter().map(|c| c.id).collect() }
+    pub(super) fn f(scope: &str) -> Filter { Filter { scope: scope.into(), ..Default::default() } }
 
     #[test]
     fn import_mark_query() {

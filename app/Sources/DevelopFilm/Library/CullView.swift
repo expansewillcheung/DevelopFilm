@@ -333,6 +333,8 @@ struct SuggestionPanel: View {
             Button("接受全部建议", systemImage: "sparkles") { store.acceptSuggestions() }
                 .buttonStyle(.borderedProminent)
                 .disabled(picks + rejects == 0)
+            Button("自动选出最好的若干张…", systemImage: "sparkles.rectangle.stack") { store.showPicker = true }
+                .disabled(store.cells.isEmpty)
             Text("已手动标记的照片不会被改动, 接受后可用 ⌘Z 撤销。")
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("标记后自动前往下一张", isOn: $store.autoAdvance)

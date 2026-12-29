@@ -43,7 +43,7 @@ pub struct Metrics {
 }
 
 /// 合照里只关心足够大的脸, 背景路人闭眼不应毁掉一张好片。
-fn main_faces(faces: &[FaceInfo]) -> impl Iterator<Item = &FaceInfo> {
+pub(crate) fn main_faces(faces: &[FaceInfo]) -> impl Iterator<Item = &FaceInfo> {
     let max = faces.iter().map(|f| f.rect[2] * f.rect[3]).fold(0.0, f32::max);
     faces.iter().filter(move |f| f.rect[2] * f.rect[3] >= max * 0.3)
 }
@@ -102,7 +102,7 @@ pub fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     both / (a[2] * a[3] + b[2] * b[3] - both).max(1e-9)
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }

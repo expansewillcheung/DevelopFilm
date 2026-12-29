@@ -54,6 +54,7 @@ final class LibraryStore {
 
     var showImport = false
     var showExport = false
+    var showPicker = false
     var pendingImport: [URL] = []
     var errorMessage: String? { didSet { if errorMessage == nil { errorTitle = Self.failed } } }
     private(set) var errorTitle = LibraryStore.failed
@@ -341,6 +342,31 @@ final class LibraryStore {
         write { try await Catalog.shared.acceptSuggestions(ids) }
     }
 
+    /// 应用自动选图。标记与相簿合为一步撤销
+    func applyPicks(_ plan: PickPlan) async throws {
+        let done = try await Catalog.shared.applyPicks(plan)
+        undoPicksStep(plan, Task { done })
+    }
+    /// 撤销与重做都等前一步写完, 连按也不会乱序
+    private func undoPicksStep(_ plan: PickPlan, _ applied: Task<AppliedPicks?, Never>) {
+        undoStep("自动选图") { store in
+            let back = Task { () -> Bool in
+                guard let a = await applied.value else { return true }
+                while store.pendingWrites > 0 { try? await Task.sleep(for: .milliseconds(10)) }
+                do { try await Catalog.shared.undoPicks(a) } catch { store.present(error); return false }
+                // 正看着的相簿随撤销消失时回到图库
+                if case .scope(.album(let id)) = store.sidebar, id == a.album, let all = try? await Catalog.shared.albums(), !all.contains(where: { $0.id == id }) { store.sidebar = .scope(.all) }
+                return true
+            }
+            store.undoStep("自动选图") { store in
+                store.undoPicksStep(plan, Task {
+                    guard await back.value else { return nil }
+                    do { return try await Catalog.shared.applyPicks(plan) } catch { store.present(error); return nil }
+                })
+            }
+        }
+    }
+
     /// 连拍中保留焦点这张, 其余淘汰
     func keepOnlyFocused() {
         let g = focusedGroup
@@ -531,7 +557,7 @@ final class LibraryStore {
 
     /// 返回 true 表示已处理。编辑状态与文字输入时不拦截。
     func handleKey(_ e: NSEvent) -> Bool {
-        guard !isEditing, !showImport, !showExport, errorMessage == nil,
+        guard !isEditing, !showImport, !showExport, !showPicker, errorMessage == nil,
               let window = e.window, !(window is NSPanel), window.sheetParent == nil, window.attachedSheet == nil,
               window.identifier?.rawValue.contains("Settings") != true, window.identifier?.rawValue.contains("shortcuts") != true,
               !(window.firstResponder is NSText),

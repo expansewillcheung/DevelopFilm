@@ -94,13 +94,17 @@ struct AssetFilter: Encodable, Hashable, Sendable {
     var tag = ""
     var kind = Kind.any
     var issues: Issues = []
+    /// 只看 AI 建议选中 / 淘汰、且尚未手动标记的
+    var suggestion = Flag.none
+    /// 每组连拍只看最好的一张
+    var bestOfBurst = false
     var sort = Sort.taken
     var ascending = false
     /// RAW 与同名 JPEG/HEIF 合并成一张
     var pairs = AssetFilter.mergesPairs
     static var mergesPairs: Bool { UserDefaults.standard.object(forKey: "mergePairs") as? Bool ?? true }
 
-    private enum Keys: String, CodingKey { case scope, id, text, tag_words, min_rating, tag, kind, issues, sort, ascending, pairs }
+    private enum Keys: String, CodingKey { case scope, id, text, tag_words, min_rating, tag, kind, issues, suggestion, best, sort, ascending, pairs }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
         let (name, id) = scope.parts
@@ -112,6 +116,8 @@ struct AssetFilter: Encodable, Hashable, Sendable {
         try c.encode(tag, forKey: .tag)
         try c.encode(kind, forKey: .kind)
         try c.encode(issues.rawValue, forKey: .issues)
+        try c.encode(suggestion.rawValue, forKey: .suggestion)
+        try c.encode(bestOfBurst, forKey: .best)
         try c.encode(sort, forKey: .sort)
         try c.encode(ascending, forKey: .ascending)
         try c.encode(pairs, forKey: .pairs)
@@ -368,6 +374,20 @@ final class Catalog: @unchecked Sendable {
 
     func judge(strictness: Float) async throws { try await run(["op": "judge", "strictness": Double(strictness)]) }
     func acceptSuggestions(_ ids: [Int64]) async throws { try await run(["op": "accept_suggestions", "ids": ids]) }
+    /// 自动选图: 只计算, 不写库
+    func choosePicks(from ids: [Int64], _ o: PickOptions) async throws -> PickPreview {
+        var r: [String: Any] = ["op": "choose", "ids": ids, "percent": o.percent, "per_burst": o.perBurst, "people": o.people, "flawed": o.flawed]
+        if let n = o.count { r["count"] = max(0, n) }
+        return try await call(r)
+    }
+    func applyPicks(_ p: PickPlan) async throws -> AppliedPicks {
+        let done: AppliedPicks = try await call(["op": "apply_picks", "picks": p.picks, "rejects": p.rejects, "flag": p.flag, "album": p.album as Any? ?? NSNull()])
+        notify()
+        return done
+    }
+    func undoPicks(_ a: AppliedPicks) async throws {
+        try await run(["op": "undo_picks", "picked": a.picked, "rejected": a.rejected, "album": a.album as Any? ?? NSNull(), "added": a.added])
+    }
     func recluster() async throws { try await run(["op": "cluster", "threshold": Double(FaceEmbedder.shared.clusterThreshold)]) }
     func resetAnalysis() async throws { try await run(["op": "reset_analysis"]) }
     func backup(to url: URL) async throws { try await run(["op": "backup", "to": url.path(percentEncoded: false)], quiet: true) }
