@@ -162,6 +162,10 @@ enum SelfTest {
 
         func fields(_ s: RenderSource) async throws {
             print("\n编辑字段")
+            var broken = Edit.neutral
+            (broken.exposure, broken.contrast) = (.nan, 20)
+            let saved = Edit(json: broken.json)
+            check(saved.exposure == 0 && saved.contrast == 20, "混进 NaN 只损失该字段")
             let base = try await render(s, .neutral)
             check(base.allSatisfy { v in (0..<4).allSatisfy { v[$0].isFinite } }, "输出无 NaN/Inf")
             typealias P = Edit.CurvePoint

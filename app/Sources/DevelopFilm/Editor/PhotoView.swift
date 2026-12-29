@@ -25,7 +25,7 @@ struct PhotoView: View {
         .onChange(of: assetID, initial: true) { switchSession() }
         .onChange(of: store.isEditing) { _, on in session?.isEditing = on }
         .onDisappear { session?.close() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in session?.flushBlocking() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in EditSession.flushBlocking() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             session?.setComparing(false) // 切走时收不到按键松开事件
             session?.flush()
