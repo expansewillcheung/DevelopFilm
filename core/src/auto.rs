@@ -249,7 +249,8 @@ fn beauty(im: &Image, faces: &[[f32; 4]]) -> Option<Beauty> {
         return Some(Beauty { smooth: 15.0, even: 15.0, eye_bright: 10.0, ..Default::default() });
     }
     // 中频起伏 = 局部均值相对邻域的对数偏差, 与中性灰磨皮处理的频段一致
-    let r = (w / 12).max(1);
+    // 脸被画面边缘切掉时取样区可能很扁, 步长不能超过高度的一半
+    let r = (w / 12).min((h - 1) / 2).max(1);
     let at = |x: usize, y: usize| (lum(&im.px[((y0 + y) * im.w + x0 + x) * 4..]).max(1e-4)).log2();
     let block = |cx: usize, cy: usize, r: usize| {
         let (mut s, mut n) = (0.0, 0.0);
@@ -400,6 +401,14 @@ mod tests {
         let flat = run(&img(|_, _| [0.3, 0.2, 0.15]), &c).beauty.unwrap();
         let rough = run(&img(|x, y| { let k = if (x / 4 + y / 4) % 2 == 0 { 1.15 } else { 0.87 }; [0.3 * k, 0.2 * k, 0.15 * k] }), &c).beauty.unwrap();
         assert!(rough.smooth > flat.smooth + 10.0, "{flat:?} {rough:?}");
+    }
+    #[test]
+    fn face_cut_by_edge_terminates() {
+        // 脸框下缘出画, 取样区又宽又矮: 过去这里会下溢, 发布版等同死循环
+        let (w, h) = (512, 340);
+        let px = vec![0.3f32; w * h * 4];
+        let c = Context { faces: vec![[0.2, 0.92, 0.6, 0.18]], ..Default::default() };
+        assert!(analyze(&Image { px: &px, w, h }, &c).unwrap().beauty.is_some());
     }
     #[test]
     fn degenerate_input() {

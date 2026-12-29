@@ -227,7 +227,7 @@ final class RawDecoder: @unchecked Sendable {
     }
 
     private static func denoise(_ im: CIImage, _ amount: Float) -> CIImage {
-        im.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": amount / 100 * 0.06, "inputSharpness": 0.3]).cropped(to: im.extent)
+        im.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": amount / 100 * 0.06, "inputSharpness": 0]).cropped(to: im.extent)
     }
 
     /// 只模糊色度, 亮度细节原样保留: 结果 = 模糊图 - 模糊图亮度 + 原图亮度。

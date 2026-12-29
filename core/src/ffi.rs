@@ -1,5 +1,5 @@
 //! C ABI。所有入口都捕获 panic: 核心出错时返回空值, 不会带崩界面进程。
-use crate::{auto, cache, catalog::{Catalog, Cell, Filter}, data::FilmData, film::{FilmParams, FilmTables}, lut};
+use crate::{auto, cache, catalog::{self, Catalog, Cell, Filter}, data::FilmData, film::{FilmParams, FilmTables}, lut};
 use serde_json::{Value, json};
 use std::{ffi::{CStr, CString, OsStr, c_char}, os::unix::ffi::OsStrExt, panic::{AssertUnwindSafe, catch_unwind}, path::Path, ptr};
 
@@ -28,7 +28,7 @@ pub unsafe extern "C" fn df_string_free(p: *mut c_char) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn df_catalog_open(p: *const c_char, error: *mut *mut c_char) -> *mut Catalog {
     guard(ptr::null_mut(), || {
-        let r = unsafe { path(p) }.ok_or("路径无效".to_string()).and_then(|p| Catalog::open(p).map_err(|e| e.to_string()));
+        let r = unsafe { path(p) }.ok_or("路径无效".to_string()).and_then(|p| Catalog::open(p).map_err(|e| catalog::explain(&e)));
         match r {
             Ok(c) => Box::into_raw(Box::new(c)),
             Err(e) => {
@@ -37,6 +37,11 @@ pub unsafe extern "C" fn df_catalog_open(p: *const c_char, error: *mut *mut c_ch
             }
         }
     })
+}
+/// 从损坏的图库抢救出还能读的记录, 写到新文件 to
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn df_catalog_salvage(from: *const c_char, to: *const c_char) -> *mut c_char {
+    guard(ptr::null_mut(), || unsafe { reply(path(from).zip(path(to)).ok_or("路径无效".to_string()).and_then(|(a, b)| catalog::salvage(a, b).map_err(|e| catalog::explain(&e)))) })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn df_catalog_close(c: *mut Catalog) {

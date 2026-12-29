@@ -14,7 +14,8 @@ pub struct Cube {
 pub fn parse_cube(text: &str) -> Result<Cube, String> {
     let (mut n3, mut n1, mut data) = (0usize, 0usize, Vec::<[f32; 3]>::new());
     let (mut lo, mut hi) = ([0f32; 3], [1f32; 3]);
-    for (no, line) in text.lines().enumerate() {
+    // 有些软件导出的 .cube 带 UTF-8 BOM
+    for (no, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.split('#').next().unwrap().trim();
         let mut w = line.split_whitespace();
         let Some(k) = w.next() else { continue };
@@ -104,6 +105,10 @@ pub fn curve(points: &[(f32, f32)], out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bom() {
+        assert!(parse_cube("\u{feff}LUT_1D_SIZE 2\n0 0 0\n1 1 1").is_ok());
+    }
     #[test]
     fn cube() {
         let t = "TITLE \"x\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";

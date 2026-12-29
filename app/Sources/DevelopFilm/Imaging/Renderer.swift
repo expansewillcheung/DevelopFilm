@@ -249,8 +249,13 @@ final class Renderer: @unchecked Sendable {
     }
 
     func sharpness(of image: CGImage, regions: [CGRect]) async -> [Float] {
+        await focus(of: image, regions: regions)?.map { $0 ?? 0 } ?? regions.map { _ in 0 }
+    }
+
+    /// 各区域的清晰度; 区域里边缘太少、量不出来时为 nil。整个计算失败时返回 nil
+    func focus(of image: CGImage, regions: [CGRect]) async -> [Float?]? {
         let w = image.width, h = image.height
-        guard !regions.isEmpty, w > 2, h > 2, w <= 16384, h <= 16384 else { return regions.map { _ in 0 } }
+        guard !regions.isEmpty, w > 2, h > 2, w <= 16384, h <= 16384 else { return nil }
         var gray = [UInt8](repeating: 0, count: w * h)
         let drawn = gray.withUnsafeMutableBytes { raw -> Bool in
             guard let space = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2),
@@ -263,7 +268,7 @@ final class Renderer: @unchecked Sendable {
             DFRegion(region: SIMD4(Float(r.minX) * Float(w), Float(r.minY) * Float(h), Float(r.maxX) * Float(w), Float(r.maxY) * Float(h)))
         }
         guard drawn, let texture = try? device.workTexture(w, h, .r8Unorm, storage: .shared),
-              let out = device.makeBuffer(length: boxes.count * 12, options: .storageModeShared) else { return regions.map { _ in 0 } }
+              let out = device.makeBuffer(length: boxes.count * 12, options: .storageModeShared) else { return nil }
         texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: gray, bytesPerRow: w)
         memset(out.contents(), 0, out.length)
         do {
@@ -276,13 +281,13 @@ final class Renderer: @unchecked Sendable {
             }
         } catch {
             Self.log.error("清晰度计算失败: \(error.localizedDescription)")
-            return regions.map { _ in 0 }
+            return nil
         }
         let v = UnsafeBufferPointer(start: out.contents().assumingMemoryBound(to: UInt32.self), count: boxes.count * 3)
-        return boxes.indices.map { i in
+        return boxes.indices.map { i -> Float? in
             let area = regions[i].width * regions[i].height * CGFloat(w * h)
-            // 几乎没有边缘: 要么失焦严重, 要么是纯色, 都不能算清晰
-            guard Double(v[i * 3 + 2]) > max(12, Double(area) * 0.0005), v[i * 3] > 0 else { return 0 }
+            // 几乎没有边缘: 要么失焦严重, 要么是纯色, 单看这一尺度分不出来
+            guard Double(v[i * 3 + 2]) > max(12, Double(area) * 0.0005), v[i * 3] > 0 else { return nil }
             // 高斯边缘的 拉普拉斯²/梯度² ≈ 1/σ²: σ=4 像素 → 0, σ≈0.8 → 1
             let ratio = Float(v[i * 3 + 1]) / Float(v[i * 3])
             return min(max((log2(max(ratio, 1e-4)) + 4) / 4.6, 0), 1)
@@ -712,7 +717,11 @@ final class Renderer: @unchecked Sendable {
         try FileManager.default.createDirectory(at: lutDirectory, withIntermediateDirectories: true)
         let name = url.deletingPathExtension().lastPathComponent
         try data.write(to: lutDirectory.appending(path: name + ".cube"), options: .atomic)
-        shared.encodeQueue.async { shared.luts[name] = nil }
+        shared.encodeQueue.async {
+            shared.luts[name] = nil
+            // 同名重新导入时, 正打开的照片要换上新的
+            Task { @MainActor in EditSession.current?.lutChanged(name) }
+        }
         return name
     }
 

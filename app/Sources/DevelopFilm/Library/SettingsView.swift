@@ -61,7 +61,8 @@ private struct AISettings: View {
                             }
                         }
                     } message: { Text("手动标记、评分、编辑与人物姓名不受影响。照片较多时需要一段时间。") }
-                Button("重新分组人物") { store.perform { try await Catalog.shared.recluster() } }
+                Button("重新分组人物") { store.change { try await Catalog.shared.recluster() } }
+                FaceModelNotice()
             }
             Text("所有分析都在这台 Mac 上完成, 照片不会上传。").font(.callout).foregroundStyle(.secondary)
         }
@@ -116,7 +117,7 @@ private struct StorageSettings: View {
                 }
                 .fixedSize()
                 .disabled(backups.isEmpty)
-                Text("每天自动备份一次, 保留最近 \(LibraryBackup.keep) 份。备份包含编辑、评分、人物与相簿, 不含照片原文件。").font(.callout).foregroundStyle(.secondary)
+                Text("每天自动备份一次, 保留最近 4 天与最近 4 周的备份。备份包含编辑、评分、人物与相簿, 不含照片原文件。").font(.callout).foregroundStyle(.secondary)
                 Button("在访达中显示图库文件夹") { NSWorkspace.shared.activateFileViewerSelecting([Catalog.supportDirectory]) }
             }
             if let busy { HStack { ProgressView().controlSize(.small); Text(busy) } }

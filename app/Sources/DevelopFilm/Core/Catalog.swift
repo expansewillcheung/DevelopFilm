@@ -94,23 +94,30 @@ struct AssetFilter: Encodable, Hashable, Sendable {
     var tag = ""
     var kind = Kind.any
     var issues: Issues = []
+    /// 只看 AI 建议选中 / 淘汰、且尚未手动标记的
+    var suggestion = Flag.none
+    /// 每组连拍只看最好的一张
+    var bestOfBurst = false
     var sort = Sort.taken
     var ascending = false
     /// RAW 与同名 JPEG/HEIF 合并成一张
     var pairs = AssetFilter.mergesPairs
     static var mergesPairs: Bool { UserDefaults.standard.object(forKey: "mergePairs") as? Bool ?? true }
 
-    private enum Keys: String, CodingKey { case scope, id, text, min_rating, tag, kind, issues, sort, ascending, pairs }
+    private enum Keys: String, CodingKey { case scope, id, text, tag_words, min_rating, tag, kind, issues, suggestion, best, sort, ascending, pairs }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
         let (name, id) = scope.parts
         try c.encode(name, forKey: .scope)
         try c.encode(id, forKey: .id)
         try c.encode(text, forKey: .text)
+        try c.encode(TagNames.matches(in: text), forKey: .tag_words)
         try c.encode(minRating, forKey: .min_rating)
         try c.encode(tag, forKey: .tag)
         try c.encode(kind, forKey: .kind)
         try c.encode(issues.rawValue, forKey: .issues)
+        try c.encode(suggestion.rawValue, forKey: .suggestion)
+        try c.encode(bestOfBurst, forKey: .best)
         try c.encode(sort, forKey: .sort)
         try c.encode(ascending, forKey: .ascending)
         try c.encode(pairs, forKey: .pairs)
@@ -252,6 +259,9 @@ final class Catalog: @unchecked Sendable {
         return u
     }()
 
+    /// 复制导入的目的地。独立图库也用自己的文件夹, 不碰用户的「图片」
+    static let photosDirectory = home?.appending(path: "Pictures/DevelopFilm", directoryHint: .isDirectory) ?? URL.picturesDirectory.appending(path: "DevelopFilm", directoryHint: .isDirectory)
+
     static let cacheDirectory: URL = {
         let u = home?.appending(path: "Cache", directoryHint: .isDirectory) ?? URL.cachesDirectory.appending(path: "DevelopFilm/Media", directoryHint: .isDirectory)
         if !df_cache_prepare(u.path(percentEncoded: false)) { NSLog("缓存目录不可用: %@", u.path) }
@@ -308,7 +318,10 @@ final class Catalog: @unchecked Sendable {
         return try await onQueue { [self] in
             var n: Int64 = -1
             let p = df_catalog_query(handle, json, &n)
-            guard n >= 0 else { throw CatalogError(message: "图库查询失败") }
+            guard n >= 0 else {
+                // 使用途中损坏: 说清楚重新打开就会恢复
+                throw CatalogError(message: (try? damage()) == nil ? "图库查询失败" : "图库数据库文件损坏, 请退出并重新打开 DevelopFilm, 会自动检查并恢复")
+            }
             defer { df_cells_free(p, n) }
             return UnsafeBufferPointer(start: p, count: Int(n)).map(AssetCell.init)
         }
@@ -350,24 +363,49 @@ final class Catalog: @unchecked Sendable {
     func renameAlbum(_ id: Int64, to name: String) async throws { try await run(["op": "rename_album", "id": id, "name": name]) }
     func deleteAlbum(_ id: Int64) async throws { try await run(["op": "delete_album", "id": id]) }
     func add(_ ids: [Int64], toAlbum id: Int64) async throws { try await run(["op": "add_to_album", "id": id, "ids": ids]) }
-    func remove(_ ids: [Int64], fromAlbum id: Int64) async throws { try await run(["op": "remove_from_album", "id": id, "ids": ids]) }
-    func renamePerson(_ id: Int64, to name: String) async throws { try await run(["op": "rename_person", "id": id, "name": name]) }
-    func mergePerson(_ from: Int64, into: Int64) async throws { try await run(["op": "merge_people", "from": from, "into": into]) }
+    func remove(_ ids: [Int64], fromAlbum id: Int64) async throws { try await run(["op": "remove_from_album", "id": id, "ids": ids, "pairs": AssetFilter.mergesPairs]) }
+
+    /// 以下人物操作都返回操作前的状态, 原样交给 restorePeople 即撤销; 后者同样返回状态, 供重做
+    private func people(_ request: [String: Any]) async throws -> String {
+        let state: String = try await call(request)
+        notify()
+        return state
+    }
+    /// 已有同名人物时合并到那个人
+    @discardableResult func renamePerson(_ id: Int64, to name: String) async throws -> String { try await people(["op": "rename_person", "id": id, "name": name]) }
+    @discardableResult func mergePerson(_ from: Int64, into: Int64) async throws -> String { try await people(["op": "merge_people", "from": from, "into": into]) }
+    @discardableResult func restorePeople(_ state: String) async throws -> String { try await people(["op": "restore_people", "state": state]) }
 
     /// 指定这些脸是谁; person 与 name 都为空 = 不属于任何人物。之后自动分组不会再改动它们
-    func assignFaces(_ faces: [Int64], person: Int64? = nil, name: String? = nil) async throws {
-        try await run(["op": "assign_faces", "faces": faces, "person": person as Any? ?? NSNull(), "name": name as Any? ?? NSNull()])
-    }
-    /// 返回移出的脸, 供撤销
-    func removeFaces(of person: Int64, in ids: [Int64]) async throws -> [Int64] {
-        let faces: [Int64] = try await call(["op": "remove_from_person", "id": person, "ids": ids])
+    @discardableResult func assignFaces(_ faces: [Int64], person: Int64? = nil, name: String? = nil) async throws -> String {
+        struct Assigned: Decodable { let before: String }
+        let r: Assigned = try await call(["op": "assign_faces", "faces": faces, "person": person as Any? ?? NSNull(), "name": name as Any? ?? NSNull()])
         notify()
-        return faces
+        return r.before
     }
+    @discardableResult func removeFaces(of person: Int64, in ids: [Int64]) async throws -> String {
+        try await people(["op": "remove_from_person", "id": person, "ids": ids, "pairs": AssetFilter.mergesPairs])
+    }
+    /// 有多少张照片的脸不是用这个模型分析的
+    func staleFaces(model: Int64) async throws -> Int { try await call(["op": "stale_faces", "model": model]) }
 
     func judge(strictness: Float) async throws { try await run(["op": "judge", "strictness": Double(strictness)]) }
     func acceptSuggestions(_ ids: [Int64]) async throws { try await run(["op": "accept_suggestions", "ids": ids]) }
-    func recluster() async throws { try await run(["op": "cluster", "threshold": Double(FaceEmbedder.shared.clusterThreshold)]) }
+    /// 自动选图: 只计算, 不写库
+    func choosePicks(from ids: [Int64], _ o: PickOptions) async throws -> PickPreview {
+        var r: [String: Any] = ["op": "choose", "ids": ids, "percent": o.percent, "per_burst": o.perBurst, "people": o.people, "flawed": o.flawed]
+        if let n = o.count { r["count"] = max(0, n) }
+        return try await call(r)
+    }
+    func applyPicks(_ p: PickPlan) async throws -> AppliedPicks {
+        let done: AppliedPicks = try await call(["op": "apply_picks", "picks": p.picks, "rejects": p.rejects, "flag": p.flag, "album": p.album as Any? ?? NSNull()])
+        notify()
+        return done
+    }
+    func undoPicks(_ a: AppliedPicks) async throws {
+        try await run(["op": "undo_picks", "picked": a.picked, "rejected": a.rejected, "album": a.album as Any? ?? NSNull(), "added": a.added])
+    }
+    func recluster() async throws { try await run(["op": "cluster", "threshold": Double(FaceEmbedder.shared.clusterThreshold), "model": FaceEmbedder.shared.modelID]) }
     func resetAnalysis() async throws { try await run(["op": "reset_analysis"]) }
     func backup(to url: URL) async throws { try await run(["op": "backup", "to": url.path(percentEncoded: false)], quiet: true) }
 
@@ -477,13 +515,32 @@ final class Catalog: @unchecked Sendable {
         return ids.isEmpty ? 0 : try await call(["op": "requeue", "ids": ids])
     }
 
-    /// 检查数据库文件是否完好, 只在打开图库时调用。返回问题描述
-    func damage() -> String? {
-        guard let p = df_catalog_call(handle, #"{"op":"check"}"#) else { return nil }
+    /// 检查数据库文件是否完好。返回损坏描述; 磁盘忙等原因没查成时抛出错误, 不算损坏也不算完好
+    func damage() throws -> String? {
+        let r: Reply<String> = try Self.decode(df_catalog_call(handle, #"{"op":"check"}"#))
+        if let e = r.error, !LibraryBackup.isDamage(e) { throw CatalogError(message: e) }
+        return r.ok ?? r.error
+    }
+    /// 一张照片都没有 (废纸篓里也没有)。只在打开图库时调用
+    func isEmpty() throws -> Bool {
+        let r: Reply<LibraryCounts> = try Self.decode(df_catalog_call(handle, #"{"op":"counts"}"#))
+        guard let n = r.ok else { throw CatalogError(message: r.error ?? "图库内部错误") }
+        return n.all + n.trash == 0
+    }
+
+    /// 与 core/src/catalog.rs 的 salvage 一致
+    struct Salvaged: Decodable { let assets: Int; let bare: Int; let edits: Int; let people: Int; let albums: Int }
+    /// 把损坏图库里还能读的内容写成新图库 to, 不改动 from
+    static func salvage(_ from: URL, to: URL) throws -> Salvaged {
+        let r: Reply<Salvaged> = try decode(df_catalog_salvage(from.path(percentEncoded: false), to.path(percentEncoded: false)))
+        guard let v = r.ok else { throw CatalogError(message: r.error ?? "图库内部错误") }
+        return v
+    }
+
+    private static func decode<T: Decodable>(_ p: UnsafeMutablePointer<CChar>?) throws -> T {
+        guard let p else { throw CatalogError(message: "图库内部错误") }
         defer { df_string_free(p) }
-        guard let r = try? JSONDecoder().decode(Reply<String>.self, from: Data(bytes: p, count: strlen(p))) else { return nil }
-        // 磁盘忙等其他错误不算损坏
-        return r.ok ?? r.error.flatMap { LibraryBackup.isDamage($0) ? $0 : nil }
+        return try JSONDecoder().decode(T.self, from: Data(bytes: p, count: strlen(p)))
     }
 
     // MARK: 管道

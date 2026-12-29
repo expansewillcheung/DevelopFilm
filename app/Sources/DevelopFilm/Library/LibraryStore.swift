@@ -54,6 +54,7 @@ final class LibraryStore {
 
     var showImport = false
     var showExport = false
+    var showPicker = false
     var pendingImport: [URL] = []
     var errorMessage: String? { didSet { if errorMessage == nil { errorTitle = Self.failed } } }
     private(set) var errorTitle = LibraryStore.failed
@@ -302,7 +303,7 @@ final class LibraryStore {
     /// 已乐观更新过的写入
     private func write(_ work: @escaping @MainActor () async throws -> Void) {
         (pendingWrites, writeGeneration) = (pendingWrites + 1, writeGeneration + 1)
-        perform {
+        change {
             defer { self.pendingWrites -= 1; self.writeGeneration += 1 }
             try await work()
         }
@@ -321,13 +322,13 @@ final class LibraryStore {
 
     private func setTrashed(_ ids: [Int64], _ value: Bool) {
         undoStep(value ? "移到废纸篓" : "恢复") { $0.setTrashed(ids, !value) }
-        perform { try await Catalog.shared.mark(ids, trashed: value) }
+        change { try await Catalog.shared.mark(ids, trashed: value) }
     }
 
     func deletePermanently(_ ids: [Int64], moveFiles: Bool) {
         selection.subtract(ids)
         undoManager.removeAllActions(withTarget: self) // 记录已删除, 之前的标记无从撤销
-        perform { try await Catalog.shared.remove(ids, moveFilesToTrash: moveFiles) }
+        change { try await Catalog.shared.remove(ids, moveFilesToTrash: moveFiles) }
     }
 
     /// 接受 AI 建议: 只作用于尚未人工标记的照片。
@@ -339,6 +340,38 @@ final class LibraryStore {
         let ids = hit.map(\.id)
         updateLocally(ids) { $0.flag = $0.suggestion }
         write { try await Catalog.shared.acceptSuggestions(ids) }
+    }
+
+    /// 应用自动选图。标记与相簿合为一步撤销。与其他修改一起排队
+    func applyPicks(_ plan: PickPlan) async throws {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            change {
+                do {
+                    let applied = Later(try await Catalog.shared.applyPicks(plan))
+                    self.undoStep("自动选图") { $0.undoPicks(plan, applied) }
+                    done.resume()
+                } catch { done.resume(throwing: error) } // 由选图面板显示
+            }
+        }
+    }
+    private func undoPicks(_ plan: PickPlan, _ applied: Later<AppliedPicks>) {
+        undoStep("自动选图") { $0.redoPicks(plan, applied) }
+        change {
+            guard let a = applied.value else { return }
+            try await Catalog.shared.undoPicks(a)
+            applied.value = nil
+            // 正看着的相簿随撤销消失时回到图库
+            if case .scope(.album(let id)) = self.sidebar, id == a.album, let all = try? await Catalog.shared.albums(), !all.contains(where: { $0.id == id }) { self.sidebar = .scope(.all) }
+        }
+    }
+    private func redoPicks(_ plan: PickPlan, _ applied: Later<AppliedPicks>) {
+        undoStep("自动选图") { $0.undoPicks(plan, applied) }
+        change { if applied.value == nil { applied.value = try await Catalog.shared.applyPicks(plan) } } // 上一步撤销失败时标记还在, 不重复应用
+    }
+    /// 撤销闭包必须同步登记下一步, 而它要用的状态稍后才有。读写都排在 change 的队列里, 用到时一定已经填好
+    private final class Later<T> {
+        var value: T?
+        init(_ v: T? = nil) { value = v }
     }
 
     /// 连拍中保留焦点这张, 其余淘汰
@@ -362,19 +395,19 @@ final class LibraryStore {
     // MARK: 相簿与人物
 
     func createAlbum(_ name: String, with ids: [Int64] = []) {
-        perform {
+        change {
             let id = try await Catalog.shared.createAlbum(name)
             if !ids.isEmpty { try await Catalog.shared.add(ids, toAlbum: id) }
         }
     }
     func add(_ ids: [Int64], toAlbum id: Int64) {
         guard !ids.isEmpty else { return }
-        perform { try await Catalog.shared.add(ids, toAlbum: id) }
+        change { try await Catalog.shared.add(ids, toAlbum: id) }
     }
     func removeFromAlbum() {
         guard case .album(let id) = filter.scope else { return }
         let ids = targets
-        perform { try await Catalog.shared.remove(ids, fromAlbum: id) }
+        change { try await Catalog.shared.remove(ids, fromAlbum: id) }
     }
 
     /// 「更正人脸」正在处理的照片
@@ -387,10 +420,20 @@ final class LibraryStore {
         guard case .person(let id) = filter.scope else { return }
         let ids = targets
         guard !ids.isEmpty else { return }
-        perform {
-            let faces = try await Catalog.shared.removeFaces(of: id, in: ids)
-            self.undoStep("移出人物") { $0.perform { try await Catalog.shared.assignFaces(faces, person: id) } }
+        changePeople("移出人物") { try await Catalog.shared.removeFaces(of: id, in: ids) }
+    }
+
+    /// 改动人物归属并登记撤销。work 返回操作前的状态
+    func changePeople(_ name: String, _ work: @escaping @MainActor () async throws -> String) {
+        change {
+            let before = Later(try await work())
+            self.undoStep(name) { $0.restorePeople(name, before) }
         }
+    }
+    private func restorePeople(_ name: String, _ from: Later<String>) {
+        let back = Later<String>()
+        undoStep(name) { $0.restorePeople(name, back) }
+        change { if let s = from.value { back.value = try await Catalog.shared.restorePeople(s) } }
     }
 
     // MARK: 编辑同步与批处理
@@ -398,7 +441,7 @@ final class LibraryStore {
     func copyEdit() {
         if isEditing, let s = EditSession.current { return s.copyEdit() }
         guard let id = focused ?? targets.first else { return }
-        perform { self.copiedEdit = try await Catalog.shared.edit(for: id) }
+        change { self.copiedEdit = try await Catalog.shared.edit(for: id) }
     }
 
     func pasteEdit() {
@@ -435,6 +478,7 @@ final class LibraryStore {
         batch = (0, ids.count, title)
         batchTask = Task {
             var (old, failed) = ([(Int64, Edit)](), 0)
+            await changes?.value
             await EditSession.waitForSaves()
             for (n, id) in ids.enumerated() {
                 if Task.isCancelled { break }
@@ -456,16 +500,20 @@ final class LibraryStore {
     func cancelBatch() { batchTask?.cancel() }
 
     func registerEditUndo(_ name: String, _ edits: [(Int64, Edit)]) {
-        undoStep(name) { $0.restoreEdits(name, edits) }
+        let box = Box(edits)
+        undoStep(name) { $0.restoreEdits(name, box) }
     }
-    private func restoreEdits(_ name: String, _ edits: [(Int64, Edit)]) {
-        // 撤销闭包必须同步登记重做; 当前值异步读出后填进这个盒子
-        final class Box { var edits: [(Int64, Edit)] = [] }
+    /// 撤销闭包必须同步登记重做, 而当前值要异步读出, 所以先交出盒子。取用也排在队列里, 那时一定已经填好
+    private final class Box {
+        var edits: [(Int64, Edit)]
+        init(_ e: [(Int64, Edit)] = []) { edits = e }
+    }
+    private func restoreEdits(_ name: String, _ from: Box) {
         let box = Box()
-        undoStep(name) { $0.restoreEdits(name, box.edits) }
-        perform {
+        undoStep(name) { $0.restoreEdits(name, box) }
+        change {
             await EditSession.waitForSaves()
-            for (id, e) in edits {
+            for (id, e) in from.edits {
                 // 正打开的照片由会话改, 画面立即更新, 也不会被会话里的旧编辑覆盖回来
                 if let s = EditSession.current, s.assetID == id, s.isLoaded {
                     box.edits.append((id, s.edit))
@@ -506,6 +554,19 @@ final class LibraryStore {
         }
     }
 
+    @ObservationIgnored private var changes: Task<Void, Never>?
+    /// 修改图库的操作按发起顺序逐个执行: 否则连按撤销与重做时, 后一步会读到前一步写了一半的结果
+    func change(_ work: @escaping @MainActor () async throws -> Void) {
+        let previous = changes
+        changes = Task {
+            await previous?.value
+            do { try await work() } catch is CancellationError {} catch {
+                present(error)
+                await reload()
+            }
+        }
+    }
+
     func present(_ error: Error) {
         // EditorMessage 是给用户的提示, 不是故障
         errorTitle = error is EditorMessage ? "提示" : Self.failed
@@ -531,7 +592,7 @@ final class LibraryStore {
 
     /// 返回 true 表示已处理。编辑状态与文字输入时不拦截。
     func handleKey(_ e: NSEvent) -> Bool {
-        guard !isEditing, !showImport, !showExport, errorMessage == nil,
+        guard !isEditing, !showImport, !showExport, !showPicker, errorMessage == nil,
               let window = e.window, !(window is NSPanel), window.sheetParent == nil, window.attachedSheet == nil,
               window.identifier?.rawValue.contains("Settings") != true, window.identifier?.rawValue.contains("shortcuts") != true,
               !(window.firstResponder is NSText),
@@ -594,5 +655,14 @@ enum TagNames {
         "bus": "公交车", "truck": "卡车", "aircraft": "航空器", "helicopter": "直升机", "watercraft": "船只", "sailboat": "帆船", "wheel": "车轮", "parade": "游行", "ceremony": "典礼", "graduation": "毕业",
         "bride": "新娘", "groom": "新郎", "bouquet": "花束", "christmas_tree": "圣诞树", "gift": "礼物", "textile": "织物", "material": "材质", "wood_processed": "木制品", "conveyance": "运载工具", "machine": "机械", "consumer_electronics": "电子产品",
     ]
+    /// 搜索词 → 中文名里含有它的标识符。库里只存英文, 译名在查询时才换算, 改译名不必动数据库
+    static func matches(in text: String) -> [String: [String]] {
+        var out: [String: [String]] = [:]
+        for w in text.split(whereSeparator: \.isWhitespace).map(String.init) {
+            let tags = map.filter { $0.value.localizedStandardContains(w) }.keys.sorted()
+            if !tags.isEmpty { out[w] = tags }
+        }
+        return out
+    }
     static func localized(_ tag: String) -> String { map[tag] ?? tag.replacingOccurrences(of: "_", with: " ") }
 }

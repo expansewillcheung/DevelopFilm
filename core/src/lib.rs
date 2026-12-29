@@ -8,3 +8,4 @@ pub mod data;
 pub mod ffi;
 pub mod film;
 pub mod lut;
+pub mod pick;

@@ -5,7 +5,8 @@ import Vision
 
 /// 人像修饰与局部调整所需的几何与蒙版。
 extension RawDecoder {
-    private struct Saved: Codable { var width: Int; var height: Int; var faces: [FaceGeometry] }
+    /// landmarks: 五官点位的来源版本。旧缓存没有这一项, 解码失败即重新计算 (曾存下全部重合在一点的五官)
+    private struct Saved: Codable { var width: Int; var height: Int; var faces: [FaceGeometry]; var landmarks: Int }
     private static let retouchGate = Gate(1)
 
     func prepareRetouch(_ s: RenderSource, id: Int64) async {
@@ -34,7 +35,7 @@ extension RawDecoder {
             s.masks = t
             try? FileManager.default.createDirectory(at: base.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let z = try? (px as NSData).compressed(using: .lzfse) as Data, (try? z.write(to: blob, options: .atomic)) != nil {
-                try? JSONEncoder().encode(Saved(width: max(1, w), height: max(1, h), faces: faces)).write(to: meta, options: .atomic)
+                try? JSONEncoder().encode(Saved(width: max(1, w), height: max(1, h), faces: faces, landmarks: 3)).write(to: meta, options: .atomic)
             }
         }
     }

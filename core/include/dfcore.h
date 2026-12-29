@@ -34,6 +34,7 @@ typedef struct {
 void df_string_free(char *_Nullable s);
 
 DFCatalog *_Nullable df_catalog_open(const char *_Nonnull path, char *_Nullable *_Nullable error);
+char *_Nullable df_catalog_salvage(const char *_Nonnull from, const char *_Nonnull to);
 void df_catalog_close(DFCatalog *_Nullable c);
 char *_Nullable df_catalog_call(const DFCatalog *_Nonnull c, const char *_Nonnull request);
 DFCell *_Nullable df_catalog_query(const DFCatalog *_Nonnull c, const char *_Nonnull filter, int64_t *_Nonnull count);

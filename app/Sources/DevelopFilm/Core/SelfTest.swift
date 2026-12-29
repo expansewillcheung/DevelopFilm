@@ -17,7 +17,11 @@ enum SelfTest {
             try await t.lighting()
             try await t.tiles()
             try await t.sharpness()
+            try await t.scenes()
+            try await t.search()
             try await t.library()
+            try await t.people()
+            try await t.recovery()
             try await t.huge()
             try await t.timings()
         } catch {
@@ -163,6 +167,10 @@ enum SelfTest {
 
         func fields(_ s: RenderSource) async throws {
             print("\n编辑字段")
+            var broken = Edit.neutral
+            (broken.exposure, broken.contrast) = (.nan, 20)
+            let saved = Edit(json: broken.json)
+            check(saved.exposure == 0 && saved.contrast == 20, "混进 NaN 只损失该字段")
             let base = try await render(s, .neutral)
             check(base.allSatisfy { v in (0..<4).allSatisfy { v[$0].isFinite } }, "输出无 NaN/Inf")
             typealias P = Edit.CurvePoint
@@ -361,6 +369,192 @@ enum SelfTest {
             check(a > 0.7 && b < 0.3, String(format: "清晰 %.2f, 模糊 %.2f", a, b))
         }
 
+        /// 从生成的图一路走到建议: 细节太少的不能当成失焦, 真正的糊片仍要查出来
+        func scenes() async throws {
+            print("\n细节太少与失焦")
+            let w = 1600, h = 1067
+            var seed: UInt32 = 11
+            func random() -> Float {
+                seed = seed &* 1_664_525 &+ 1_013_904_223
+                return Float(seed >> 8) / 16_777_216
+            }
+            /// 近似高斯噪声, 标准差以 1/255 计
+            func grain(_ s: Float) -> Float { s == 0 ? 0 : (random() + random() + random() + random() - 2) * 1.732 * s / 255 }
+            func make(noise: Float = 0, _ f: (Float, Float) -> SIMD3<Float>) -> CGImage? {
+                guard let c = ImageSupport.bitmap(w, h, ImageSupport.sRGB), let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let v = f(Float(x) / Float(w), Float(y) / Float(h)) + grain(noise), q = p + y * c.bytesPerRow + x * 4
+                        for k in 0..<3 { q[k] = UInt8(min(max(v[k], 0), 1) * 255 + 0.5) }
+                    }
+                }
+                return c.makeImage()
+            }
+            func blurred(_ i: CGImage?, _ sigma: CGFloat) -> CGImage? {
+                guard let i else { return nil }
+                let c = CIImage(cgImage: i)
+                return r.ciContext.createCGImage(c.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: c.extent), from: c.extent)
+            }
+            func noisy(_ i: CGImage?, _ s: Float) -> CGImage? {
+                guard let i, let c = ImageSupport.bitmap(w, h, ImageSupport.sRGB), let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                c.draw(i, in: CGRect(x: 0, y: 0, width: w, height: h))
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let n = grain(s) * 255, q = p + y * c.bytesPerRow + x * 4
+                        for k in 0..<3 { q[k] = UInt8(min(max(Float(q[k]) + n, 0), 255)) }
+                    }
+                }
+                return c.makeImage()
+            }
+            let blocks = (0..<220).map { _ in (SIMD2(random(), random()), SIMD2(random(), random()) * 0.09 + 0.01, SIMD3(random(), random(), random())) }
+            /// 大小不一的色块; contrast 为相对中灰的反差
+            func texture(_ contrast: Float) -> CGImage? {
+                make { x, y in
+                    let b = blocks.last { abs(x - $0.0.x) < $0.1.x && abs(y - $0.0.y) < $0.1.y }?.2 ?? SIMD3(repeating: 0.5)
+                    return 0.5 + (b - 0.5) * contrast
+                }
+            }
+            func ridge(_ x: Float, _ y: Float, _ base: Float, _ soft: Float) -> Float { 1 / (1 + exp(-(y - base - 0.05 * sin(x * 9 + base * 20)) / soft)) }
+            let sharp = texture(0.9), faint = texture(0.25)
+            enum Want { case unknown, blur, clear, any }
+            let cases: [(String, CGImage?, Want)] = [
+                ("纯色", make { _, _ in SIMD3(0.35, 0.55, 0.85) }, .unknown),
+                ("晴空渐变", make { _, y in SIMD3(0.25, 0.45, 0.8) + y * 0.35 }, .unknown),
+                ("晴空渐变加噪点", make(noise: 2) { _, y in SIMD3(0.25, 0.45, 0.8) + y * 0.35 }, .unknown),
+                ("雾", make(noise: 1.5) { x, y in SIMD3(repeating: 0.78 - 0.06 * ridge(x, y, 0.45, 0.02) - 0.08 * ridge(x, y, 0.7, 0.015)) }, .unknown),
+                ("柔和的云", make { x, y in SIMD3(0.45, 0.6, 0.85) + 0.25 * (0.5 + 0.5 * sin(x * 14 + 3 * sin(y * 7)) * cos(y * 11)) }, .any),
+                ("夜空小月亮", make { x, y in SIMD3(repeating: hypot((x - 0.5) * 1.5, y - 0.4) < 0.008 ? 0.95 : 0.03) }, .any),
+                ("清晰", sharp, .clear),
+                ("清晰但反差低", faint, .clear),
+                ("清晰但反差很低 0.15", texture(0.15), .clear),
+                ("清晰但反差很低 0.10", texture(0.10), .clear),
+                ("清晰但反差很低 0.06", texture(0.06), .clear),
+                ("雾中清晰的山脊", make(noise: 1.5) { x, y in SIMD3(repeating: 0.78 - 0.07 * ridge(x, y, 0.45, 0.0005) - 0.07 * ridge(x, y, 0.7, 0.0005)) }, .clear),
+                ("晴空里失焦的小物", blurred(make { x, y in hypot((x - 0.5) * 1.5, y - 0.4) < 0.02 ? SIMD3(repeating: 0.1) : SIMD3(0.35, 0.55, 0.85) }, 10), .any),
+                ("模糊 σ4", blurred(sharp, 4), .blur),
+                ("模糊 σ10", blurred(sharp, 10), .blur),
+                ("模糊 σ25", blurred(sharp, 25), .blur),
+                ("模糊 σ60", blurred(sharp, 60), .any),
+                ("低反差模糊 σ4", blurred(faint, 4), .blur),
+                ("低反差模糊 σ10", blurred(faint, 10), .any),
+                ("低反差模糊 σ25", blurred(faint, 25), .any),
+                ("模糊 σ10 加噪点 2", noisy(blurred(sharp, 10), 2), .any),
+                ("模糊 σ10 加噪点 8", noisy(blurred(sharp, 10), 8), .any),
+            ]
+            let dir = URL.temporaryDirectory.appending(path: "df-scenes-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let c = try Catalog(url: dir.appending(path: "Library.db"))
+            // 间隔一小时, 各自单独评判, 不归为连拍
+            _ = try await c.importItems(cases.indices.map { ["path": "/x/\($0).jpg", "name": "\($0).jpg", "taken": Double($0) * 3600] })
+            var aesthetic: [Double] = []
+            for (i, k) in cases.enumerated() {
+                guard let image = k.1 else { return check(false, "无法生成测试图") }
+                var a = await PhotoAnalyzer.analyze(image, id: Int64(i + 1))
+                var m = a["metrics"] as? [String: Any] ?? [:]
+                aesthetic.append(m["aesthetic"] as? Double ?? 0)
+                // 只考察清晰度: 系统模型对合成图的判断不作数, 美学分取最低
+                (m["aesthetic"], m["utility"], m["smudge"]) = (-1.0, false, 0.0)
+                (a["metrics"], a["faces"]) = (m, [])
+                try await c.saveAnalysis(a)
+            }
+            for strictness in [0.5, 1] as [Float] {
+                try await c.judge(strictness: strictness)
+                for cell in try await c.cells(AssetFilter()).sorted(by: { $0.id < $1.id }) {
+                    let k = cases[Int(cell.id) - 1], blur = cell.issues.contains(.blur)
+                    let text = String(format: "%@  评分 %.2f 模糊 %@ 建议 %d (严格度 %.1f, 美学原值 %.2f)", k.0, cell.score, blur ? "是" : "否", Int(cell.suggestion.rawValue), strictness, aesthetic[Int(cell.id) - 1])
+                    switch k.2 {
+                    case .unknown: check(!blur && cell.suggestion != .reject, text)
+                    case .blur: check(blur && cell.suggestion == .reject, text)
+                    case .clear: check(!blur, text)
+                    case .any: print("    \(text)")
+                    }
+                }
+            }
+        }
+
+        /// 主题在库里是英文标识符, 中英文都要能搜到
+        func search() async throws {
+            print("\n搜索主题")
+            let dir = URL.temporaryDirectory.appending(path: "df-search-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let c = try Catalog(url: dir.appending(path: "Library.db"))
+            _ = try await c.importItems([
+                ["path": "/x/1.jpg", "name": "DSC_1.jpg", "camera": "ILCE-7M4"], ["path": "/x/2.jpg", "name": "DSC_2.jpg", "camera": "ILCE-7M4"],
+                ["path": "/x/3.jpg", "name": "海边.jpg", "camera": "X100VI"],
+            ])
+            for (id, tags) in [(1, ["blue_sky", "mountain"]), (2, ["sunset_sunrise", "ocean"]), (3, ["people"])] {
+                try await c.saveAnalysis(["id": id, "metrics": [:] as [String: Any], "faces": [] as [Any], "tags": tags.map { [$0, 0.9] as [Any] }, "print": ""])
+            }
+            for (text, want) in [("蓝天", [1]), ("日落", [2]), ("天", [1]), ("山 蓝", [1]), ("山　7m4", [1]), ("蓝天 日落", []), ("海", [2, 3]), ("海 X100", [3]), ("人物", [3]),
+                                 ("sky", [1]), ("BLUE", [1]), ("sunset", [2]), ("dsc_1", [1]), ("%", []), ("_", [1, 2]), ("蓝%", []), ("火箭", [])] as [(String, [Int64])] {
+                var f = AssetFilter()
+                f.text = text
+                let got = try await c.cells(f).map(\.id).sorted()
+                check(got == want, "「\(text)」 → \(got)")
+            }
+        }
+
+        /// 人脸模型的提示, 以及人物操作的撤销与重做
+        func people() async throws {
+            print("\n人物")
+            let fm = FileManager.default, dir = URL.temporaryDirectory.appending(path: "df-people-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: dir) }
+            func fill(_ c: Catalog) async throws -> [Int64] {
+                _ = try await c.importItems((1...2).map { ["path": "/people-test/\($0).jpg", "name": "\($0).jpg"] })
+                let ids = try await c.cells(AssetFilter()).map(\.id).sorted()
+                for (i, id) in ids.enumerated() {
+                    let face: [String: Any] = ["rect": [0.1, 0.1, 0.2, 0.2], "quality": 0.9, "embedding": [Float(1 - i), Float(i)].base64]
+                    try await c.saveAnalysis(["id": id, "metrics": [String: Any](), "faces": [face], "tags": [Any](), "print": ""])
+                    try await c.assignFaces([try await c.detail(id)!.faces[0].id], name: i == 0 ? "甲" : "乙")
+                }
+                return ids
+            }
+            // 系统的人脸模型曾把所有点放在脸外同一处, 不能当成闭眼
+            let box = CGRect(x: 100, y: 100, width: 100, height: 100)
+            func eye(_ x: Double, _ w: Double) -> [CGPoint] { [0, 0.3, 0.7, 1, 0.7, 0.3].enumerated().map { CGPoint(x: x + $1 * w, y: 140 + ($0 > 3 ? 5.0 : 0)) } }
+            let stuck = [CGPoint](repeating: CGPoint(x: -850, y: 900), count: 6), inside = [CGPoint](repeating: CGPoint(x: 150, y: 150), count: 6)
+            check(FaceAnalyzer.plausible([eye(115, 20), eye(165, 20)], in: box) && FaceAnalyzer.plausible([eye(115, 20), eye(180, 2)], in: box), "正常与侧脸的眼睛位置可信")
+            check(!FaceAnalyzer.plausible([stuck, stuck], in: box) && !FaceAnalyzer.plausible([inside, inside], in: box) && !FaceAnalyzer.plausible([eye(-900, 20), eye(-850, 20)], in: box) && !FaceAnalyzer.plausible([[], []], in: box),
+                  "重合、落在脸外或缺失的眼睛位置不采用")
+            // 载入失败的模型: 有提示, 且新分析的脸会记成需要重新分析
+            let bad = dir.appending(path: "FaceEmbedding.mlmodelc")
+            try fm.createDirectory(at: bad, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: bad.appending(path: "coremldata.bin"))
+            let c = try Catalog(url: dir.appending(path: "Library.db"))
+            _ = try await fill(c)
+            let broken = FaceEmbedder(directory: dir), system = FaceEmbedder(directory: dir.appending(path: "none"))
+            let (text, mark) = (await broken.notice(c), await broken.effectiveModel)
+            check(text?.contains("无法载入") == true && mark == -1, "模型载入失败会提示")
+            check(broken.modelID == FaceEmbedder(directory: dir).modelID && broken.modelID > 0, "同一模型的编号不变")
+            try Data("y".utf8).write(to: bad.appending(path: "coremldata.bin"))
+            let changed = FaceEmbedder(directory: dir).modelID, stale = try await c.staleFaces(model: changed), quiet = await system.notice(c)
+            check(changed != broken.modelID && stale == 2 && quiet == nil, "换过模型: \(stale) 张需要重新分析")
+
+            // 撤销走界面用的同一套; 只在单独指定的空图库里进行, 不碰用户的图库
+            guard ProcessInfo.processInfo.environment["DEVELOPFILM_HOME"] != nil, try await Catalog.shared.counts().all == 0 else { return print("  跳过人物撤销: 需要用 DEVELOPFILM_HOME 指定空图库") }
+            let ids = try await fill(.shared)
+            func names() async -> [String?] {
+                try? await Task.sleep(for: .milliseconds(300))
+                var r: [String?] = []
+                for id in ids { r.append(try? await Catalog.shared.detail(id)?.faces.first?.name) }
+                return r
+            }
+            let a = try await Catalog.shared.detail(ids[0])!.faces[0].person!, b = try await Catalog.shared.detail(ids[1])!.faces[0].person!
+            await MainActor.run { LibraryStore.shared.changePeople("合并人物") { try await Catalog.shared.mergePerson(a, into: b) } }
+            var seen = [await names()]
+            await MainActor.run { LibraryStore.shared.changePeople("重命名人物") { try await Catalog.shared.renamePerson(b, to: "丙") } }
+            seen.append(await names())
+            // 连按两次撤销, 再连按两次重做
+            await MainActor.run { LibraryStore.shared.undoManager.undo(); LibraryStore.shared.undoManager.undo() }
+            seen.append(await names())
+            await MainActor.run { LibraryStore.shared.undoManager.redo(); LibraryStore.shared.undoManager.redo() }
+            seen.append(await names())
+            check(seen == [["乙", "乙"], ["丙", "丙"], ["甲", "乙"], ["丙", "丙"]], "合并与改名可连续撤销、重做")
+            try await Catalog.shared.remove(ids, moveFilesToTrash: false)
+        }
+
         /// 图库文件层面的处理, 全部在临时目录里进行
         func library() async throws {
             print("\n图库与文件")
@@ -379,21 +573,21 @@ enum SelfTest {
                 try d.write(to: db)
             }
             do {
-                let (c, note) = try LibraryBackup.open(in: dir)
+                let (c, note) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 _ = try await c.importItems((0..<3000).map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] })
                 try await c.compact()
                 check(note == nil, "完好的图库不误报")
             }
             try await damage()
             do {
-                let (c, note) = try LibraryBackup.open(in: dir)
+                let (c, note) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 let works = (try? await c.detail(1)) != nil
-                check(note?.contains("没有完好的备份") == true && works, "部分损坏且无备份: 继续使用并提示, 不换成空图库")
+                check(note?.contains("没有完好的备份") == true && works, "部分损坏且无备份: 保住能读的内容并提示, 不换成空图库")
             }
             try await Task.sleep(for: .milliseconds(300))
             for tail in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: db.path + tail) }
             do {
-                let (c, _) = try LibraryBackup.open(in: dir)
+                let (c, _) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 _ = try await c.importItems((0..<3000).map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] })
                 try await c.compact()
                 try await LibraryBackup.make(c, in: dir)
@@ -402,10 +596,12 @@ enum SelfTest {
             }
             try await damage()
             do {
-                let (c, note) = try LibraryBackup.open(in: dir)
+                let (c, note) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 let n = try await c.counts().all
                 check(n == 3000 && note?.contains("已自动恢复") == true, "中间页损坏: 恢复到完好的备份, \(n) 张")
             }
+
+            try await PickSelfTest.run(in: dir) { check($0, $1) }
 
             // 找回照片
             func lost(_ id: Int64, _ path: String, mtime: Double = 100, taken: Double = 100) -> Catalog.Located {
@@ -422,6 +618,41 @@ enum SelfTest {
             check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW"), at("/n/y/A.ARW")]) == ([:], 1), "分不出时不猜")
             check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW", mtime: 5, taken: nil)]) == ([1: "/n/x/A.ARW"], 0), "唯一且无拍摄时间的照片仍可找回")
 
+            // 复制导入: 同名的一对必须用同一编号, 不同相机的同名照片不能凑成一对
+            do {
+                let day = Date(timeIntervalSince1970: 1_700_000_000), root = dir.appending(path: "copied")
+                func shot(_ folder: String, _ name: String, _ camera: String?, _ time: String?) throws -> URL {
+                    let u = dir.appending(path: "\(folder)/\(name)")
+                    try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    guard let im = ImageSupport.bitmap(8, 8, ImageSupport.sRGB)?.makeImage(), let to = CGImageDestinationCreateWithURL(u as CFURL, "public.jpeg" as CFString, 1, nil) else { throw CatalogError(message: "无法生成测试图") }
+                    var p: [CFString: Any] = [kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCHeadline: folder + name]] // 内容各不相同
+                    if let camera { p[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFModel: camera] }
+                    if let time { p[kCGImagePropertyExifDictionary] = [kCGImagePropertyExifDateTimeOriginal: time] }
+                    CGImageDestinationAddImage(to, im, p as CFDictionary)
+                    CGImageDestinationFinalize(to)
+                    return u
+                }
+                func names(_ u: [URL]) throws -> [String] { try Importer.place(u, date: day, in: root).map { try $0.get().lastPathComponent } }
+                let t = "2023:11:14 10:00:00"
+                let a = try shot("A", "DSC_0001.JPG", "CamA", t)
+                let b = [try shot("B", "DSC_0001.NEF", "CamB", t), try shot("B", "DSC_0001.JPG", "CamB", t)]
+                check(try names([a]) == ["DSC_0001.JPG"] && names(b) == ["DSC_0001-1.NEF", "DSC_0001-1.JPG"], "复制导入: 另一台相机的同名 RAW+JPEG 整组换编号")
+                check(try names(b) == ["DSC_0001-1.NEF", "DSC_0001-1.JPG"] && names([a]) == ["DSC_0001.JPG"], "复制导入: 重复导入同一张卡不产生副本")
+                let c = try shot("C", "DSC_0001.NEF", "CamC", t)
+                check(try names([c]) == ["DSC_0001-2.NEF"], "复制导入: 单独一张 RAW 不与别人的 JPEG 凑对")
+                let (d1, d2) = (try shot("D", "IMG_9.JPG", "CamD", t), try shot("D", "IMG_9.CR3", "CamD", t))
+                check(try names([d1]) == ["IMG_9.JPG"] && names([d2]) == ["IMG_9.CR3"], "复制导入: 同一次拍摄分两次导入仍是一对")
+                let (e1, e2) = (try shot("E", "X.JPG", nil, nil), try shot("F", "X.DNG", nil, nil))
+                check(try names([e1]) == ["X.JPG"] && names([e2]) == ["X-1.DNG"], "复制导入: 无法确认时分开放")
+                // 多个文件夹同时导入
+                let many = try (0..<12).map { k in [try shot("M\(k)", "P.CR3", "Cam\(k)", t), try shot("M\(k)", "P.JPG", "Cam\(k)", t)] }
+                let got = try await withThrowingTaskGroup(of: [String].self) { g in
+                    for m in many { g.addTask { try Importer.place(m, date: day, in: root).map { try $0.get().deletingPathExtension().lastPathComponent } } }
+                    return try await g.reduce(into: [[String]]()) { $0.append($1) }
+                }
+                check(got.allSatisfy { $0[0] == $0[1] } && Set(got.map { $0[0] }).count == 12, "复制导入: 12 个文件夹的同名照片并行复制, 各成一对")
+            }
+
             // 关闭「保留拍摄地点」
             let photo = dir.appending(path: "place.jpg")
             guard let bitmap = ImageSupport.bitmap(8, 8, ImageSupport.sRGB)?.makeImage(), let to = CGImageDestinationCreateWithURL(photo as CFURL, "public.jpeg" as CFString, 1, nil) else { return check(false, "无法生成测试图") }
@@ -437,6 +668,170 @@ enum SelfTest {
             let keys = [kCGImagePropertyIPTCCity, kCGImagePropertyIPTCSubLocation, kCGImagePropertyIPTCCountryPrimaryLocationName, kCGImagePropertyGPSDictionary]
             check(has(text(false), keys) == [false, false, false, false] && has(text(false), [kCGImagePropertyIPTCHeadline]) == [true], "不保留地点: 城市、街道、国家与 GPS 都去掉, 标题保留")
             check(has(text(true), keys) == [true, true, true, true], "保留地点时原样写出")
+        }
+
+        /// 备份与恢复: 在每一步模拟断电, 再重新打开。全部在临时目录里进行
+        func recovery() async throws {
+            print("\n图库备份与恢复")
+            let fm = FileManager.default, root = URL.temporaryDirectory.appending(path: "df-recovery-\(UUID().uuidString)")
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { LibraryBackup.onStep = nil; try? fm.removeItem(at: root) }
+            var serial = 0
+            func fresh() -> URL { serial += 1; return root.appending(path: "\(serial)", directoryHint: .isDirectory) }
+            func items(_ r: Range<Int>) -> [[String: Any]] { r.map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] } }
+            func names(_ d: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: d.path)) ?? []).sorted() }
+            func db(_ d: URL) -> URL { d.appending(path: "Library.db") }
+            func count(_ u: URL) async -> Int { (try? await Catalog(url: u).counts().all) ?? -1 }
+
+            // 样板: 备份里 10 张, 当前图库 20 张, 且后 10 张还在日志里 (上次没有正常退出)
+            let live = fresh(), base = fresh()
+            try fm.createDirectory(at: live, withIntermediateDirectories: true)
+            do {
+                let (c, _) = try LibraryBackup.open(in: live, cache: live.appending(path: "cache"))
+                _ = try await c.importItems(items(0..<10))
+                try await LibraryBackup.make(c, in: live)
+                try await c.compact()
+                _ = try await c.importItems(items(10..<20))
+                try fm.copyItem(at: live, to: base)
+                try fm.removeItem(atPath: db(base).path + "-shm")
+            }
+            let backup = LibraryBackup.list(in: base)[0]
+            func sample(_ change: (URL) throws -> Void) throws -> URL { let d = fresh(); try fm.copyItem(at: base, to: d); try change(d); return d }
+            func ruin(_ d: URL) throws {
+                try fm.removeItem(atPath: db(d).path + "-wal")
+                try Data(repeating: 0x5a, count: 9000).write(to: db(d))
+            }
+
+            /// 正常走一遍, 并把每一步之后的磁盘状态存下来
+            func run(_ d: URL) throws -> (states: [URL], note: String?) {
+                var states: [URL] = []
+                LibraryBackup.onStep = { let s = fresh(); try? fm.copyItem(at: d, to: s); states.append(s) }
+                defer { LibraryBackup.onStep = nil }
+                let note = try LibraryBackup.open(in: d, cache: d.appending(path: "cache")).note
+                return (states, note)
+            }
+            /// 从任何一步断电的状态重新打开 (恢复途中再断一次也算), 结果都必须正确
+            func survives(_ title: String, _ start: URL, _ ok: (URL, String?) async throws -> Bool) async throws {
+                func walk(_ d: URL, depth: Int) async throws -> (Int, [String]) {
+                    let copy = fresh()
+                    try fm.copyItem(at: d, to: copy)
+                    let r = try run(copy)
+                    var bad: [String] = [], n = 1
+                    if try await !ok(copy, r.note) { bad.append("\(names(d)) → \(names(copy)) \(r.note ?? "无提示")") }
+                    let rest = names(copy).filter { $0.hasPrefix("restor") || $0.hasPrefix("Library-checking") }
+                    if !rest.isEmpty { bad.append("残留 \(rest)") }
+                    // 用户接着改动、再次打开: 不会又被恢复一次
+                    let before = await count(db(copy))
+                    do { _ = try await Catalog(url: db(copy)).importItems(items(9000..<9001)) }
+                    let again = try LibraryBackup.open(in: copy, cache: copy.appending(path: "cache"))
+                    let after = try await again.catalog.counts().all
+                    if after != before + 1 || again.note != nil { bad.append("再次打开后 \(before) → \(after), \(again.note ?? "")") }
+                    if depth > 0 { for s in r.states { let x = try await walk(s, depth: depth - 1); n += x.0; bad += x.1 } }
+                    return (n, bad)
+                }
+                let (n, bad) = try await walk(start, depth: 2)
+                check(bad.isEmpty && n > 10, "\(title): \(n) 种中断状态都正确" + (bad.first.map { ", 失败 \(bad.count) 处, 如 \($0)" } ?? ""))
+            }
+            /// 原图库连同日志都另存了
+            func keptAll(_ d: URL, _ why: String) async -> Bool {
+                for n in names(d) where n.hasPrefix("Library-\(why)") && n.hasSuffix(".db") { if await count(d.appending(path: n)) == 20 { return true } }
+                return false
+            }
+            let wanted = try sample { try LibraryBackup.scheduleRestore($0.appending(path: "Backups/" + backup.lastPathComponent), in: $0) }
+            try await survives("恢复到所选备份", wanted) { d, note in
+                // 收尾只差删记号时中断, 会再提示一次; 完全做完后没有提示也对
+                let n = await count(db(d)), kept = await keptAll(d, "恢复前")
+                return n == 10 && kept
+            }
+            let ruined = try sample(ruin), bytes = try Data(contentsOf: db(ruined))
+            try await survives("损坏后自动恢复", ruined) { d, _ in
+                let n = await count(db(d))
+                return n == 10 && names(d).contains { $0.hasPrefix("Library-损坏") && (try? Data(contentsOf: d.appending(path: $0))) == bytes }
+            }
+            try await survives("图库文件不见了", try sample { try fm.removeItem(at: db($0)) }) { d, _ in await count(db(d)) == 10 }
+
+            // 没有备份, 只有一部分能读
+            let partial = fresh()
+            try fm.createDirectory(at: partial, withIntermediateDirectories: true)
+            do {
+                let c = try Catalog(url: partial.appending(path: "full.db"))
+                _ = try await c.importItems(items(0..<3000))
+                try await c.saveEdit({ var e = Edit(); e.exposure = 1; return e }(), for: (1...3000).map { Int64($0) })
+                try await c.backup(to: db(partial))
+            }
+            var d = try Data(contentsOf: db(partial)), spoiled = 0
+            for p in stride(from: 4096, to: d.count, by: 4096) where d[p] == 0x0d && p / 4096 % 7 == 0 { d.replaceSubrange(p..<p + 4096, with: Data(repeating: 0x5a, count: 4096)); spoiled += 1 }
+            try d.write(to: db(partial))
+            for n in names(partial) where n.hasPrefix("full") { try fm.removeItem(at: partial.appending(path: n)) }
+            try await survives("部分损坏且无备份 (\(spoiled) 页)", partial) { x, _ in
+                let c = try Catalog(url: db(x)), n = try await c.counts()
+                return n.all == 3000 && n.edited > 2000 && n.edited < 3000 && names(x).contains { $0.hasPrefix("Library-损坏") && (try? Data(contentsOf: x.appending(path: $0)))?.dropFirst(4096).elementsEqual(d.dropFirst(4096)) == true }
+            }
+            let told = try run(partial).note ?? ""
+            check(told.contains("编辑、评分与标记没能读出") && told.contains("保留为"), "抢救后说明: \(told)")
+
+            // 各种异常的起始状态
+            func opened(_ title: String, _ change: (URL) throws -> Void, _ ok: (Int, String?, URL) async throws -> Bool) async throws {
+                let d = try sample(change)
+                defer { for b in LibraryBackup.list(in: d) { try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: b.path) } }
+                do {
+                    let (c, note) = try LibraryBackup.open(in: d, cache: d.appending(path: "cache"))
+                    let n = try await c.counts().all
+                    check(try await ok(n, note, d), "\(title): \(n) 张, \(note ?? "无提示")")
+                } catch { check(try await ok(-1, error.localizedDescription, d), "\(title): \(error.localizedDescription)") }
+            }
+            func lock(_ d: URL) throws { try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: LibraryBackup.list(in: d)[0].path) }
+            func intact(_ d: URL) -> Bool { !names(d).contains { $0.hasPrefix("Library-") || $0.hasPrefix("restor") } }
+            try await opened("正常打开", { _ in }) { n, note, _ in n == 20 && note == nil }
+            try await opened("旧版本留下的备份", { try ruin($0)
+                let old = LibraryBackup.list(in: $0)[0].path
+                let p = Process(); (p.executableURL, p.arguments) = (URL(fileURLWithPath: "/usr/bin/sqlite3"), [old, "DROP INDEX i_stem; ALTER TABLE assets DROP COLUMN stem; ALTER TABLE faces DROP COLUMN fixed; ALTER TABLE people DROP COLUMN pinned; PRAGMA user_version=1;"])
+                try p.run(); p.waitUntilExit()
+                if p.terminationStatus != 0 { throw CatalogError(message: "无法准备旧版备份") }
+            }) { n, note, _ in n == 10 && note?.contains("已自动恢复") == true }
+            try await opened("空文件", { try fm.removeItem(atPath: db($0).path + "-wal"); try Data().write(to: db($0)) }) { n, note, _ in n == 10 && note?.contains("空文件") == true }
+            try await opened("只剩日志", { try fm.removeItem(at: db($0)) }) { n, note, d in n == 10 && note != nil && names(d).contains { $0.hasPrefix("Library-损坏") && $0.hasSuffix("-wal") } }
+            try await opened("图库损坏而备份暂时读不到", { try ruin($0); try lock($0) }) { n, note, d in n == -1 && note?.contains("没有改动任何文件") == true && intact(d) }
+            try await opened("所选备份暂时读不到", { try LibraryBackup.scheduleRestore(LibraryBackup.list(in: $0)[0], in: $0); try lock($0) }) { n, note, d in n == 20 && note?.contains("没有恢复") == true && note?.contains("已损坏") == false && intact(d) }
+            try await opened("所选备份已不在", { try LibraryBackup.scheduleRestore(backup.deletingLastPathComponent().appending(path: "Library-20200101-000000.db"), in: $0) }) { n, note, d in n == 20 && note?.contains("没有恢复") == true && intact(d) }
+            try await opened("所在磁盘没接", { try fm.removeItem(at: db($0)); try fm.createSymbolicLink(atPath: db($0).path, withDestinationPath: "/Volumes/没接的磁盘/Library.db") }) { n, note, d in n == -1 && note?.contains("接好磁盘") == true && intact(d) }
+            try await opened("跳过空的备份", { try ruin($0); _ = try Catalog(url: LibraryBackup.folder(in: $0).appending(path: "Library-20991231-000000.db")) }) { n, _, _ in n == 10 }
+            try await opened("跳过坏的备份", { try ruin($0); try Data(repeating: 0x5a, count: 9000).write(to: LibraryBackup.folder(in: $0).appending(path: "Library-20991231-000000.db")) }) { n, _, _ in n == 10 }
+            check(!["磁盘空间不足 (database or disk is full)", "图库正被另一个程序使用 (database is locked)", "数据库错误: malformed JSON", "unable to open database file: /malformed/not a database"].contains(where: LibraryBackup.isDamage), "暂时性错误不当成损坏")
+
+            // 备份的保留与到期
+            let format = DateFormatter(); (format.locale, format.dateFormat) = (Locale(identifier: "en_US_POSIX"), "yyyyMMdd-HHmmss")
+            let now = format.date(from: "20260630-200000")!
+            func b(_ t: Date, _ size: Int = 100) -> (url: URL, size: Int) { (URL(fileURLWithPath: "/b/Library-\(format.string(from: t)).db"), size) }
+            var all: [(url: URL, size: Int)] = [], most = 0
+            for day in 0..<60 { // 每天自动一份, 按真实顺序逐日清理
+                let t = now.addingTimeInterval(Double(day - 59) * 86400)
+                all.append(b(t))
+                let drop = Set(LibraryBackup.surplus(all, now: t)); all.removeAll { drop.contains($0.url) }
+                most = max(most, all.count)
+            }
+            func ages(_ l: [(url: URL, size: Int)]) -> [Int] { l.compactMap { LibraryBackup.date(of: $0.url).map { Int(now.timeIntervalSince($0) / 86400 + 0.5) } }.sorted() }
+            check(Array(ages(all).prefix(4)) == [0, 1, 2, 3] && ages(all).last! >= 14 && most <= 8, "60 天后留下 \(ages(all)) 天前的备份, 最多 \(most) 份")
+            let oldest = ages(all)
+            for i in 1...6 { all.append(b(now.addingTimeInterval(Double(i) * 60))); let drop = Set(LibraryBackup.surplus(all, now: now.addingTimeInterval(Double(i) * 60))); all.removeAll { drop.contains($0.url) } }
+            check(Set(oldest).isSubset(of: Set(ages(all))), "一天内再手动备份 6 次, 旧的一份不少: \(ages(all))")
+            let shrunk = [b(now.addingTimeInterval(-90 * 86400), 9000)] + (0..<40).map { b(now.addingTimeInterval(Double(-$0) * 86400), 100) }
+            check(!LibraryBackup.surplus(shrunk, now: now).contains(shrunk[0].url), "图库突然变小时留住原来最大的一份")
+            let mine = (0..<9).map { (url: URL(fileURLWithPath: "/b/我的\($0).db"), size: 1) } + [(url: URL(fileURLWithPath: "/b/我的-20200101-000000.db"), size: 1)]
+            check(LibraryBackup.surplus(mine + all, now: now).allSatisfy { !$0.lastPathComponent.hasPrefix("我的") }, "不清理用户自己放进来的文件")
+            let due = fresh(), folder = LibraryBackup.folder(in: due)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            func put(_ n: String) throws { try Data([1]).write(to: folder.appending(path: n)) }
+            try put("Library-20990101-000000.db")
+            let future = LibraryBackup.isDue(in: due, now: now)
+            try put("我的.db"); try put("Library-20260630-190000.db")
+            check(future && !LibraryBackup.isDue(in: due, now: now) && LibraryBackup.isDue(in: due, now: now.addingTimeInterval(86400)), "到期判断不受将来日期或其他文件影响")
+            // 中途退出留下的半份备份
+            let half = LibraryBackup.folder(in: live).appending(path: "Library-20260101-000000.db.part"), busy = LibraryBackup.folder(in: live).appending(path: "Library-20260102-000000.db.part")
+            for u in [half, busy] { try Data([1]).write(to: u) }
+            try fm.setAttributes([.modificationDate: Date.now.addingTimeInterval(-2 * 86400)], ofItemAtPath: half.path)
+            do { try await LibraryBackup.make(Catalog(url: db(live)), in: live) }
+            check(!fm.fileExists(atPath: half.path) && fm.fileExists(atPath: busy.path), "清理残留的半份备份, 不碰正在写的")
         }
 
         /// 边长超过 GPU 纹理上限的全景图
@@ -498,7 +893,7 @@ enum SelfTest {
             full.shadows = 30
             let start = Date()
             _ = try await r.renderFull(s, edit: full, longEdge: nil) { _ in }
-            print(String(format: "  24MP 分块导出 (含编码)  %.0f ms", Date().timeIntervalSince(start) * 1000))
+            print(String(format: "  24MP 分块导出渲染 (不含解码与编码)  %.0f ms", Date().timeIntervalSince(start) * 1000))
         }
     }
 }

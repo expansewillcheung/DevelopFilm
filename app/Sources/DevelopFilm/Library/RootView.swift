@@ -22,6 +22,7 @@ struct RootView: View {
         .sheet(isPresented: $store.showImport) { ImportSheet() }
         .sheet(item: $store.faceTarget) { FacesSheet(assetID: $0.id) }
         .sheet(isPresented: $store.showExport) { ExportSheet(ids: store.targets) }
+        .sheet(isPresented: $store.showPicker) { PickSheet() }
         .alert(store.errorTitle, isPresented: Binding { store.errorMessage != nil } set: { if !$0 { store.errorMessage = nil } }) {
             Button("好") {}
         } message: {
@@ -121,11 +122,12 @@ struct LibraryView: View {
 
     private var isFiltered: Bool {
         let f = store.filter
-        return !f.text.isEmpty || f.minRating > 0 || !f.issues.isEmpty || f.kind != .any
+        return !f.text.isEmpty || f.minRating > 0 || !f.issues.isEmpty || f.kind != .any || f.suggestion != .none || f.bestOfBurst
     }
     private func clearFilter() {
         var f = store.filter
         (f.text, f.minRating, f.issues, f.kind) = ("", 0, [], .any)
+        (f.suggestion, f.bestOfBurst) = (.none, false)
         store.filter = f
     }
 
@@ -167,6 +169,9 @@ struct LibraryView: View {
             }
         }
         ToolbarItemGroup {
+            Button("自动选图", systemImage: "sparkles.rectangle.stack") { store.showPicker = true }
+                .disabled(store.cells.isEmpty || store.filter.scope == .trash)
+                .help("从当前照片里自动选出最好的若干张")
             Button("选片", systemImage: "checkmark.rectangle.stack") { store.isCulling = true }
                 .disabled(store.cells.isEmpty)
                 .help("选片模式 (⇧⌘K)")
@@ -210,6 +215,12 @@ struct FilterMenu: View {
                     })
                 }
             }
+            Picker("AI 建议", selection: $store.filter.suggestion) {
+                Text("不限").tag(Flag.none)
+                Text("建议选中").tag(Flag.pick)
+                Text("建议淘汰").tag(Flag.reject)
+            }
+            Toggle("连拍只看最佳", isOn: $store.filter.bestOfBurst)
             Divider()
             Picker("排序", selection: $store.filter.sort) {
                 Text("拍摄时间").tag(AssetFilter.Sort.taken)
