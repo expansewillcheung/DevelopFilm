@@ -190,7 +190,8 @@ enum ImageSupport {
             let r = a.pixels[i * 4], g = a.pixels[i * 4 + 1], b = a.pixels[i * 4 + 2]
             for c in 0..<3 {
                 var v = max(0, m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b)
-                if raw { v = v * 1.3 / (v + 0.3) } // 简单压高光, 避免亮部人脸溢出
+                // 识别用图压一点黑位: 灰雾会让暗处的小脸漏检; 成片不受影响
+                if raw { v = max(0, v - 0.0037); v = v * 1.3 / (v + 0.3) } // 简单压高光, 避免亮部人脸溢出
                 bytes[i * 4 + c] = gamma[Int(min(1, v.isFinite ? v : 0) * 4096)]
             }
         }
