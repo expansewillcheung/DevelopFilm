@@ -229,9 +229,12 @@ import Vision
             p.arguments = ["-n", "/usr/bin/sample", "\(ProcessInfo.processInfo.processIdentifier)", "6", "1", "-mayDie", "-file", output.appending(path: "return-grid.txt").path]
             p.standardOutput = FileHandle.nullDevice
             try? p.run()
-            try await Task.sleep(for: .seconds(4))
+            // sample 附加需要数秒, 反复进出直到它结束
+            while p.isRunning {
+                store.openAsset = store.openAsset == nil ? s.assetID : nil
+                try await Task.sleep(for: .milliseconds(600))
+            }
             store.openAsset = nil
-            while p.isRunning { try await Task.sleep(for: .milliseconds(50)) }
         }
 
         print("\n大图库 (5 万条)")
