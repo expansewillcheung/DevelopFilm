@@ -65,7 +65,8 @@ final class AnalysisTests: TestCase {
     func testPortraitFace() async throws {
         try XCTSkipUnless(ImageSupport.hasNeuralEngine, "虚拟机没有神经引擎")
         for name in ["portrait-1.jpg", "portrait-2.jpg", "portrait-3.jpg"] {
-            let image = try XCTUnwrap(ImageSupport.thumbnail(TestData.photo("photos/" + name), pixel: 1600))
+            let photo = try TestData.photo("photos/" + name) // 放在 XCTUnwrap 里, 跳过会被当成失败
+            let image = try XCTUnwrap(ImageSupport.thumbnail(photo, pixel: 1600))
             let faces = await FaceAnalyzer.analyze(image, handler: .init(image))
             print("  \(name): " + faces.map { "睁眼 \($0.eyesOpen) 视线 \($0.gaze) 质量 \($0.quality)" }.joined(separator: "; "))
             XCTAssertEqual(faces.count, 1, name)
@@ -78,7 +79,8 @@ final class AnalysisTests: TestCase {
     func testNoFalseFaces() async throws {
         try XCTSkipUnless(ImageSupport.hasNeuralEngine, "虚拟机没有神经引擎")
         for name in ["coffee.png", "beach-daylight.jpg", "ice.jpg", "earth-limb.jpg"] {
-            let image = try XCTUnwrap(ImageSupport.thumbnail(TestData.photo("photos/" + name), pixel: 1600))
+            let photo = try TestData.photo("photos/" + name) // 放在 XCTUnwrap 里, 跳过会被当成失败
+            let image = try XCTUnwrap(ImageSupport.thumbnail(photo, pixel: 1600))
             let faces = await FaceAnalyzer.analyze(image, handler: .init(image))
             XCTAssertEqual(faces.count, 0, name)
         }

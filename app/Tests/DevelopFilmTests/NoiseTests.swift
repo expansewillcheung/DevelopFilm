@@ -65,7 +65,7 @@ final class NoiseTests: TestCase {
         func luma(_ n: Float) async throws -> Float { grain(try await pixels(u, n, 0), 100..<500, 100..<700).luma }
         let base = try await luma(0), low = try await luma(10), mid = try await luma(50)
         print("  轻度噪点 \(base), 强度 10 → \(low), 50 → \(mid)")
-        knownBug("BUG-N1: JPEG/PNG 降噪在小强度时反而让噪点多约 28% (CINoiseReduction 附带锐化)") { XCTAssertLessThanOrEqual(low, base * 1.02) }
+        XCTAssertLessThanOrEqual(low, base * 1.02)
         XCTAssertLessThan(mid, base * 0.6)
     }
 

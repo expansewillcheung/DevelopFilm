@@ -302,7 +302,7 @@ final class LibraryStore {
     /// 已乐观更新过的写入
     private func write(_ work: @escaping @MainActor () async throws -> Void) {
         (pendingWrites, writeGeneration) = (pendingWrites + 1, writeGeneration + 1)
-        perform {
+        change {
             defer { self.pendingWrites -= 1; self.writeGeneration += 1 }
             try await work()
         }
@@ -321,13 +321,13 @@ final class LibraryStore {
 
     private func setTrashed(_ ids: [Int64], _ value: Bool) {
         undoStep(value ? "移到废纸篓" : "恢复") { $0.setTrashed(ids, !value) }
-        perform { try await Catalog.shared.mark(ids, trashed: value) }
+        change { try await Catalog.shared.mark(ids, trashed: value) }
     }
 
     func deletePermanently(_ ids: [Int64], moveFiles: Bool) {
         selection.subtract(ids)
         undoManager.removeAllActions(withTarget: self) // 记录已删除, 之前的标记无从撤销
-        perform { try await Catalog.shared.remove(ids, moveFilesToTrash: moveFiles) }
+        change { try await Catalog.shared.remove(ids, moveFilesToTrash: moveFiles) }
     }
 
     /// 接受 AI 建议: 只作用于尚未人工标记的照片。
@@ -362,19 +362,19 @@ final class LibraryStore {
     // MARK: 相簿与人物
 
     func createAlbum(_ name: String, with ids: [Int64] = []) {
-        perform {
+        change {
             let id = try await Catalog.shared.createAlbum(name)
             if !ids.isEmpty { try await Catalog.shared.add(ids, toAlbum: id) }
         }
     }
     func add(_ ids: [Int64], toAlbum id: Int64) {
         guard !ids.isEmpty else { return }
-        perform { try await Catalog.shared.add(ids, toAlbum: id) }
+        change { try await Catalog.shared.add(ids, toAlbum: id) }
     }
     func removeFromAlbum() {
         guard case .album(let id) = filter.scope else { return }
         let ids = targets
-        perform { try await Catalog.shared.remove(ids, fromAlbum: id) }
+        change { try await Catalog.shared.remove(ids, fromAlbum: id) }
     }
 
     /// 「更正人脸」正在处理的照片
@@ -387,10 +387,14 @@ final class LibraryStore {
         guard case .person(let id) = filter.scope else { return }
         let ids = targets
         guard !ids.isEmpty else { return }
-        perform {
+        change {
             let faces = try await Catalog.shared.removeFaces(of: id, in: ids)
-            self.undoStep("移出人物") { $0.perform { try await Catalog.shared.assignFaces(faces, person: id) } }
+            if !faces.isEmpty { self.undoStep("移出人物") { $0.setFaces(faces, of: id, removed: false) } }
         }
+    }
+    private func setFaces(_ faces: [Int64], of person: Int64, removed: Bool) {
+        undoStep("移出人物") { $0.setFaces(faces, of: person, removed: !removed) }
+        change { try await Catalog.shared.assignFaces(faces, person: removed ? nil : person) }
     }
 
     // MARK: 编辑同步与批处理
@@ -398,7 +402,7 @@ final class LibraryStore {
     func copyEdit() {
         if isEditing, let s = EditSession.current { return s.copyEdit() }
         guard let id = focused ?? targets.first else { return }
-        perform { self.copiedEdit = try await Catalog.shared.edit(for: id) }
+        change { self.copiedEdit = try await Catalog.shared.edit(for: id) }
     }
 
     func pasteEdit() {
@@ -435,6 +439,7 @@ final class LibraryStore {
         batch = (0, ids.count, title)
         batchTask = Task {
             var (old, failed) = ([(Int64, Edit)](), 0)
+            await changes?.value
             await EditSession.waitForSaves()
             for (n, id) in ids.enumerated() {
                 if Task.isCancelled { break }
@@ -456,16 +461,20 @@ final class LibraryStore {
     func cancelBatch() { batchTask?.cancel() }
 
     func registerEditUndo(_ name: String, _ edits: [(Int64, Edit)]) {
-        undoStep(name) { $0.restoreEdits(name, edits) }
+        let box = Box(edits)
+        undoStep(name) { $0.restoreEdits(name, box) }
     }
-    private func restoreEdits(_ name: String, _ edits: [(Int64, Edit)]) {
-        // 撤销闭包必须同步登记重做; 当前值异步读出后填进这个盒子
-        final class Box { var edits: [(Int64, Edit)] = [] }
+    /// 撤销闭包必须同步登记重做, 而当前值要异步读出, 所以先交出盒子。取用也排在队列里, 那时一定已经填好
+    private final class Box {
+        var edits: [(Int64, Edit)]
+        init(_ e: [(Int64, Edit)] = []) { edits = e }
+    }
+    private func restoreEdits(_ name: String, _ from: Box) {
         let box = Box()
-        undoStep(name) { $0.restoreEdits(name, box.edits) }
-        perform {
+        undoStep(name) { $0.restoreEdits(name, box) }
+        change {
             await EditSession.waitForSaves()
-            for (id, e) in edits {
+            for (id, e) in from.edits {
                 // 正打开的照片由会话改, 画面立即更新, 也不会被会话里的旧编辑覆盖回来
                 if let s = EditSession.current, s.assetID == id, s.isLoaded {
                     box.edits.append((id, s.edit))
@@ -502,6 +511,19 @@ final class LibraryStore {
             do { try await work() } catch is CancellationError {} catch {
                 present(error)
                 await reload() // 乐观更新可能与库不一致, 以数据库为准
+            }
+        }
+    }
+
+    @ObservationIgnored private var changes: Task<Void, Never>?
+    /// 修改图库的操作按发起顺序逐个执行: 否则连按撤销与重做时, 后一步会读到前一步写了一半的结果
+    func change(_ work: @escaping @MainActor () async throws -> Void) {
+        let previous = changes
+        changes = Task {
+            await previous?.value
+            do { try await work() } catch is CancellationError {} catch {
+                present(error)
+                await reload()
             }
         }
     }

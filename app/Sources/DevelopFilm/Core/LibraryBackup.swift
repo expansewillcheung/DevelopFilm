@@ -1,3 +1,4 @@
+import CDFCore
 import Foundation
 
 /// 图库数据库的自动备份与恢复。编辑、评分、人物姓名都只存在数据库里, 丢了无法重来。
@@ -21,13 +22,14 @@ enum LibraryBackup {
         let to = folder(in: support).appending(path: "Library-\(stamp.string(from: .now)).db")
         try await c.backup(to: to)
         // 新备份成功之后才清理旧的
-        for old in list(in: support).dropFirst(keep) { try? FileManager.default.removeItem(at: old) }
+        for old in list(in: support).filter({ $0.lastPathComponent != to.lastPathComponent }).dropFirst(keep - 1) { try? FileManager.default.removeItem(at: old) }
         return to
     }
 
     /// 每天一份; 空图库不备份, 以免挤掉有用的旧备份
     static func daily() async throws {
-        if let last = list().first.flatMap(date), Date.now.timeIntervalSince(last) < 20 * 3600 { return }
+        // 时钟调错时留下的「未来」备份不算数, 否则会一直停到那一天
+        if let last = list().lazy.compactMap(date).first(where: { $0.timeIntervalSinceNow < 3600 }), Date.now.timeIntervalSince(last) < 20 * 3600 { return }
         guard try await Catalog.shared.counts().all > 0 else { return }
         try await make()
     }
@@ -53,7 +55,8 @@ enum LibraryBackup {
     static func isDamage(_ message: String) -> Bool { message.contains("malformed") || message.contains("not a database") }
 
     /// 打开图库并逐页检查。损坏时换上最近一份完好的备份; 坏文件改名保留, 从不删除。
-    static func open(in support: URL) throws -> (catalog: Catalog, note: String?) {
+    /// 换过图库后照片编号与编辑版本会重新使用, 缩略图缓存必须一并清空, 否则会显示别的照片。
+    static func open(in support: URL, cache: URL = Catalog.cacheDirectory) throws -> (catalog: Catalog, note: String?) {
         let db = support.appending(path: "Library.db"), fm = FileManager.default
         let mark = support.appending(path: marker)
         if let name = try? String(contentsOf: mark, encoding: .utf8) {
@@ -65,6 +68,7 @@ enum LibraryBackup {
                 }
                 let old = try setAside(db, "恢复前")
                 try fm.moveItem(at: good, to: db)
+                clear(cache)
                 return (try Catalog(url: db), "图库已恢复到所选备份。恢复前的图库保留为「\(old)」。")
             }
         }
@@ -82,11 +86,13 @@ enum LibraryBackup {
             partial = nil // 先关闭再改名
             let old = try setAside(db, "损坏")
             try fm.moveItem(at: good, to: db)
+            clear(cache)
             return (try Catalog(url: db), "图库数据库已损坏, 已自动恢复到 \(date(of: b)?.formatted() ?? "最近") 的备份, 之后的改动不在其中。损坏的文件保留为「\(old)」。")
         }
         // 没有完好的备份: 还能打开就继续用, 总比空图库好
         if let partial { return (partial, "图库数据库有部分损坏, 也没有完好的备份可以换上。应用会继续使用现有图库, 但部分照片的编辑或标记可能读不出来。请尽快导出需要的照片。") }
         let old = try setAside(db, "损坏")
+        clear(cache)
         return (try Catalog(url: db), "图库数据库已损坏, 且没有可用备份, 已新建空图库。照片原文件不受影响, 可重新导入。损坏的文件保留为「\(old)」。")
     }
 
@@ -102,6 +108,8 @@ enum LibraryBackup {
             return to
         } catch { clear(); return nil }
     }
+
+    private static func clear(_ cache: URL) { _ = df_cache_trim(cache.path(percentEncoded: false), 0) }
 
     private static func setAside(_ db: URL, _ why: String) throws -> String {
         let fm = FileManager.default

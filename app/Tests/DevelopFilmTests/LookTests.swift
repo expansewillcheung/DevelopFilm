@@ -390,7 +390,6 @@ final class LookTests: LibraryTestCase {
         try pick(cube(2) { $0 })
         try await eventually("恒等 LUT 上屏") { try await light() > 0.6 }
         try pick(cube(2, "", Self.invert))
-        knownBug("BUG-L5: 同名重新导入正在使用的 LUT, 画布不重绘")
         try await eventually("新 LUT 上屏", seconds: 1) { try await light() < 0.4 }
     }
 

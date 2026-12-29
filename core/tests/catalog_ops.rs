@@ -272,7 +272,6 @@ fn naming_a_face_prefers_the_visible_person() {
 }
 
 #[test]
-#[ignore = "BUG-O4: 人物编号会复用, 撤销移出可能把脸归给后来的另一个人"]
 fn undoing_removal_never_hits_another_person() {
     let (l, a, b) = Lib::two_people();
     let (p, photos) = if a > b { (a, [1, 2]) } else { (b, [3, 4]) };

@@ -243,7 +243,7 @@ final class BackupTests: FileTestCase {
         let new = try await need(assets(in: c!).last)
         XCTAssertEqual(new.name, "new.jpg")
         let clash = (new.id, new.version) == (old.id, old.version) && fm.fileExists(atPath: thumb.path)
-        knownBug("BUG-F3: 恢复备份后编号被复用而缩略图缓存没清, 新照片会显示另一张照片的缩略图") { XCTAssertFalse(clash) }
+        XCTAssertFalse(clash)
     }
 
     // MARK: 生成备份
@@ -327,6 +327,6 @@ final class BackupTests: FileTestCase {
         try fakeBackup(stamp.string(from: .now.addingTimeInterval(400 * 86400)), in: Catalog.supportDirectory)
         try await LibraryBackup.daily()
         let n = LibraryBackup.list().count
-        knownBug("BUG-F4: 有日期在未来的备份时, 每日备份一直停到那一天, 且没有提示") { XCTAssertEqual(n, 2) }
+        XCTAssertEqual(n, 2)
     }
 }

@@ -169,9 +169,7 @@ final class ImportTests: FileTestCase {
 
         let shown = try await assets(pairs: true)
         let otherData = try Data(contentsOf: other)
-        knownBug("BUG-F1: RAW 与 JPEG 分别编号, 加序号后拆散, RAW 还会与别的照片错配成一对") {
-            XCTAssertTrue(shown.contains { (try? Data(contentsOf: $0.url)) == otherData }, "先导入的照片从图库里消失了")
-        }
+        XCTAssertTrue(shown.contains { (try? Data(contentsOf: $0.url)) == otherData }, "先导入的照片从图库里消失了")
         try await checkPairs(expected: 1, bug: true)
     }
 
@@ -186,9 +184,7 @@ final class ImportTests: FileTestCase {
         try await Catalog.shared.mark([raw.id], trashed: true)
         try await Catalog.shared.remove([raw.id], moveFilesToTrash: false)
         let left = try await assets()
-        knownBug("BUG-F1: 错配后删除 RAW, 会把另一台相机的照片一起删掉") {
-            XCTAssertTrue(left.contains { (try? Data(contentsOf: $0.url)) == otherData })
-        }
+        XCTAssertTrue(left.contains { (try? Data(contentsOf: $0.url)) == otherData })
     }
 
     /// 一批里多个文件夹各有同名的一对
@@ -254,7 +250,7 @@ final class ImportTests: FileTestCase {
         try fm.copyItem(at: a, to: b)
         let r = try await copyIn([b])
         XCTAssertEqual(files(Self.copies).count, 1)
-        knownBug("BUG-F2: 文件名只差大小写时, 同一个文件在图库里有两条记录") { XCTAssertEqual(r.added, 0) }
+        XCTAssertEqual(r.added, 0)
     }
 
     // MARK: 失败与取消

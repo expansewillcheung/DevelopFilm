@@ -284,21 +284,21 @@ enum SelfTest {
                 try d.write(to: db)
             }
             do {
-                let (c, note) = try LibraryBackup.open(in: dir)
+                let (c, note) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 _ = try await c.importItems((0..<3000).map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] })
                 try await c.compact()
                 check(note == nil, "完好的图库不误报")
             }
             try await damage()
             do {
-                let (c, note) = try LibraryBackup.open(in: dir)
+                let (c, note) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 let works = (try? await c.detail(1)) != nil
                 check(note?.contains("没有完好的备份") == true && works, "部分损坏且无备份: 继续使用并提示, 不换成空图库")
             }
             try await Task.sleep(for: .milliseconds(300))
             for tail in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: db.path + tail) }
             do {
-                let (c, _) = try LibraryBackup.open(in: dir)
+                let (c, _) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 _ = try await c.importItems((0..<3000).map { ["path": "/x/\($0).jpg", "name": "\($0).jpg"] })
                 try await c.compact()
                 try await LibraryBackup.make(c, in: dir)
@@ -307,7 +307,7 @@ enum SelfTest {
             }
             try await damage()
             do {
-                let (c, note) = try LibraryBackup.open(in: dir)
+                let (c, note) = try LibraryBackup.open(in: dir, cache: dir.appending(path: "cache"))
                 let n = try await c.counts().all
                 check(n == 3000 && note?.contains("已自动恢复") == true, "中间页损坏: 恢复到完好的备份, \(n) 张")
             }

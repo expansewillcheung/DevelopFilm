@@ -253,7 +253,7 @@ final class Catalog: @unchecked Sendable {
     }()
 
     /// 复制导入的目的地。独立图库也用自己的文件夹, 不碰用户的「图片」
-    static let photosDirectory = home?.appending(path: "Pictures", directoryHint: .isDirectory) ?? URL.picturesDirectory.appending(path: "DevelopFilm", directoryHint: .isDirectory)
+    static let photosDirectory = home?.appending(path: "Pictures/DevelopFilm", directoryHint: .isDirectory) ?? URL.picturesDirectory.appending(path: "DevelopFilm", directoryHint: .isDirectory)
 
     static let cacheDirectory: URL = {
         let u = home?.appending(path: "Cache", directoryHint: .isDirectory) ?? URL.cachesDirectory.appending(path: "DevelopFilm/Media", directoryHint: .isDirectory)
@@ -353,7 +353,7 @@ final class Catalog: @unchecked Sendable {
     func renameAlbum(_ id: Int64, to name: String) async throws { try await run(["op": "rename_album", "id": id, "name": name]) }
     func deleteAlbum(_ id: Int64) async throws { try await run(["op": "delete_album", "id": id]) }
     func add(_ ids: [Int64], toAlbum id: Int64) async throws { try await run(["op": "add_to_album", "id": id, "ids": ids]) }
-    func remove(_ ids: [Int64], fromAlbum id: Int64) async throws { try await run(["op": "remove_from_album", "id": id, "ids": ids]) }
+    func remove(_ ids: [Int64], fromAlbum id: Int64) async throws { try await run(["op": "remove_from_album", "id": id, "ids": ids, "pairs": AssetFilter.mergesPairs]) }
     func renamePerson(_ id: Int64, to name: String) async throws { try await run(["op": "rename_person", "id": id, "name": name]) }
     func mergePerson(_ from: Int64, into: Int64) async throws { try await run(["op": "merge_people", "from": from, "into": into]) }
 
@@ -363,7 +363,7 @@ final class Catalog: @unchecked Sendable {
     }
     /// 返回移出的脸, 供撤销
     func removeFaces(of person: Int64, in ids: [Int64]) async throws -> [Int64] {
-        let faces: [Int64] = try await call(["op": "remove_from_person", "id": person, "ids": ids])
+        let faces: [Int64] = try await call(["op": "remove_from_person", "id": person, "ids": ids, "pairs": AssetFilter.mergesPairs])
         notify()
         return faces
     }

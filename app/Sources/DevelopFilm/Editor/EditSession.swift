@@ -375,6 +375,8 @@ final class EditSession {
         requestRender()
     }
 
+    func lutChanged(_ name: String) { if edit.lut?.name == name { requestRender() } }
+
     func requestRender() {
         redraw() // 先用旧帧跟手
         renderDirty = true

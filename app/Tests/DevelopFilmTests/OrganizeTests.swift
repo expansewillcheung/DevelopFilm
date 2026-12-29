@@ -280,7 +280,6 @@ final class StoreOrganizeTests: OrganizeCase {
         store.selection = [i[0]]
         store.removeFromAlbum()
         await settle("RAW 移出") { !shown.contains(i[0]) }
-        knownBug("BUG-O2: 合并显示时移出 RAW+JPEG, 只移出了 RAW, 同名 JPEG 随即冒出来")
         XCTAssertEqual(shown, [i[1]])
         XCTAssertEqual(count(a), 1)
     }
@@ -321,7 +320,6 @@ final class StoreOrganizeTests: OrganizeCase {
         await settle("移出") { shown == [i[1]] && store.undoManager.canUndo }
         store.undoManager.undo()
         await settle("撤销") { shown == i }
-        knownBug("BUG-O3: 「移出人物」撤销后不能重做")
         guard store.undoManager.canRedo else { return XCTFail("没有可重做的操作") }
         store.undoManager.redo()
         await settle("重做") { shown == [i[1]] }
@@ -337,7 +335,6 @@ final class StoreOrganizeTests: OrganizeCase {
         store.selection = [i[0]]
         store.removeFromPerson()
         await settle("RAW 移出") { !shown.contains(i[0]) }
-        knownBug("BUG-O2: 合并显示时移出 RAW+JPEG, 只移出了 RAW, 同名 JPEG 随即冒出来")
         XCTAssertEqual(shown, [i[1]])
     }
 
@@ -464,7 +461,6 @@ final class StoreOrganizeTests: OrganizeCase {
             store.undoManager.undo()
         }
         await fulfillment(of: [written], timeout: 8)
-        knownBug("BUG-O5: 同一时刻连续两次写库没有先后保证, 撤销后照片仍可能留在废纸篓")
         await eventually("全部恢复", seconds: 1) { await store.reload(); return shown == i }
     }
 }

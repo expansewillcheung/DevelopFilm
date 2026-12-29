@@ -31,7 +31,7 @@ struct PeopleView: View {
         .searchable(text: $search, prompt: "姓名")
         .toolbar {
             ToolbarItem {
-                Button("重新分组", systemImage: "arrow.triangle.2.circlepath") { store.perform { try await Catalog.shared.recluster() } }
+                Button("重新分组", systemImage: "arrow.triangle.2.circlepath") { store.change { try await Catalog.shared.recluster() } }
                     .help("重新识别并分组人物, 已命名的人物会保留")
             }
         }
@@ -76,7 +76,7 @@ struct PeopleView: View {
     private func rename(_ p: Person) {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !n.isEmpty else { return }
-        store.perform {
+        store.change {
             if let same = store.people.first(where: { $0.id != p.id && $0.name == n }) {
                 try await Catalog.shared.mergePerson(p.id, into: same.id)
             } else {
@@ -150,7 +150,7 @@ private struct MergeSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("合并") {
                         guard let target else { return }
-                        store.perform { try await Catalog.shared.mergePerson(source.id, into: target) } // 名字由核心保留
+                        store.change { try await Catalog.shared.mergePerson(source.id, into: target) } // 名字由核心保留
                         dismiss()
                     }
                     .disabled(target == nil)
@@ -218,7 +218,7 @@ struct FacesSheet: View {
     private func load() async { faces = (try? await Catalog.shared.detail(assetID))?.faces ?? [] }
 
     private func assign(_ f: Face, person: Int64? = nil, name: String? = nil) {
-        store.perform {
+        store.change {
             try await Catalog.shared.assignFaces([f.id], person: person, name: name)
             await load()
         }

@@ -232,7 +232,6 @@ final class BatchTests: LibraryTestCase {
         store.undoManager.undo()
         XCTAssertFalse(store.undoManager.canUndo)
         let back = try await settled(ids)
-        knownBug("BUG-L2: 连按两次撤销时两批写入同时进行, 部分照片停在中间状态")
         XCTAssertEqual(back.map(\.exposure), Array(repeating: 0, count: 40))
     }
 
@@ -248,7 +247,6 @@ final class BatchTests: LibraryTestCase {
         store.undoManager.undo()
         store.undoManager.redo()
         let now = try await settled(ids)
-        knownBug("BUG-L1: 撤销整批后马上重做, 重做内容还没读出来, 整批编辑丢失")
         XCTAssertEqual(now.map(\.exposure), Array(repeating: 1, count: 6))
     }
 

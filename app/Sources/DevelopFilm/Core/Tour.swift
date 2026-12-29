@@ -320,14 +320,14 @@ import Vision
         let lib = dir.appending(path: "lib")
         try fm.createDirectory(at: lib, withIntermediateDirectories: true)
         do {
-            let (a, note) = try LibraryBackup.open(in: lib)
+            let (a, note) = try LibraryBackup.open(in: lib, cache: lib.appending(path: "cache"))
             _ = try await a.importItems([["path": "/x.jpg", "name": "x.jpg"]])
             try await LibraryBackup.make(a, in: lib)
             check(note == nil && LibraryBackup.list(in: lib).count == 1, "图库备份")
         }
         for tail in ["-wal", "-shm"] { try? fm.removeItem(atPath: lib.path + "/Library.db" + tail) }
         try Data(repeating: 0x5a, count: 8192).write(to: lib.appending(path: "Library.db"))
-        let (b, note) = try LibraryBackup.open(in: lib)
+        let (b, note) = try LibraryBackup.open(in: lib, cache: lib.appending(path: "cache"))
         let n = try await b.counts().all
         check(n == 1 && note != nil, "数据库损坏后自动恢复: \(note ?? "无提示")")
         let kept = try fm.contentsOfDirectory(atPath: lib.path).contains { $0.contains("损坏") }
