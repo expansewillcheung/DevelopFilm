@@ -23,6 +23,7 @@ enum SelfTest {
             try await t.people()
             try await t.recovery()
             try await t.huge()
+            try await CanonSelfTest.run(t.check)
             try await t.timings()
         } catch {
             t.check(false, "运行中断: \(error.localizedDescription)")
