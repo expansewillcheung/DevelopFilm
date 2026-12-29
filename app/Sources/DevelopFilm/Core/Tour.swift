@@ -127,6 +127,14 @@ import Vision
             } catch { print("    \(name): Vision 人脸检测报错 \(error)") }
         }
 
+        var byName: [String: AssetCell] = [:]
+        for c in store.cells { if let n = try await Catalog.shared.detail(c.id)?.name { byName[n] = c } }
+        if let a = byName["burst-1.jpg"], let b = byName["burst-2-blur.jpg"], let c = byName["burst-3.jpg"], let over = byName["over.jpg"] {
+            check(a.group != 0 && a.group == b.group && b.group == c.group, "三连拍归为一组")
+            check(b.suggestion == .reject && b.issues.contains(.blur), "糊片建议淘汰")
+            check([a, c].count { $0.suggestion == .pick } == 1, "组内只建议保留一张清晰的")
+            check(over.issues.contains(.overexposed) && over.suggestion != .pick, "过曝不建议选中")
+        } else { check(false, "缺少选片测试照片") }
         // 同名 RAW+JPEG 只显示一张
         check(store.cells.contains { $0.hasTwin }, "RAW+JPEG 已合并")
 

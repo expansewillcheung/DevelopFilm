@@ -121,8 +121,10 @@ pub fn judge(shots: &[Shot], strictness: f32) -> Vec<Verdict> {
         let mut j = i + 1;
         while j < shots.len() && shots[j].camera == shots[i].camera {
             let dt = shots[j].taken - shots[j - 1].taken;
-            let sim = cosine(&shots[j].print, &shots[j - 1].print);
-            let known = !shots[j].print.is_empty() && !shots[j - 1].print.is_empty();
+            // 与组内最近几张里最像的比: 中间夹一张糊片或闪光没亮的, 不应把一组连拍切成两半
+            let near = &shots[i.max(j.saturating_sub(8))..j];
+            let sim = near.iter().map(|s| cosine(&shots[j].print, &s.print)).fold(0.0, f32::max);
+            let known = !shots[j].print.is_empty() && near.iter().any(|s| !s.print.is_empty());
             // 连拍 1 秒内只要构图没大变; 1 分钟内需几乎相同
             if !(if known { (dt <= 1.0 && sim > 0.75) || (dt <= 60.0 && sim > 0.90) } else { dt <= 0.5 }) {
                 break;
@@ -138,7 +140,9 @@ pub fn judge(shots: &[Shot], strictness: f32) -> Vec<Verdict> {
         for (rank, &k) in order.iter().enumerate() {
             let s = &g[k];
             let fatal = s.issues & (issue::BLUR | issue::EYES_CLOSED) != 0;
-            sug[k] = if rank < keep && s.score >= pass && !fatal {
+            // 过曝无法挽回, 不主动建议选中, 留给人判断; 欠曝的 RAW 往往能救, 不受限
+            let doubtful = s.issues & (issue::OVEREXPOSED | issue::UTILITY | issue::LOOKING_AWAY) != 0;
+            sug[k] = if rank < keep && s.score >= pass && !fatal && !(doubtful && g.len() < 2) {
                 1
             } else if fatal || s.score < 0.25 + 0.15 * strictness || (rank >= keep && g.len() > 1) {
                 // 组内最佳即便有瑕疵也不直接淘汰, 留给人决定
@@ -204,6 +208,17 @@ mod tests {
     fn shot(id: i64, t: f64, score: f32, issues: u32, p: [f32; 2]) -> Shot {
         let mut p = p.to_vec(); normalize(&mut p);
         Shot { id, taken: t, score, issues, print: p, camera: "x".into() }
+    }
+    #[test]
+    fn blurry_frame_does_not_split_burst() {
+        let v = judge(&[shot(1, 0.0, 0.9, 0, [1.0, 0.0]), shot(2, 0.3, 0.2, issue::BLUR, [0.8, 0.6]), shot(3, 0.6, 0.8, 0, [1.0, -0.1])], 0.5);
+        assert_eq!(v.iter().map(|v| v.group).collect::<Vec<_>>(), [1, 1, 1]);
+        assert_eq!(v.iter().map(|v| v.suggestion).collect::<Vec<_>>(), [1, -1, -1]);
+    }
+    #[test]
+    fn overexposed_single_is_left_to_human() {
+        assert_eq!(judge(&[shot(1, 0.0, 0.75, issue::OVEREXPOSED, [1.0, 0.0])], 0.5)[0].suggestion, 0);
+        assert_eq!(judge(&[shot(1, 0.0, 0.75, issue::UNDEREXPOSED, [1.0, 0.0])], 0.5)[0].suggestion, 1);
     }
     #[test]
     fn burst_keeps_best_and_flags_rest() {

@@ -70,6 +70,9 @@ import Vision
     /// 返回是否已写入数据库 (包括标记为跳过)
     private nonisolated static func process(_ p: Catalog.Pending) async -> Bool {
         let url = URL(fileURLWithPath: p.path)
+        // 上两次都在分析这张时退出, 多半是它让系统框架崩溃
+        guard CrashGuard.shared.enter(p.id) else { return (try? await Catalog.shared.skipAnalysis(p.id)) != nil }
+        defer { CrashGuard.shared.leave(p.id) }
         do {
             var made = ImageSupport.thumbnail(url, pixel: 1600, embedded: p.raw)
             // 少数机型只内嵌很小的预览, 会被误判为模糊
@@ -81,6 +84,30 @@ import Vision
             return (try? await Catalog.shared.skipAnalysis(p.id)) != nil
         }
     }
+}
+
+/// 损坏的文件可能让 Vision / ImageIO 直接中止进程, 若不记录, 每次启动都会在同一张上再次崩溃。
+/// 分析前把编号写进文件, 完成后抹掉; 连续两次没能抹掉的照片不再分析。
+final class CrashGuard: @unchecked Sendable {
+    static let shared = CrashGuard()
+    private let lock = NSLock()
+    private let file = Catalog.supportDirectory.appending(path: "analyzing.json")
+    private var strikes: [Int64: Int]
+
+    init() { strikes = (try? JSONDecoder().decode([Int64: Int].self, from: Data(contentsOf: file))) ?? [:] }
+
+    func enter(_ id: Int64) -> Bool {
+        lock.withLock {
+            if strikes[id, default: 0] >= 2 { strikes[id] = nil; write(); return false }
+            strikes[id, default: 0] += 1
+            write()
+            return true
+        }
+    }
+    func leave(_ id: Int64) { lock.withLock { strikes[id] = nil; write() } }
+    /// 正常退出时打断的分析不算崩溃
+    func quit() { lock.withLock { try? FileManager.default.removeItem(at: file) } }
+    private func write() { try? JSONEncoder().encode(strikes).write(to: file) }
 }
 
 enum PhotoAnalyzer {

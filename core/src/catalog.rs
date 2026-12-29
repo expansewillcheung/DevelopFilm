@@ -336,7 +336,7 @@ fn read(c: &Connection, op: Op) -> R<Value> {
                 .unwrap_or(Value::Null)
         }
         Op::Edit { id } => json!(c.prepare_cached("SELECT edit FROM assets WHERE id=?")?.query_row([id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten()),
-        Op::Pending { limit } => list("SELECT id,path,raw FROM assets WHERE analyzed=0 AND trashed=0 ORDER BY id LIMIT ?", &[&limit], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"path":r.get::<_,String>(1)?,"raw":r.get::<_,bool>(2)?})))?,
+        Op::Pending { limit } => list(&format!("SELECT id,path,raw FROM assets a WHERE analyzed=0 AND trashed=0 AND NOT {HIDDEN_TWIN} ORDER BY id LIMIT ?"), &[&limit], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"path":r.get::<_,String>(1)?,"raw":r.get::<_,bool>(2)?})))?,
         Op::People => list(
             "SELECT p.id,p.name,count(DISTINCT f.asset) n,(SELECT g.asset||'|'||g.x||'|'||g.y||'|'||g.w||'|'||g.h FROM faces g JOIN assets a ON a.id=g.asset WHERE g.person=p.id AND a.trashed=0 ORDER BY g.quality DESC LIMIT 1) \
              FROM people p JOIN faces f ON f.person=p.id JOIN assets b ON b.id=f.asset AND b.trashed=0 GROUP BY p.id HAVING n>1 OR p.name IS NOT NULL ORDER BY p.name IS NULL, n DESC", &[], &|r| {
@@ -347,7 +347,7 @@ fn read(c: &Connection, op: Op) -> R<Value> {
         Op::Tags { limit } => list("SELECT tag,count(*) n FROM tags t JOIN assets a ON a.id=t.asset WHERE a.trashed=0 GROUP BY tag ORDER BY n DESC LIMIT ?", &[&limit], &|r| Ok(json!({"tag":r.get::<_,String>(0)?,"count":r.get::<_,i64>(1)?})))?,
         Op::Twins { ids } => json!(with_twins(c, ids, true)?),
         Op::Counts { pairs } => c
-            .prepare_cached(&format!("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0),max(batch) FROM assets a{}", if pairs { format!(" WHERE NOT {HIDDEN_TWIN}") } else { String::new() }))?
+            .prepare_cached(&format!("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0 AND NOT {HIDDEN_TWIN}),max(batch) FROM assets a{}", if pairs { format!(" WHERE NOT {HIDDEN_TWIN}") } else { String::new() }))?
             .query_row([], |r| {
                 let g = |i| -> R<i64> { Ok(r.get::<_, f64>(i)? as i64) };
                 Ok(json!({"all":g(0)?,"favorites":g(1)?,"picks":g(2)?,"rejects":g(3)?,"unreviewed":g(4)?,"edited":g(5)?,"trash":g(6)?,"pending":g(7)?,"last_batch":r.get::<_,Option<i64>>(8)?.unwrap_or(0)}))
@@ -407,8 +407,10 @@ fn write(c: &Connection, op: Op) -> R<Value> {
         Op::SkipAnalysis { id } => json!(exec("UPDATE assets SET analyzed=1 WHERE id=?", &[&id])?),
         Op::ResetAnalysis => json!(exec("UPDATE assets SET analyzed=0", &[])?),
         Op::Judge { strictness } => {
+            // 有同名 RAW 的 JPEG 不参与: 否则两者会被当成连拍, 其中一张被建议淘汰
+            exec(&format!("UPDATE assets AS a SET grp=0,suggestion=0,issues=issues&~128 WHERE {HIDDEN_TWIN} AND (grp<>0 OR suggestion<>0)"), &[])?;
             let shots: Vec<Shot> = c
-                .prepare_cached("SELECT a.id,a.taken,a.score,a.issues,coalesce(a.camera,''),p.v FROM assets a LEFT JOIN prints p ON p.asset=a.id WHERE a.analyzed=1 AND a.trashed=0 ORDER BY 5,a.taken,a.id")?
+                .prepare_cached(&format!("SELECT a.id,a.taken,a.score,a.issues,coalesce(a.camera,''),p.v FROM assets a LEFT JOIN prints p ON p.asset=a.id WHERE a.analyzed=1 AND a.trashed=0 AND NOT {HIDDEN_TWIN} ORDER BY 5,a.taken,a.id"))?
                 .query_map([], |r| Ok(Shot { id: r.get(0)?, taken: r.get(1)?, score: r.get(2)?, issues: r.get(3)?, camera: r.get(4)?, print: r.get::<_, Option<Vec<u8>>>(5)?.map(|b| unblob(&b)).unwrap_or_default() }))?
                 .collect::<R<_>>()?;
             // 只写有变化的行, 重复评判几乎零写入
@@ -420,7 +422,11 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             json!(n)
         }
         // 人工标记优先, AI 建议不覆盖
-        Op::AcceptSuggestions { ids } => json!(exec(&format!("UPDATE assets SET flag=suggestion WHERE flag=0 AND suggestion<>0 AND id {IN_IDS}"), &[&ids_json(&ids)])?),
+        Op::AcceptSuggestions { ids } => {
+            let n = exec(&format!("UPDATE assets SET flag=suggestion WHERE flag=0 AND suggestion<>0 AND id {IN_IDS}"), &[&ids_json(&ids)])?;
+            exec(&format!("UPDATE assets AS a SET flag=(SELECT r.flag FROM assets r WHERE r.stem=a.stem AND r.raw=1 AND r.trashed=a.trashed) WHERE a.flag=0 AND {HIDDEN_TWIN} AND a.stem IN (SELECT stem FROM assets WHERE id {IN_IDS})"), &[&ids_json(&ids)])?;
+            json!(n)
+        }
         Op::Cluster { threshold } => {
             let rows: Vec<(i64, Vec<f32>, f32, Option<i64>, bool)> = c
                 .prepare_cached("SELECT f.id,f.v,f.quality,f.person,p.name IS NOT NULL FROM faces f LEFT JOIN people p ON p.id=f.person WHERE f.v IS NOT NULL")?
@@ -529,6 +535,21 @@ mod tests {
         c.call(r#"{"op":"mark","ids":[1],"trashed":true,"pairs":true}"#).unwrap();
         assert_eq!(ids(c, on("all")), [3, 4]);
         assert_eq!(c.call(r#"{"op":"twins","ids":[1]}"#).unwrap(), json!([1, 2]));
+    }
+    #[test]
+    fn twins_are_not_a_burst() {
+        let t = open("tw"); let c = &t.0;
+        c.call(r#"{"op":"import","items":[{"path":"/a/X.CR3","name":"X","raw":true,"taken":5},{"path":"/a/X.JPG","name":"X","taken":5}]}"#).unwrap();
+        assert_eq!(c.call(r#"{"op":"pending","limit":9}"#).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(c.call(r#"{"op":"counts"}"#).unwrap()["pending"], 1);
+        for id in [1, 2] {
+            c.call(&json!({"op":"save_analysis","id":id,"metrics":{"sharp":0.9,"aesthetic":0.6},"faces":[],"tags":[],"print":"AACAPwAAAAA="}).to_string()).unwrap();
+        }
+        c.call(r#"{"op":"judge","strictness":0.5}"#).unwrap();
+        let v = c.query(&f("all")).unwrap();
+        assert!(v.iter().all(|c| c.group == 0 && c.suggestion >= 0 && c.issues == 0));
+        c.call(r#"{"op":"accept_suggestions","ids":[1]}"#).unwrap();
+        assert_eq!(ids(c, f("picks")).len(), 2);
     }
     #[test]
     fn ids_are_never_reused() {
