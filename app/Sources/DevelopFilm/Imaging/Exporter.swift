@@ -38,6 +38,10 @@ final class Exporter: Sendable {
     static let shared = Exporter()
 
     func export(_ ids: [Int64], options o: ExportOptions, to folder: URL, progress: @escaping @MainActor @Sendable (Int, Int) -> Void) async -> [ExportFailure] {
+        // 先确认能写入, 免得逐张渲染完才全部失败
+        guard FileManager.default.isWritableFile(atPath: folder.path(percentEncoded: false)) else {
+            return [ExportFailure(name: folder.lastPathComponent, reason: "文件夹不存在或没有写入权限, 没有导出任何照片。")]
+        }
         var failures: [ExportFailure] = []
         // 逐张处理: 单张全尺寸已占满 GPU, 并行只会抬高内存峰值
         for (i, id) in ids.enumerated() {

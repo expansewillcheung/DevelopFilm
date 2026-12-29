@@ -55,7 +55,9 @@ final class LibraryStore {
     var showImport = false
     var showExport = false
     var pendingImport: [URL] = []
-    var errorMessage: String?
+    var errorMessage: String? { didSet { if errorMessage == nil { errorTitle = Self.failed } } }
+    private(set) var errorTitle = LibraryStore.failed
+    private static let failed = "无法完成操作"
     /// 批量任务进度 (完成数, 总数, 标题)
     var batch: (done: Int, total: Int, title: String)?
     @ObservationIgnored private var batchTask: Task<Void, Never>?
@@ -477,7 +479,24 @@ final class LibraryStore {
         }
     }
 
-    func present(_ error: Error) { errorMessage = error.localizedDescription }
+    func present(_ error: Error) {
+        // EditorMessage 是给用户的提示, 不是故障
+        errorTitle = error is EditorMessage ? "提示" : Self.failed
+        errorMessage = error.localizedDescription
+    }
+    func inform(_ title: String, _ text: String) { (errorTitle, errorMessage) = (title, text) }
+
+    /// 原文件被移动后, 让用户指出新的文件夹
+    func findMissing() {
+        let p = NSOpenPanel()
+        (p.canChooseDirectories, p.canChooseFiles, p.prompt) = (true, false, "查找")
+        p.message = "选择照片现在所在的文件夹 (含子文件夹), 会按文件名与大小找回, 编辑与评分保持不变。"
+        guard p.runModal() == .OK, let u = p.url else { return }
+        perform {
+            let r = try await Catalog.shared.relocateMissing(in: u)
+            self.inform("查找完成", r.found + r.missing == 0 ? "没有丢失的照片。" : "找回 \(r.found) 张, 仍缺少 \(r.missing) 张。")
+        }
+    }
 
     // MARK: 键盘 (左手区: P/X/U 标记, 1–5 评分, 空格/回车)
 
@@ -485,7 +504,7 @@ final class LibraryStore {
     func handleKey(_ e: NSEvent) -> Bool {
         guard !isEditing, !showImport, !showExport, errorMessage == nil,
               let window = e.window, !(window is NSPanel), window.sheetParent == nil, window.attachedSheet == nil,
-              window.identifier?.rawValue.contains("Settings") != true,
+              window.identifier?.rawValue.contains("Settings") != true, window.identifier?.rawValue.contains("shortcuts") != true,
               !(window.firstResponder is NSText),
               e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         if case .people = sidebar { return false }

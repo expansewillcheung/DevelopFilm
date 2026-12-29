@@ -23,6 +23,11 @@ struct DevelopFilmApp: App {
         .defaultSize(width: 1440, height: 900)
         .commands { LibraryCommands() }
 
+        Window("键盘快捷键", id: "shortcuts") { ShortcutsView() }
+            .windowResizability(.contentSize)
+            .restorationBehavior(.disabled)
+            .defaultLaunchBehavior(.suppressed)
+
         Settings { SettingsView() }
     }
 }
@@ -47,8 +52,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pressure = source
         Task { @MainActor in
             await LibraryStore.shared.reload()
+            if let n = Catalog.openNote { LibraryStore.shared.inform("图库已恢复", n) }
             if UITour.isRequested { UITour.start(); return }
             AnalysisQueue.shared.start()
+            await LibraryBackup.daily()
         }
     }
 
@@ -86,6 +93,12 @@ struct LibraryCommands: Commands {
             Button("在访达中显示", systemImage: "folder") { store.revealInFinder() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(!hasTarget)
+        }
+        CommandGroup(after: .importExport) {
+            Button("查找丢失的照片…", systemImage: "questionmark.folder") { store.findMissing() }
+        }
+        CommandGroup(replacing: .help) {
+            Button("键盘快捷键", systemImage: "keyboard") { openWindow(id: "shortcuts") }.keyboardShortcut("/")
         }
         CommandGroup(replacing: .undoRedo) {
             Button("撤销", systemImage: "arrow.uturn.backward") { undo(redo: false) }.keyboardShortcut("z")

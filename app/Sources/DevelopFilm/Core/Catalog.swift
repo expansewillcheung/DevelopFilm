@@ -1,4 +1,5 @@
 import CDFCore
+import AppKit
 import Foundation
 
 enum Flag: Int8, Codable, Sendable { case reject = -1, none = 0, pick = 1 }
@@ -259,10 +260,29 @@ final class Catalog: @unchecked Sendable {
         let args = CommandLine.arguments
         // --library <文件> 可打开另一个图库 (测试用)
         let path = args.firstIndex(of: "--library").flatMap { args.indices.contains($0 + 1) ? URL(fileURLWithPath: args[$0 + 1]) : nil }
-        do { return try Catalog(url: path ?? supportDirectory.appending(path: "Library.db")) } catch {
-            fatalError("无法打开图库数据库: \(error.localizedDescription)")
+        do {
+            if let path { return try Catalog(url: path) }
+            let r = try LibraryBackup.open(in: supportDirectory)
+            openNote = r.note
+            return r.catalog
+        } catch {
+            // 权限或磁盘问题: 说明原因后退出, 不能带着空图库继续
+            let text = "无法打开图库: \(error.localizedDescription)"
+            FileHandle.standardError.write(Data((text + "\n").utf8))
+            func show() {
+                MainActor.assumeIsolated {
+                    let a = NSAlert()
+                    (a.messageText, a.informativeText) = ("无法打开图库", "\(error.localizedDescription)\n\n位置: \(supportDirectory.path)\n请检查磁盘空间与文件夹权限后重试。")
+                    a.runModal()
+                }
+            }
+            if Thread.isMainThread { show() } else { DispatchQueue.main.sync(execute: show) }
+            exit(1)
         }
     }()
+
+    /// 打开图库时做过恢复, 需要告诉用户
+    nonisolated(unsafe) static var openNote: String?
 
     private let handle: OpaquePointer
     private let queue = DispatchQueue(label: "DevelopFilm.catalog", qos: .userInitiated, attributes: .concurrent)
@@ -336,6 +356,31 @@ final class Catalog: @unchecked Sendable {
     func acceptSuggestions(_ ids: [Int64]) async throws { try await run(["op": "accept_suggestions", "ids": ids]) }
     func recluster() async throws { try await run(["op": "cluster", "threshold": Double(FaceEmbedder.shared.clusterThreshold)]) }
     func resetAnalysis() async throws { try await run(["op": "reset_analysis"]) }
+    func backup(to url: URL) async throws { try await run(["op": "backup", "to": url.path(percentEncoded: false)], quiet: true) }
+
+    /// 原文件被移动或改了上级文件夹时, 在 folder 里按「文件名 + 大小」找回。返回找回数与仍然缺失数。
+    func relocateMissing(in folder: URL) async throws -> (found: Int, missing: Int) {
+        struct Item: Decodable, Sendable { let id: Int64; let path: String; let name: String; let size: Int }
+        let all: [Item] = try await call(["op": "paths"])
+        let moves = await Task.detached { () -> (missing: Int, items: [(Int64, URL)]) in
+            let fm = FileManager.default
+            let missing = all.filter { !fm.fileExists(atPath: $0.path) }
+            guard !missing.isEmpty else { return (0, []) }
+            let names = Set(missing.map { $0.name.lowercased() })
+            var seen: [String: URL] = [:]
+            let e = fm.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles, .skipsPackageDescendants])
+            while let u = e?.nextObject() as? URL {
+                let name = u.lastPathComponent.lowercased()
+                guard names.contains(name), let size = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize else { continue }
+                if seen["\(size)/\(name)"] == nil { seen["\(size)/\(name)"] = u.resolvingSymlinksInPath() }
+            }
+            return (missing.count, missing.compactMap { m in seen["\(m.size)/\(m.name.lowercased())"].map { (m.id, $0) } })
+        }.value
+        guard !moves.items.isEmpty else { return (0, moves.missing) }
+        let n: Int = try await call(["op": "relocate", "items": moves.items.map { ["id": $0.0, "path": $0.1.path(percentEncoded: false), "name": $0.1.lastPathComponent] }])
+        notify()
+        return (n, moves.missing - n)
+    }
     func compact() async throws { try await run(["op": "compact"], quiet: true) }
 
     /// 从图库移除记录。只有 moveFilesToTrash 为 true 时才把原文件移到废纸篓 (可从废纸篓恢复)。

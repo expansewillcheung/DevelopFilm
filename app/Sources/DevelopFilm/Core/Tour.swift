@@ -218,6 +218,22 @@ import Vision
             check(bad.isEmpty, String(format: "%@  %.0f ms %@", "\(format)", (CACurrentMediaTime() - t) * 1000, bad.first?.reason ?? ""))
         }
 
+        try await trouble()
+
+        // 单独取一次调用栈, 不影响上面的计时
+        if env["CI"] != nil {
+            store.openAsset = s.assetID
+            try await Task.sleep(for: .seconds(1))
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+            p.arguments = ["\(ProcessInfo.processInfo.processIdentifier)", "2", "1", "-mayDie", "-file", output.appending(path: "return-grid.txt").path]
+            (p.standardOutput, p.standardError) = (FileHandle.nullDevice, FileHandle.nullDevice)
+            try? p.run()
+            try await Task.sleep(for: .milliseconds(900))
+            store.openAsset = nil
+            while p.isRunning { try await Task.sleep(for: .milliseconds(50)) }
+        }
+
         print("\n大图库 (5 万条)")
         let items = (0..<50000).map { n -> [String: Any] in
             ["path": "/nonexistent/\(n).jpg", "name": "\(n).jpg", "size": n, "mtime": 0, "taken": Double(n) * 60, "width": 6000, "height": 4000, "raw": false]
@@ -253,6 +269,57 @@ import Vision
             try? p.run()
             while p.isRunning { try await Task.sleep(for: .milliseconds(50)) }
         }
+    }
+
+    /// 损坏、丢失、重名、不可写、数据库损坏
+    private static func trouble() async throws {
+        print("\n异常情况")
+        let fm = FileManager.default, dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let (bad, found, out) = (dir.appending(path: "bad"), dir.appending(path: "found/sub"), dir.appending(path: "out"))
+        for u in [bad, found, out] { try fm.createDirectory(at: u, withIntermediateDirectories: true) }
+        defer { try? fm.removeItem(at: dir) }
+        guard let c = LibraryStore.shared.cells.first(where: { !$0.isRaw }), let good = try await Catalog.shared.detail(c.id) else { return check(false, "没有可用照片") }
+        let data = try Data(contentsOf: good.url), ext = good.url.pathExtension
+        try Data().write(to: bad.appending(path: "empty.jpg"))
+        try Data("这不是照片".utf8).write(to: bad.appending(path: "text.jpg"))
+        try data.prefix(data.count / 3).write(to: bad.appending(path: "cut.\(ext)"))
+        let moved = bad.appending(path: "moved.\(ext)")
+        try data.write(to: moved)
+        let r = try await Importer.shared.importItems([bad], mode: .reference) { _ in }
+        check(r.failed.count >= 2 && r.added >= 1, "坏文件不影响其余照片: 导入 \(r.added), 拒绝 \(r.failed.count)")
+        await wait("残缺照片不会卡住分析", 30) { (LibraryStore.shared.counts?.pending ?? 1) == 0 && !AnalysisQueue.shared.isRunning }
+
+        await LibraryStore.shared.reload()
+        var id: Int64?
+        for x in LibraryStore.shared.cells { if try await Catalog.shared.detail(x.id)?.name == moved.lastPathComponent { id = x.id } }
+        guard let id else { return check(false, "找不到刚导入的照片") }
+        try fm.moveItem(at: moved, to: found.appending(path: moved.lastPathComponent))
+        let lost = await Exporter.shared.export([id], options: .init(), to: out) { _, _ in }
+        check(lost.count == 1 && lost[0].reason.contains("找不到原文件"), "原文件丢失时给出说明")
+        let back = try await Catalog.shared.relocateMissing(in: dir.appending(path: "found"))
+        check(back.found == 1, "找回移动过的照片: \(back.found), 仍缺 \(back.missing)")
+        let once = await Exporter.shared.export([id, id], options: .init(), to: out) { _, _ in }
+        let files = try fm.contentsOfDirectory(atPath: out.path)
+        check(once.isEmpty && files.count == 2, "导出同名文件自动加序号: \(files.sorted().joined(separator: ", "))")
+        let denied = await Exporter.shared.export([id], options: .init(), to: dir.appending(path: "不存在")) { _, _ in }
+        check(denied.count == 1, "目标文件夹不可用时立即说明")
+
+        // 数据库: 备份 → 写坏 → 重新打开应自动恢复
+        let lib = dir.appending(path: "lib")
+        try fm.createDirectory(at: lib, withIntermediateDirectories: true)
+        do {
+            let (a, note) = try LibraryBackup.open(in: lib)
+            _ = try await a.importItems([["path": "/x.jpg", "name": "x.jpg"]])
+            try await LibraryBackup.make(a, in: lib)
+            check(note == nil && LibraryBackup.list(in: lib).count == 1, "图库备份")
+        }
+        for tail in ["-wal", "-shm"] { try? fm.removeItem(atPath: lib.path + "/Library.db" + tail) }
+        try Data(repeating: 0x5a, count: 8192).write(to: lib.appending(path: "Library.db"))
+        let (b, note) = try LibraryBackup.open(in: lib)
+        let n = try await b.counts().all
+        check(n == 1 && note != nil, "数据库损坏后自动恢复: \(note ?? "无提示")")
+        let kept = try fm.contentsOfDirectory(atPath: lib.path).contains { $0.contains("损坏") }
+        check(kept, "损坏的文件已保留")
     }
 
     /// 磨皮只应作用于皮肤: 头部以上高度、两侧的背景必须保持不变

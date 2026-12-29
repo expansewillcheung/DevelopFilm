@@ -70,6 +70,8 @@ private struct AISettings: View {
 }
 
 private struct StorageSettings: View {
+    @State private var backups: [URL] = []
+    @State private var restoring: URL?
     @State private var usage: UInt64?
     @State private var budget = Double(ThumbnailService.shared.budget) / 1e9
     @State private var database: Int64 = 0
@@ -107,6 +109,14 @@ private struct StorageSettings: View {
                         message = "已完成, 释放 \(max(0, before - database).formatted(.byteCount(style: .file)))。"
                     }
                 }
+                LabeledContent("最近备份") { Text(backups.first.flatMap(LibraryBackup.date)?.formatted(date: .abbreviated, time: .shortened) ?? "还没有") }
+                Button("立即备份") { run("正在备份…") { try await LibraryBackup.make(); message = "已备份。" } }
+                Menu("从备份恢复") {
+                    ForEach(backups, id: \.self) { b in Button(LibraryBackup.date(of: b)?.formatted() ?? b.lastPathComponent) { restoring = b } }
+                }
+                .fixedSize()
+                .disabled(backups.isEmpty)
+                Text("每天自动备份一次, 保留最近 \(LibraryBackup.keep) 份。备份包含编辑、评分、人物与相簿, 不含照片原文件。").font(.callout).foregroundStyle(.secondary)
                 Button("在访达中显示图库文件夹") { NSWorkspace.shared.activateFileViewerSelecting([Catalog.supportDirectory]) }
             }
             if let busy { HStack { ProgressView().controlSize(.small); Text(busy) } }
@@ -115,6 +125,12 @@ private struct StorageSettings: View {
         .formStyle(.grouped)
         .disabled(busy != nil)
         .task { await refresh() }
+        .alert("恢复到这份备份?", isPresented: present($restoring), presenting: restoring) { b in
+            Button("恢复并退出") {
+                do { try LibraryBackup.scheduleRestore(b); NSApp.terminate(nil) } catch { message = "失败: \(error.localizedDescription)" }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in Text("DevelopFilm 会退出, 重新打开后生效。当前图库会改名保留, 不会删除。") }
     }
 
     private func run(_ title: String, _ work: @escaping @MainActor () async throws -> Void) {
@@ -128,6 +144,7 @@ private struct StorageSettings: View {
     }
 
     private func refresh() async {
+        backups = LibraryBackup.list()
         usage = await ThumbnailService.shared.usage()
         let files = (try? FileManager.default.contentsOfDirectory(at: Catalog.supportDirectory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         // 只算数据库及其 -wal/-shm, 不含 LUT 等子目录

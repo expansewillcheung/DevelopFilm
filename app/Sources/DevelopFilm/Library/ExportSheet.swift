@@ -124,7 +124,7 @@ struct ExportSheet: View {
         VStack(spacing: 14) {
             Image(systemName: failures.isEmpty && !cancelled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 44)).foregroundStyle(failures.isEmpty && !cancelled ? .green : .orange).accessibilityHidden(true)
-            Text(cancelled ? "已停止导出, 完成的照片已保留" : failures.isEmpty ? "已导出 \(ids.count) 张照片" : "\(failures.count) 张照片导出失败").font(.title2.bold())
+            Text(cancelled ? "已停止导出, 完成的照片已保留" : failures.isEmpty ? "已导出 \(ids.count) 张照片" : "\(failures.count) 项导出失败").font(.title2.bold())
             if !failures.isEmpty {
                 List(failures, id: \.self) { f in
                     VStack(alignment: .leading) { Text(f.name).bold(); Text(f.reason).font(.callout).foregroundStyle(.secondary) }.textSelection(.enabled)

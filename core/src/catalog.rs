@@ -100,6 +100,7 @@ fn with_twins(c: &Connection, ids: Vec<i64>, pairs: bool) -> R<Vec<i64>> {
 pub struct Catalog {
     write: Mutex<Connection>,
     read: Mutex<Connection>,
+    path: std::path::PathBuf,
 }
 
 #[derive(Deserialize, Default)]
@@ -173,7 +174,15 @@ enum Op {
     /// 只删除图库记录, 返回路径; 是否移动原文件到废纸篓由界面决定
     Remove { ids: Vec<i64> },
     Compact,
+    /// 生成一份完整一致的副本; 源库有损坏时会失败, 不会产生坏备份
+    Backup { to: String },
+    /// 全部照片的位置, 供查找移动过的文件
+    Paths,
+    Relocate { items: Vec<Moved> },
 }
+
+#[derive(Deserialize)]
+struct Moved { id: i64, path: String, name: String }
 
 fn floats(b64: &str) -> Vec<f32> {
     let mut out = Vec::with_capacity(b64.len() * 3 / 4);
@@ -223,7 +232,7 @@ impl Catalog {
         migrate(&mut w)?;
         let r = connect(path)?;
         r.execute_batch("PRAGMA query_only=ON;")?;
-        Ok(Catalog { write: Mutex::new(w), read: Mutex::new(r) })
+        Ok(Catalog { write: Mutex::new(w), read: Mutex::new(r), path: path.into() })
     }
 
     pub fn query(&self, f: &Filter) -> R<Vec<Cell>> {
@@ -300,9 +309,17 @@ impl Catalog {
     }
 
     fn run(&self, op: Op) -> R<Value> {
-        let read_only = matches!(op, Op::Detail { .. } | Op::Edit { .. } | Op::Pending { .. } | Op::People | Op::Albums | Op::Tags { .. } | Op::Twins { .. } | Op::Counts { .. });
+        let read_only = matches!(op, Op::Detail { .. } | Op::Edit { .. } | Op::Pending { .. } | Op::People | Op::Albums | Op::Tags { .. } | Op::Paths | Op::Twins { .. } | Op::Counts { .. });
         if read_only {
             return read(&self.read.lock().unwrap(), op);
+        }
+        if let Op::Backup { to } = &op {
+            // 用独立连接, 备份期间不挡住界面查询与写入
+            let part = format!("{to}.part");
+            let _ = std::fs::remove_file(&part);
+            connect(&self.path)?.execute("VACUUM INTO ?", [&part])?;
+            std::fs::rename(&part, to).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            return Ok(json!(null));
         }
         if let Op::Compact = op {
             self.write.lock().unwrap().execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;")?;
@@ -345,6 +362,11 @@ fn read(c: &Connection, op: Op) -> R<Value> {
             })?,
         Op::Albums => list("SELECT id,name,(SELECT count(*) FROM album_assets x JOIN assets a ON a.id=x.asset WHERE x.album=albums.id AND a.trashed=0) FROM albums ORDER BY name COLLATE NOCASE", &[], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"count":r.get::<_,i64>(2)?})))?,
         Op::Tags { limit } => list("SELECT tag,count(*) n FROM tags t JOIN assets a ON a.id=t.asset WHERE a.trashed=0 GROUP BY tag ORDER BY n DESC LIMIT ?", &[&limit], &|r| Ok(json!({"tag":r.get::<_,String>(0)?,"count":r.get::<_,i64>(1)?})))?,
+        Op::Paths => {
+            let mut q = c.prepare_cached("SELECT id,path,name,size FROM assets")?;
+            let v = q.query_map([], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "path": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "size": r.get::<_, i64>(3)?})))?;
+            json!(v.collect::<R<Vec<_>>>()?)
+        }
         Op::Twins { ids } => json!(with_twins(c, ids, true)?),
         Op::Counts { pairs } => c
             .prepare_cached(&format!("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0 AND NOT {HIDDEN_TWIN}),max(batch) FROM assets a{}", if pairs { format!(" WHERE NOT {HIDDEN_TWIN}") } else { String::new() }))?
@@ -477,6 +499,15 @@ fn write(c: &Connection, op: Op) -> R<Value> {
         Op::DeleteAlbum { id } => json!(exec("DELETE FROM albums WHERE id=?", &[&id])?),
         Op::AddToAlbum { id, ids } => json!(exec("INSERT OR IGNORE INTO album_assets SELECT ?2,value FROM json_each(?1)", &[&ids_json(&ids), &id])?),
         Op::RemoveFromAlbum { id, ids } => json!(exec(&format!("DELETE FROM album_assets WHERE album=?2 AND asset {IN_IDS}"), &[&ids_json(&ids), &id])?),
+        Op::Relocate { items } => {
+            // 新位置若已作为另一张照片导入过, 保持原样, 不合并
+            let mut up = c.prepare_cached("UPDATE OR IGNORE assets SET path=?,name=?,stem=? WHERE id=?")?;
+            let mut n = 0;
+            for i in &items {
+                n += up.execute(params![i.path, i.name, stem(&i.path), i.id])?;
+            }
+            json!(n)
+        }
         Op::Remove { ids } => {
             let j = ids_json(&ids);
             let paths: Vec<String> = c.prepare_cached(&format!("SELECT path FROM assets WHERE id {IN_IDS}"))?.query_map([&j], |r| r.get(0))?.collect::<R<_>>()?;
@@ -550,6 +581,17 @@ mod tests {
         assert!(v.iter().all(|c| c.group == 0 && c.suggestion >= 0 && c.issues == 0));
         c.call(r#"{"op":"accept_suggestions","ids":[1]}"#).unwrap();
         assert_eq!(ids(c, f("picks")).len(), 2);
+    }
+    #[test]
+    fn backup_and_relocate() {
+        let t = open("b"); let c = &t.0;
+        c.call(r#"{"op":"import","items":[{"path":"/a/X.CR3","name":"X.CR3","raw":true},{"path":"/b/X.JPG","name":"X.JPG"}]}"#).unwrap();
+        assert_eq!(c.call(r#"{"op":"relocate","items":[{"id":2,"path":"/a/X.JPG","name":"X.JPG"},{"id":1,"path":"/a/X.JPG","name":"X.JPG"}]}"#).unwrap(), 1);
+        assert_eq!(ids(c, Filter { pairs: true, ..f("all") }), [1]);
+        let to = t.1.join("copy.db");
+        c.call(&json!({"op":"backup","to":to}).to_string()).unwrap();
+        let b = Catalog::open(&to).unwrap();
+        assert_eq!(b.call(r#"{"op":"paths"}"#).unwrap(), c.call(r#"{"op":"paths"}"#).unwrap());
     }
     #[test]
     fn ids_are_never_reused() {

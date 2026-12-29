@@ -21,7 +21,7 @@ struct RootView: View {
         } isTargeted: { isDropTarget = $0 && store.draggedIDs.isEmpty }
         .sheet(isPresented: $store.showImport) { ImportSheet() }
         .sheet(isPresented: $store.showExport) { ExportSheet(ids: store.targets) }
-        .alert("出错了", isPresented: Binding { store.errorMessage != nil } set: { if !$0 { store.errorMessage = nil } }) {
+        .alert(store.errorTitle, isPresented: Binding { store.errorMessage != nil } set: { if !$0 { store.errorMessage = nil } }) {
             Button("好") {}
         } message: {
             Text(store.errorMessage ?? "")

@@ -153,7 +153,7 @@ final class RawDecoder: @unchecked Sendable {
 
     private func decode(_ k: Key) async throws -> (RenderSource, CIRAWDecoderVersion?) {
         let url = URL(fileURLWithPath: k.path)
-        guard FileManager.default.isReadableFile(atPath: k.path) else { throw CatalogError(message: "找不到原文件: \(k.path)") }
+        guard FileManager.default.isReadableFile(atPath: k.path) else { throw CatalogError(message: "找不到原文件: \(k.path)\n\n若照片换了位置, 可用「文件 › 查找丢失的照片…」找回; 若在外接硬盘上, 请先连接硬盘。") }
         guard ImageSupport.isRaw(url) else { return (try await decodeImage(url, k), nil) }
         guard let probe = CIRAWFilter(imageURL: url) else { throw CatalogError(message: "系统不支持此 RAW 格式: \(url.lastPathComponent)") }
         var last: Error = CatalogError(message: "RAW 解码失败: \(url.lastPathComponent)")
