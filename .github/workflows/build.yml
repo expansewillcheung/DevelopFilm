@@ -1,0 +1,23 @@
+name: build
+# macOS runner 按 10 倍计费, 所以只在源码变化时触发, 并取消被新提交取代的运行
+on:
+  push:
+    paths: ["app/**", "core/**", "scripts/**", ".github/workflows/build.yml"]
+  workflow_dispatch:
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Metal 工具链
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: 构建
+        run: scripts/build.sh
+      - name: 自检 (GPU 对照 CPU 参考实现)
+        run: build/DevelopFilm.app/Contents/MacOS/DevelopFilm --self-test

@@ -1,0 +1,415 @@
+import CDFCore
+import Foundation
+
+enum Flag: Int8, Codable, Sendable { case reject = -1, none = 0, pick = 1 }
+
+/// 与 core/src/cull.rs 的 issue 位一致。
+struct Issues: OptionSet, Hashable, Sendable {
+    let rawValue: UInt32
+    static let blur = Issues(rawValue: 1)
+    static let eyesClosed = Issues(rawValue: 2)
+    static let lookingAway = Issues(rawValue: 4)
+    static let overexposed = Issues(rawValue: 8)
+    static let underexposed = Issues(rawValue: 16)
+    static let smudge = Issues(rawValue: 32)
+    static let utility = Issues(rawValue: 64)
+    static let duplicate = Issues(rawValue: 128)
+
+    static let names: [(Issues, String)] = [
+        (.blur, "失焦或模糊"), (.eyesClosed, "闭眼"), (.lookingAway, "视线偏离"), (.overexposed, "过曝"),
+        (.underexposed, "欠曝"), (.smudge, "镜头脏污"), (.utility, "截图或票据"), (.duplicate, "同组有更好的"),
+    ]
+    var labels: [String] { Issues.names.filter { contains($0.0) }.map(\.1) }
+}
+
+struct AssetCell: Hashable, Identifiable, Sendable {
+    let id: Int64
+    var taken: Date
+    var group: Int64
+    var width: Int
+    var height: Int
+    var issues: Issues
+    var score: Float
+    var rating: Int
+    var flag: Flag
+    var suggestion: Flag
+    var isRaw: Bool
+    var isEdited: Bool
+    var isFavorite: Bool
+    var isAnalyzed: Bool
+    var version: UInt32
+
+    init(_ c: DFCell) {
+        id = c.id
+        taken = Date(timeIntervalSince1970: c.taken)
+        group = c.group
+        width = Int(c.width)
+        height = Int(c.height)
+        issues = Issues(rawValue: c.issues)
+        score = c.score
+        rating = Int(c.rating)
+        flag = Flag(rawValue: c.flag) ?? .none
+        suggestion = Flag(rawValue: c.suggestion) ?? .none
+        isRaw = c.bits & 1 != 0
+        isEdited = c.bits & 2 != 0
+        isFavorite = c.bits & 4 != 0
+        isAnalyzed = c.bits & 8 != 0
+        version = c.version
+    }
+}
+
+enum AssetScope: Hashable, Sendable {
+    case all, favorites, picks, rejects, unreviewed, edited, trash
+    case album(Int64), person(Int64), batch(Int64), group(Int64)
+
+    fileprivate var parts: (String, Int64) {
+        switch self {
+        case .all: ("all", 0)
+        case .favorites: ("favorites", 0)
+        case .picks: ("picks", 0)
+        case .rejects: ("rejects", 0)
+        case .unreviewed: ("unreviewed", 0)
+        case .edited: ("edited", 0)
+        case .trash: ("trash", 0)
+        case .album(let i): ("album", i)
+        case .person(let i): ("person", i)
+        case .batch(let i): ("batch", i)
+        case .group(let i): ("group", i)
+        }
+    }
+}
+
+struct AssetFilter: Encodable, Hashable, Sendable {
+    typealias Scope = AssetScope
+    enum Kind: String, Encodable, Hashable, Sendable, CaseIterable { case any = "", raw, other }
+    enum Sort: String, Encodable, Hashable, Sendable, CaseIterable { case taken, score, name, added }
+
+    var scope = AssetScope.all
+    var text = ""
+    var minRating = 0
+    var tag = ""
+    var kind = Kind.any
+    var issues: Issues = []
+    var sort = Sort.taken
+    var ascending = false
+
+    private enum Keys: String, CodingKey { case scope, id, text, min_rating, tag, kind, issues, sort, ascending }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        let (name, id) = scope.parts
+        try c.encode(name, forKey: .scope)
+        try c.encode(id, forKey: .id)
+        try c.encode(text, forKey: .text)
+        try c.encode(minRating, forKey: .min_rating)
+        try c.encode(tag, forKey: .tag)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(issues.rawValue, forKey: .issues)
+        try c.encode(sort, forKey: .sort)
+        try c.encode(ascending, forKey: .ascending)
+    }
+}
+
+struct Face: Decodable, Hashable, Sendable {
+    /// 原图 UV, 左上原点
+    let rect: CGRect
+    let quality: Float
+    let eyesOpen: Float
+    let gaze: Float
+    let sharp: Float
+    let person: Int64?
+    let name: String?
+
+    private enum Keys: String, CodingKey { case rect, quality, eyes, gaze, sharp, person, name }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        rect = CGRect(uv: try c.decode([Double].self, forKey: .rect))
+        quality = try c.decode(Float.self, forKey: .quality)
+        eyesOpen = try c.decode(Float.self, forKey: .eyes)
+        gaze = try c.decode(Float.self, forKey: .gaze)
+        sharp = try c.decode(Float.self, forKey: .sharp)
+        person = try c.decodeIfPresent(Int64.self, forKey: .person)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+    }
+}
+
+struct AssetDetail: Decodable, Identifiable, Hashable, Sendable {
+    let id: Int64
+    let path: String
+    let name: String
+    let size: Int64
+    let taken: Date
+    let width: Int
+    let height: Int
+    let camera: String?
+    let lens: String?
+    let iso: Double?
+    let aperture: Double?
+    let shutter: Double?
+    let focal: Double?
+    let isRaw: Bool
+    let rating: Int
+    let flag: Flag
+    let isFavorite: Bool
+    let score: Float
+    let issues: Issues
+    let suggestion: Flag
+    let version: UInt32
+    let group: Int64
+    let isTrashed: Bool
+    let faces: [Face]
+    let tags: [String]
+    var url: URL { URL(fileURLWithPath: path) }
+
+    private enum Keys: String, CodingKey {
+        case id, path, name, size, taken, width, height, camera, lens, iso, aperture, shutter, focal, raw, rating, flag, favorite, score, issues, suggestion, version, group, trashed, faces, tags
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        id = try c.decode(Int64.self, forKey: .id)
+        path = try c.decode(String.self, forKey: .path)
+        name = try c.decode(String.self, forKey: .name)
+        size = try c.decode(Int64.self, forKey: .size)
+        taken = Date(timeIntervalSince1970: try c.decode(Double.self, forKey: .taken))
+        width = try c.decode(Int.self, forKey: .width)
+        height = try c.decode(Int.self, forKey: .height)
+        camera = try c.decodeIfPresent(String.self, forKey: .camera)
+        lens = try c.decodeIfPresent(String.self, forKey: .lens)
+        iso = try c.decodeIfPresent(Double.self, forKey: .iso)
+        aperture = try c.decodeIfPresent(Double.self, forKey: .aperture)
+        shutter = try c.decodeIfPresent(Double.self, forKey: .shutter)
+        focal = try c.decodeIfPresent(Double.self, forKey: .focal)
+        isRaw = try c.decode(Bool.self, forKey: .raw)
+        rating = try c.decode(Int.self, forKey: .rating)
+        flag = Flag(rawValue: try c.decode(Int8.self, forKey: .flag)) ?? .none
+        isFavorite = try c.decode(Bool.self, forKey: .favorite)
+        score = try c.decode(Float.self, forKey: .score)
+        issues = Issues(rawValue: try c.decode(UInt32.self, forKey: .issues))
+        suggestion = Flag(rawValue: try c.decode(Int8.self, forKey: .suggestion)) ?? .none
+        version = try c.decode(UInt32.self, forKey: .version)
+        group = try c.decode(Int64.self, forKey: .group)
+        isTrashed = try c.decode(Bool.self, forKey: .trashed)
+        faces = try c.decode([Face].self, forKey: .faces)
+        tags = try c.decode([String].self, forKey: .tags)
+    }
+}
+
+struct Person: Decodable, Identifiable, Hashable, Sendable {
+    let id: Int64
+    let name: String?
+    let count: Int
+    let coverAsset: Int64
+    /// 封面脸在原图中的 UV 矩形
+    let coverRect: CGRect
+
+    private enum Keys: String, CodingKey { case id, name, count, asset, rect }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        id = try c.decode(Int64.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        count = try c.decode(Int.self, forKey: .count)
+        coverAsset = try c.decode(Int64.self, forKey: .asset)
+        coverRect = CGRect(uv: try c.decode([Double].self, forKey: .rect))
+    }
+}
+
+struct Album: Decodable, Identifiable, Hashable, Sendable { let id: Int64; let name: String; let count: Int }
+struct TagCount: Decodable, Identifiable, Hashable, Sendable { let tag: String; let count: Int; var id: String { tag } }
+struct LibraryCounts: Decodable, Hashable, Sendable {
+    var all = 0, favorites = 0, picks = 0, rejects = 0, unreviewed = 0, edited = 0, trash = 0, pending = 0
+    var lastBatch: Int64 = 0
+    enum CodingKeys: String, CodingKey { case all, favorites, picks, rejects, unreviewed, edited, trash, pending, lastBatch = "last_batch" }
+}
+
+extension CGRect {
+    init(uv v: [Double]) { self = v.count == 4 ? CGRect(x: v[0], y: v[1], width: v[2], height: v[3]) : .zero }
+}
+
+struct CatalogError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// Rust 图库数据库的 Swift 封装。调用都在自己的并发队列上执行; 读写锁在 Rust 侧。
+final class Catalog: @unchecked Sendable {
+    static let didChange = Notification.Name("DevelopFilm.catalogDidChange")
+
+    static let supportDirectory: URL = {
+        let u = URL.applicationSupportDirectory.appending(path: "DevelopFilm", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }()
+
+    static let cacheDirectory: URL = {
+        let u = URL.cachesDirectory.appending(path: "DevelopFilm/Media", directoryHint: .isDirectory)
+        if !df_cache_prepare(u.path(percentEncoded: false)) { NSLog("缓存目录不可用: %@", u.path) }
+        return u
+    }()
+
+    static let shared: Catalog = {
+        let args = CommandLine.arguments
+        // --library <文件> 可打开另一个图库 (测试用)
+        let path = args.firstIndex(of: "--library").flatMap { args.indices.contains($0 + 1) ? URL(fileURLWithPath: args[$0 + 1]) : nil }
+        do { return try Catalog(url: path ?? supportDirectory.appending(path: "Library.db")) } catch {
+            fatalError("无法打开图库数据库: \(error.localizedDescription)")
+        }
+    }()
+
+    private let handle: OpaquePointer
+    private let queue = DispatchQueue(label: "DevelopFilm.catalog", qos: .userInitiated, attributes: .concurrent)
+    private let lock = NSLock()
+    private var notifyPending = false
+
+    init(url: URL) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let h = df_catalog_open(url.path(percentEncoded: false), &error) else {
+            defer { df_string_free(error) }
+            throw CatalogError(message: error.map { String(cString: $0) } ?? "未知错误")
+        }
+        handle = h
+    }
+    deinit { df_catalog_close(handle) }
+
+    // MARK: 查询
+
+    func cells(_ f: AssetFilter) async throws -> [AssetCell] {
+        let json = String(decoding: try JSONEncoder().encode(f), as: UTF8.self)
+        return try await onQueue { [self] in
+            var n: Int64 = -1
+            let p = df_catalog_query(handle, json, &n)
+            guard n >= 0 else { throw CatalogError(message: "图库查询失败") }
+            defer { df_cells_free(p, n) }
+            return UnsafeBufferPointer(start: p, count: Int(n)).map(AssetCell.init)
+        }
+    }
+
+    func detail(_ id: Int64) async throws -> AssetDetail? { try await call(["op": "detail", "id": id]) }
+    func counts() async throws -> LibraryCounts { try await call(["op": "counts"]) }
+    func people() async throws -> [Person] { try await call(["op": "people"]) }
+    func albums() async throws -> [Album] { try await call(["op": "albums"]) }
+    func tags(limit: Int) async throws -> [TagCount] { try await call(["op": "tags", "limit": limit]) }
+
+    func edit(for id: Int64) async throws -> Edit {
+        let s: String? = try await call(["op": "edit", "id": id])
+        return Edit(json: s)
+    }
+
+    // MARK: 修改
+
+    /// nil 或未做任何调整 = 还原
+    func saveEdit(_ e: Edit?, for ids: [Int64]) async throws {
+        let json: Any = e.flatMap { $0.isNeutral ? nil : $0.json } ?? NSNull()
+        try await run(["op": "save_edit", "ids": ids, "edit": json])
+    }
+
+    func mark(_ ids: [Int64], rating: Int? = nil, flag: Flag? = nil, favorite: Bool? = nil, trashed: Bool? = nil) async throws {
+        var r: [String: Any] = ["op": "mark", "ids": ids]
+        if let rating { r["rating"] = min(5, max(0, rating)) }
+        if let flag { r["flag"] = Int(flag.rawValue) }
+        if let favorite { r["favorite"] = favorite }
+        if let trashed { r["trashed"] = trashed }
+        try await run(r)
+    }
+
+    @discardableResult func createAlbum(_ name: String) async throws -> Int64 {
+        let id: Int64 = try await call(["op": "create_album", "name": name])
+        notify()
+        return id
+    }
+    func renameAlbum(_ id: Int64, to name: String) async throws { try await run(["op": "rename_album", "id": id, "name": name]) }
+    func deleteAlbum(_ id: Int64) async throws { try await run(["op": "delete_album", "id": id]) }
+    func add(_ ids: [Int64], toAlbum id: Int64) async throws { try await run(["op": "add_to_album", "id": id, "ids": ids]) }
+    func remove(_ ids: [Int64], fromAlbum id: Int64) async throws { try await run(["op": "remove_from_album", "id": id, "ids": ids]) }
+    func renamePerson(_ id: Int64, to name: String) async throws { try await run(["op": "rename_person", "id": id, "name": name]) }
+    func mergePerson(_ from: Int64, into: Int64) async throws { try await run(["op": "merge_people", "from": from, "into": into]) }
+
+    func judge(strictness: Float) async throws { try await run(["op": "judge", "strictness": Double(strictness)]) }
+    func acceptSuggestions(_ ids: [Int64]) async throws { try await run(["op": "accept_suggestions", "ids": ids]) }
+    func recluster() async throws { try await run(["op": "cluster", "threshold": Double(FaceEmbedder.shared.clusterThreshold)]) }
+    func resetAnalysis() async throws { try await run(["op": "reset_analysis"]) }
+    func compact() async throws { try await run(["op": "compact"], quiet: true) }
+
+    /// 从图库移除记录。只有 moveFilesToTrash 为 true 时才把原文件移到废纸篓 (可从废纸篓恢复)。
+    func remove(_ ids: [Int64], moveFilesToTrash: Bool) async throws {
+        var ids = ids
+        var failed: [String] = []
+        if moveFilesToTrash {
+            // 先移文件再删记录: 移动失败的照片仍留在图库里, 不会变成找不到的孤儿文件
+            var done: [Int64] = []
+            for id in ids {
+                guard let d = try await detail(id) else { continue }
+                do {
+                    if FileManager.default.fileExists(atPath: d.path) { try FileManager.default.trashItem(at: d.url, resultingItemURL: nil) }
+                    done.append(id)
+                } catch { failed.append("\(d.name): \(error.localizedDescription)") }
+            }
+            ids = done
+        }
+        try await run(["op": "remove", "ids": ids])
+        if !failed.isEmpty { throw CatalogError(message: "以下文件未能移到废纸篓, 已保留在图库中:\n" + failed.prefix(10).joined(separator: "\n")) }
+    }
+
+    // MARK: 导入与分析 (内部)
+
+    struct ImportReply: Decodable, Sendable { let added: Int; let skipped: Int; let batch: Int64 }
+    func importItems(_ items: [[String: Any]]) async throws -> ImportReply {
+        let r: ImportReply = try await call(["op": "import", "items": items])
+        notify()
+        return r
+    }
+
+    struct Pending: Decodable, Sendable { let id: Int64; let path: String; let raw: Bool }
+    func pending(limit: Int) async throws -> [Pending] { try await call(["op": "pending", "limit": limit]) }
+    func saveAnalysis(_ request: [String: Any]) async throws {
+        try await run(request.merging(["op": "save_analysis"]) { $1 }, quiet: true)
+        notify(after: 1.5) // 后台分析逐张写入, 放慢界面刷新
+    }
+    func skipAnalysis(_ id: Int64) async throws { try await run(["op": "skip_analysis", "id": id], quiet: true) }
+
+    // MARK: 管道
+
+    private func onQueue<T>(_ body: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { c in queue.async { c.resume(with: Result(catching: body)) } }
+    }
+
+    private struct Reply<T: Decodable>: Decodable { let ok: T?; let error: String? }
+
+    private func send(_ request: [String: Any]) async throws -> Data {
+        // NaN 会让 JSONSerialization 抛 Objective-C 异常直接崩溃, 必须先检查
+        guard JSONSerialization.isValidJSONObject(request) else { throw CatalogError(message: "请求包含无效数值") }
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+        return try await onQueue { [self] in
+            guard let p = df_catalog_call(handle, json) else { throw CatalogError(message: "图库内部错误") }
+            defer { df_string_free(p) }
+            return Data(bytes: p, count: strlen(p))
+        }
+    }
+
+    private func call<T: Decodable>(_ request: [String: Any]) async throws -> T {
+        let r = try JSONDecoder().decode(Reply<T>.self, from: await send(request))
+        if let e = r.error { throw CatalogError(message: e) }
+        if let v = r.ok { return v }
+        // T 本身是可选类型时, null 是合法结果
+        if let none = Optional<Any>.none as? T { return none }
+        throw CatalogError(message: "图库返回了空结果")
+    }
+
+    private func run(_ request: [String: Any], quiet: Bool = false) async throws {
+        struct E: Decodable { let error: String? }
+        if let e = try JSONDecoder().decode(E.self, from: await send(request)).error { throw CatalogError(message: e) }
+        if !quiet { notify() }
+    }
+
+    private func notify(after delay: TimeInterval = 0.05) {
+        let first = lock.withLock { () -> Bool in
+            // 即时操作不等后台分析的慢节流
+            if notifyPending, delay > 0.1 { return false }
+            defer { if delay > 0.1 { notifyPending = true } }
+            return true
+        }
+        guard first else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in
+            if delay > 0.1 { lock.withLock { notifyPending = false } }
+            NotificationCenter.default.post(name: Catalog.didChange, object: self)
+        }
+    }
+}

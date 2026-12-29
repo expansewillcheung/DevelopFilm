@@ -25,15 +25,15 @@ AIR=()
 for f in app/Sources/DevelopFilm/Shaders/*.metal; do
     o=build/shaders/$(basename "$f" .metal).air
     xcrun -sdk macosx metal -std=metal4.0 -O2 -ffast-math -Wall -mmacosx-version-min=27.0 \
-        -I app/Sources/CDFCore/include -c "$f" -o "$o"
-    AIR+=("$o")
+        -I app/Sources/CDFCore/include -c "$f" -o "$o" && AIR+=("$o") || BAD="${BAD:-} $(basename "$f")"
 done
-xcrun -sdk macosx metallib "${AIR[@]}" -o build/shaders/default.metallib
+[[ -n "${BAD:-}" ]] || xcrun -sdk macosx metallib "${AIR[@]}" -o build/shaders/default.metallib
 
 echo "▸ Swift"
 # libdfcore.a 改动后 SwiftPM 不会自动重新链接
 rm -f app/.build/release/DevelopFilm
 swift build --package-path app -c release
+[[ -z "${BAD:-}" ]] || fail "着色器编译失败:$BAD"
 BIN=$(swift build --package-path app -c release --show-bin-path)/DevelopFilm
 
 echo "▸ 打包"
@@ -43,6 +43,13 @@ cp "$BIN" "$APP/Contents/MacOS/"
 cp build/shaders/default.metallib "$APP/Contents/Resources/"
 cp LICENSE NOTICE.md core/data/SPEKTRAFILM_LICENSE.txt "$APP/Contents/Resources/"
 cp app/Info.plist "$APP/Contents/"
+ICON=build/AppIcon.iconset
+mkdir -p "$ICON"
+for n in 16 32 128 256 512; do
+    sips -z $n $n app/Resources/AppIcon.png --out "$ICON/icon_${n}x${n}.png" >/dev/null
+    sips -z $((n * 2)) $((n * 2)) app/Resources/AppIcon.png --out "$ICON/icon_${n}x${n}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICON" -o "$APP/Contents/Resources/AppIcon.icns"
 # 本机使用的临时签名; 对外分发请换成 Developer ID 并公证
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$APP"
 echo "✓ $APP"

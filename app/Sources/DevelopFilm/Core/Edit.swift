@@ -141,6 +141,12 @@ extension Edit {
     /// 用部分字段覆盖 (自动调整、预设都走这里)。
     mutating func merge(_ partial: [String: Any]) {
         guard var base = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any] else { return }
+        // 可选子结构缺字段时用默认值补齐; paper 除外, 缺省即表示反转片直接观看
+        if base["film"] == nil, partial["film"] is [String: Any] {
+            var film = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(FilmLook()))) as? [String: Any] ?? [:]
+            film["paper"] = nil
+            base["film"] = film
+        }
         for (k, v) in partial {
             var next = base
             if let old = base[k] as? [String: Any], let new = v as? [String: Any] {
