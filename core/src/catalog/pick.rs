@@ -146,6 +146,7 @@ fn merits(c: &Connection, id: i64, issues: u32) -> R<Vec<&'static str>> {
     let main: Vec<_> = main_faces(&faces).collect();
     let mut out = vec![];
     if issues & crate::pick::FLAWED != 0 { out.push("flawed") }
+    if issues & crate::cull::issue::EYES_CLOSED != 0 { out.push("closed") }
     if (if main.is_empty() { m.sharp } else { main.iter().map(|f| f.sharp).fold(0.0, f32::max) }) >= 0.5 { out.push("sharp") }
     if !main.is_empty() && main.iter().all(|f| f.eyes_open >= 0.6) { out.push("eyes") }
     if m.aesthetic >= 0.3 { out.push("aesthetic") }

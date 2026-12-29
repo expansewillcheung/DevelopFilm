@@ -10,8 +10,8 @@ use std::{
     collections::{BinaryHeap, HashMap, HashSet},
 };
 
-/// 有这些问题的照片默认不选
-pub const FLAWED: u32 = issue::BLUR | issue::EYES_CLOSED | issue::UTILITY;
+/// 有这些问题的照片默认不选。闭眼不在其中: 判断还没有验证过, 只通过评分影响先后
+pub const FLAWED: u32 = issue::BLUR | issue::UTILITY;
 /// 与某张入选照片的相似度到了这个程度, 才说它是「画面相近」
 const ALIKE: f32 = 0.85;
 

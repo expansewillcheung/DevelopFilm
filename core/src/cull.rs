@@ -150,12 +150,14 @@ pub fn judge(shots: &[Shot], strictness: f32) -> Vec<Verdict> {
         let mut sug = vec![0i8; g.len()];
         for (rank, &k) in order.iter().enumerate() {
             let s = &g[k];
-            let fatal = s.issues & (issue::BLUR | issue::EYES_CLOSED) != 0;
+            let blurred = s.issues & issue::BLUR != 0;
+            // 闭眼判断的准确度没有用标注照片验证过: 只降低评分和不主动建议选中, 不能单凭它 (或被它拉低的评分) 建议淘汰
+            let closed = s.issues & issue::EYES_CLOSED != 0;
             // 过曝无法挽回, 不主动建议选中, 留给人判断; 欠曝的 RAW 往往能救, 不受限
             let doubtful = s.issues & (issue::OVEREXPOSED | issue::UTILITY | issue::LOOKING_AWAY) != 0;
-            sug[k] = if rank < keep && s.score >= pass && !fatal && !(doubtful && g.len() < 2) {
+            sug[k] = if rank < keep && s.score >= pass && !blurred && !closed && !(doubtful && g.len() < 2) {
                 1
-            } else if fatal || s.score < 0.25 + 0.15 * strictness || (rank >= keep && g.len() > 1) {
+            } else if blurred || (!closed && s.score < 0.25 + 0.15 * strictness) || (rank >= keep && g.len() > 1) {
                 // 组内最佳即便有瑕疵也不直接淘汰, 留给人决定
                 if rank == 0 && g.len() > 1 { 0 } else { -1 }
             } else {
@@ -284,6 +286,16 @@ mod tests {
         let e: Vec<_> = [0.0, 0.05, 1.5, 1.55, 0.02].map(mk).into();
         let l = cluster(&e, &[0.9, 0.5, 0.8, 0.4, 0.3], 0.95);
         assert!(l[0] == l[1] && l[1] == l[4] && l[2] == l[3] && l[0] != l[2]);
+    }
+    /// 单张闭眼留给人判断, 不建议淘汰也不建议选中; 连拍里另有更好的才淘汰
+    #[test]
+    fn closed_eyes_alone_never_reject() {
+        for strictness in [0.0, 0.5, 1.0] {
+            let v = judge(&[shot(1, 0.0, 0.05, issue::EYES_CLOSED, [1.0, 0.0]), shot(2, 900.0, 0.9, issue::EYES_CLOSED, [1.0, 0.0]), shot(3, 1800.0, 0.05, issue::EYES_CLOSED | issue::BLUR, [1.0, 0.0])], strictness);
+            assert_eq!(v.iter().map(|v| v.suggestion).collect::<Vec<_>>(), [0, 0, -1]);
+        }
+        let v = judge(&[shot(1, 0.0, 0.3, issue::EYES_CLOSED, [1.0, 0.0]), shot(2, 0.3, 0.8, 0, [1.0, 0.0])], 0.5);
+        assert_eq!((v[0].suggestion, v[1].suggestion), (-1, 1));
     }
     /// 六组脸依次相近, 首尾相差 145°: 不能因为中间逐个相近就连成一个人
     #[test]

@@ -48,12 +48,13 @@ enum PickReason {
         case "eyes": "睁眼"
         case "aesthetic": "画面好看"
         case "flawed": "有瑕疵, 补足张数"
+        case "closed": "可能闭眼"
         default: code
         }
     }
     /// 落选与未参与的分类, 按显示顺序
     static let left: [(code: String, title: String)] = [
-        ("burst", "同组连拍已有入选"), ("similar", "与入选照片画面相近"), ("lower", "评分或多样性不及入选照片"), ("flawed", "模糊、闭眼或非创作照片"),
+        ("burst", "同组连拍已有入选"), ("similar", "与入选照片画面相近"), ("lower", "评分或多样性不及入选照片"), ("flawed", "模糊或非创作照片"),
     ]
     static let skipped: [(code: String, title: String)] = [
         ("pending", "还没分析完"), ("unreachable", "原文件读不到"), ("damaged", "文件无法分析"), ("trashed", "在废纸篓里"),

@@ -408,6 +408,13 @@ enum SelfTest {
                 }
                 return ids
             }
+            // 系统的人脸模型曾把所有点放在脸外同一处, 不能当成闭眼
+            let box = CGRect(x: 100, y: 100, width: 100, height: 100)
+            func eye(_ x: Double, _ w: Double) -> [CGPoint] { [0, 0.3, 0.7, 1, 0.7, 0.3].enumerated().map { CGPoint(x: x + $1 * w, y: 140 + ($0 > 3 ? 5.0 : 0)) } }
+            let stuck = [CGPoint](repeating: CGPoint(x: -850, y: 900), count: 6), inside = [CGPoint](repeating: CGPoint(x: 150, y: 150), count: 6)
+            check(FaceAnalyzer.plausible([eye(115, 20), eye(165, 20)], in: box) && FaceAnalyzer.plausible([eye(115, 20), eye(180, 2)], in: box), "正常与侧脸的眼睛位置可信")
+            check(!FaceAnalyzer.plausible([stuck, stuck], in: box) && !FaceAnalyzer.plausible([inside, inside], in: box) && !FaceAnalyzer.plausible([eye(-900, 20), eye(-850, 20)], in: box) && !FaceAnalyzer.plausible([[], []], in: box),
+                  "重合、落在脸外或缺失的眼睛位置不采用")
             // 载入失败的模型: 有提示, 且新分析的脸会记成需要重新分析
             let bad = dir.appending(path: "FaceEmbedding.mlmodelc")
             try fm.createDirectory(at: bad, withIntermediateDirectories: true)

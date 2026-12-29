@@ -114,7 +114,7 @@ struct PickSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Stepper("每组连拍最多 \(perBurst) 张", value: $perBurst, in: 1...10)
                 Toggle("尽量让每个人物都出现", isOn: $people)
-                Toggle("张数不够时, 用模糊或闭眼的补足", isOn: $flawed)
+                Toggle("张数不够时, 用模糊的补足", isOn: $flawed)
             }
             Spacer(minLength: 0)
         }

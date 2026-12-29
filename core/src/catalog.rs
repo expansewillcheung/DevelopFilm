@@ -111,6 +111,17 @@ fn people_columns(c: &Connection) -> R<()> {
     c.execute_batch("CREATE INDEX IF NOT EXISTS i_face_model ON faces(model, asset);")
 }
 
+/// 旧版在部分系统上拿到的五官全部重合在一点, 睁眼一律记成 0 而被建议淘汰: 这些照片重新分析一次。
+/// 用 meta 记下已处理, 不占用 user_version。从更早的备份恢复或抢救出来的图库会再处理一遍
+fn recheck_eyes(c: &Connection) -> R<()> {
+    if !c.prepare("SELECT 1 FROM meta WHERE k='landmarks'")?.exists([])? {
+        c.execute_batch(&format!("BEGIN IMMEDIATE;
+            UPDATE assets SET analyzed=0,suggestion=0,issues=issues&~{} WHERE analyzed=1 AND id IN (SELECT asset FROM faces WHERE eyes=0);
+            INSERT INTO meta VALUES('landmarks',3); COMMIT;", cull::issue::EYES_CLOSED))?;
+    }
+    Ok(())
+}
+
 fn fail(text: &str) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(text.into())
 }
@@ -706,6 +717,7 @@ impl Catalog {
         w.execute_batch(SCHEMA)?;
         migrate(&mut w)?;
         people_columns(&w)?;
+        recheck_eyes(&w)?;
         let r = connect(path)?;
         r.execute_batch("PRAGMA query_only=ON;")?;
         Ok(Catalog { write: Mutex::new(w), read: Mutex::new(r), path: path.into() })
@@ -1513,6 +1525,30 @@ mod tests {
             c.call(&json!({"op":"assign_faces","faces":[face(c, 5, 0)["id"]],"name":"小林"}).to_string()).unwrap();
             assert_eq!(people(c), [(Some("小林".into()), 3)], "旧图库: {legacy}");
         }
+    }
+    /// 旧版误判成闭眼的照片升级后重新分析一次, 只做一次; 手动标记与人物不受影响
+    #[test]
+    fn wrongly_closed_eyes_are_reanalyzed_once() {
+        let t = open("e1");
+        fill(&t.0, 3);
+        let p = t.1.join("eyes.db");
+        let c = Catalog::open(&p).unwrap();
+        c.call(&json!({"op":"import","items":(1..=3).map(|i| json!({"path":format!("/e/{i}.jpg"),"name":"x"})).collect::<Vec<_>>()}).to_string()).unwrap();
+        let shut = |c: &Catalog, id: i64, eyes: f32| { c.call(&json!({"op":"save_analysis","id":id,"metrics":{"sharp":0.9},"faces":[{"rect":[0.1,0.1,0.2,0.3],"quality":0.9,"eyes_open":eyes,"gaze":1,"sharp":0.9,"embedding":E1}],"tags":[],"print":""}).to_string()).unwrap(); };
+        for (id, eyes) in [(1, 0.0), (2, 0.9), (3, 0.0)] { shut(&c, id, eyes); }
+        c.call(&json!({"op":"assign_faces","faces":[face(&c, 1, 0)["id"]],"name":"小林"}).to_string()).unwrap();
+        c.call(r#"{"op":"mark","ids":[3],"flag":1}"#).unwrap();
+        c.write.lock().unwrap().execute_batch("UPDATE assets SET suggestion=-1 WHERE id=1; DELETE FROM meta WHERE k='landmarks';").unwrap();
+        drop(c);
+        let c = Catalog::open(&p).unwrap();
+        let state = |c: &Catalog| -> Vec<(i64, i64, i64)> {
+            c.write.lock().unwrap().prepare("SELECT analyzed,suggestion,flag FROM assets ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<R<_>>().unwrap()
+        };
+        assert_eq!(state(&c), [(0, 0, 0), (1, 0, 0), (0, 0, 1)]);
+        assert_eq!(face(&c, 1, 0)["name"], "小林");
+        shut(&c, 1, 0.0);
+        drop(c);
+        assert_eq!(state(&Catalog::open(&p).unwrap())[0].0, 1, "真的闭眼不会每次打开都重来");
     }
     /// 抢救后仍要认得哪些脸出自哪个模型, 否则不同模型的特征又会混在一起分组
     #[test]

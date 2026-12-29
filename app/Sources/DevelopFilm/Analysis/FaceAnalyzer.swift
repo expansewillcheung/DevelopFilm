@@ -22,18 +22,42 @@ enum FaceAnalyzer {
         guard !boxes.isEmpty else { return [] }
         boxes.sort { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
         boxes = Array(boxes.prefix(limit))
-        var lr = DetectFaceLandmarksRequest()
-        lr.inputFaceObservations = boxes
         var qr = DetectFaceCaptureQualityRequest()
         qr.inputFaceObservations = boxes
-        let marks = (try? await handler.perform(lr)) ?? boxes
-        let quals = (try? await handler.perform(qr)) ?? []
         let size = CGSize(width: image.width, height: image.height)
+        let marks = await landmarks(handler, boxes, size)
+        let quals = (try? await handler.perform(qr)) ?? []
         return marks.compactMap { f in
             let box = f.boundingBox.toImageCoordinates(size, origin: .upperLeft)
             let q = quals.max { iou($0, f, size) < iou($1, f, size) }
             return make(f, box, q?.captureQuality?.score ?? 0.5, size)
         }
+    }
+
+    /// 明确指定 revision 3, 不用默认的最新版: macOS 27.4 (26D5036l) 上 revision 4 不报错, 却把 98 个点全部放在脸框外的同一处,
+    /// 曾使所有人都被判成闭眼。阈值也是按 revision 3 的点位定的。点位不合理时才换另一版再试
+    private static func landmarks(_ handler: ImageRequestHandler, _ boxes: [FaceObservation], _ size: CGSize) async -> [FaceObservation] {
+        for revision in [DetectFaceLandmarksRequest.Revision.revision3, .revision4] {
+            var r = DetectFaceLandmarksRequest(revision)
+            r.inputFaceObservations = boxes
+            if let found = try? await handler.perform(r), found.contains(where: { eyes($0, size) != nil }) { return found }
+        }
+        return boxes
+    }
+
+    /// 画面左、右眼的轮廓与瞳孔 (像素)。位置不可信时返回 nil
+    private static func eyes(_ f: FaceObservation, _ size: CGSize) -> [(outline: [CGPoint], pupil: [CGPoint])]? {
+        guard let l = f.landmarks else { return nil }
+        func pts(_ r: FaceObservation.Landmarks2D.Region) -> [CGPoint] { r.pointsInImageCoordinates(size, origin: .upperLeft) }
+        // Vision 的左右以被摄者为准; 这里统一成画面左右
+        let e = [(outline: pts(l.leftEye), pupil: pts(l.leftPupil)), (pts(l.rightEye), pts(l.rightPupil))].sorted { center($0.outline).x < center($1.outline).x }
+        return plausible(e.map(\.outline), in: f.boundingBox.toImageCoordinates(size, origin: .upperLeft)) ? e : nil
+    }
+    /// 两眼都落在脸上, 且至少一只有正常的宽度 (侧脸时远端那只可以很窄)
+    static func plausible(_ eyes: [[CGPoint]], in box: CGRect) -> Bool {
+        let near = box.insetBy(dx: -box.width * 0.25, dy: -box.height * 0.25)
+        let width = eyes.compactMap { e in e.map(\.x).max().flatMap { m in e.map(\.x).min().map { m - $0 } } }.max() ?? 0
+        return eyes.count == 2 && eyes.allSatisfy { $0.count >= 4 && near.contains(center($0)) } && width > box.width * 0.05 && width < box.width * 0.6
     }
 
     private static let detector = CIDetector(ofType: CIDetectorTypeFace, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh, CIDetectorMinFeatureSize: 0.05])
@@ -86,19 +110,15 @@ enum FaceAnalyzer {
         let rect = CGRect(x: box.minX / size.width, y: box.minY / size.height, width: box.width / size.width, height: box.height / size.height)
         let yaw = f.yaw.converted(to: .degrees).value, pitch = f.pitch.converted(to: .degrees).value
 
-        guard let l = f.landmarks else {
-            // 没有关键点时用脸框比例估计, 睁眼等判断按「正常」处理, 避免误杀
+        guard let l = f.landmarks, let eyes = eyes(f, size) else {
+            // 没有可信的关键点时用脸框比例估计, 睁眼等判断按「正常」处理, 避免误杀
             func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + rect.width * x, y: rect.minY + rect.height * y) }
             let g = FaceGeometry(rect: rect, leftEye: at(0.3, 0.38), rightEye: at(0.7, 0.38), nose: at(0.5, 0.6), mouth: at(0.5, 0.78), chin: at(0.5, 1),
                                  eyeRadius: rect.height * 0.08, mouthSize: CGSize(width: rect.width * 0.36, height: rect.height * 0.12), jaw: [], roll: 0)
             return Result(geometry: g, quality: quality, eyesOpen: 1, gaze: gazeScore(yaw, pitch, 0), raw: .init(yaw: yaw, pitch: pitch))
         }
         func pts(_ r: FaceObservation.Landmarks2D.Region) -> [CGPoint] { r.pointsInImageCoordinates(size, origin: .upperLeft) }
-        // Vision 的左右以被摄者为准; 这里统一成画面左右
-        var eyes = [(pts(l.leftEye), pts(l.leftPupil)), (pts(l.rightEye), pts(l.rightPupil))].filter { $0.0.count >= 4 }
-        eyes.sort { center($0.0).x < center($1.0).x }
-        guard eyes.count == 2 else { return nil }
-        let (a, b) = (center(eyes[0].0), center(eyes[1].0))
+        let (a, b) = (center(eyes[0].outline), center(eyes[1].outline))
         let roll = atan2(b.y - a.y, b.x - a.x) // 由双眼连线得到, 不受 Vision 角度符号约定影响
 
         func measure(_ p: [CGPoint]) -> (w: CGFloat, h: CGFloat) {
@@ -117,7 +137,8 @@ enum FaceAnalyzer {
             }
         }
         // 侧脸时远端眼睛的关键点不可靠, 只看较大的那只
-        let eyesOpen = abs(yaw) > 30 ? open[widths[0] > widths[1] ? 0 : 1] : (open[0] + open[1]) / 2
+        // 眼睛只有几个像素宽时, 点位偏一像素就足以从睁变闭, 无从判断, 按「正常」处理
+        let eyesOpen = widths.max()! < minEyeWidth ? 1 : abs(yaw) > 30 ? open[widths[0] > widths[1] ? 0 : 1] : (open[0] + open[1]) / 2
         let drift = shift.isEmpty ? 0 : abs(shift.reduce(0, +) / CGFloat(shift.count))
 
         let lips = pts(l.outerLips), contour = pts(l.faceContour).sorted { $0.x < $1.x }
@@ -136,6 +157,8 @@ enum FaceAnalyzer {
         let turn = 1 - smooth(Float(hypot(yaw, pitch * 0.8)), 15, 45)
         return min(turn, 1 - smooth(Float(drift), 0.12, 0.28))
     }
+
+    private static let minEyeWidth: CGFloat = 10
 
     static func smooth(_ x: Float, _ a: Float, _ b: Float) -> Float {
         let t = min(1, max(0, (x - a) / (b - a)))
