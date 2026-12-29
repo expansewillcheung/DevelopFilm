@@ -64,6 +64,8 @@ jobs:
           cat "$DEVELOPFILM_TOUR_OUT/open.txt"; ! grep -q "✗" "$DEVELOPFILM_TOUR_OUT/open.txt"
           exit $code
         timeout-minutes: 6
+      - run: sudo chmod -R a+r "$RUNNER_TEMP/shots" || true
+        if: always()
       - name: 崩溃报告
         if: failure()
         run: |
