@@ -65,6 +65,18 @@ fn stem(path: &str) -> String {
     path[..end].to_lowercase()
 }
 
+/// 同目录同名、却明显不是同一次拍摄的 JPEG 与 RAW (旧版复制导入会把不同相机的 DSC_0001 凑到一起) 不算一对:
+/// 否则 JPEG 会被隐藏, 删除 RAW 时还会被一起删掉。机型或时间缺失时不下结论, 仍按文件名配对。
+fn split_strangers(c: &Connection) -> R<()> {
+    c.execute(
+        "UPDATE assets AS a SET stem=a.stem||'#'||a.id WHERE a.raw=0 AND a.camera IS NOT NULL
+            AND EXISTS(SELECT 1 FROM assets r WHERE r.stem=a.stem AND r.raw=1)
+            AND NOT EXISTS(SELECT 1 FROM assets r WHERE r.stem=a.stem AND r.raw=1 AND (r.camera IS NULL OR (r.camera=a.camera AND abs(r.taken-a.taken)<=2)))",
+        [],
+    )?;
+    Ok(())
+}
+
 /// 按 user_version 逐级升级旧图库
 fn migrate(c: &mut Connection) -> R<()> {
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -87,6 +99,7 @@ fn migrate(c: &mut Connection) -> R<()> {
         // 旧版把读不到的照片记成「已分析、0 分」, 会被建议淘汰: 改为等待重试
         tx.execute_batch("ALTER TABLE faces ADD COLUMN fixed INTEGER NOT NULL DEFAULT 0; ALTER TABLE people ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
             UPDATE assets SET analyzed=3,suggestion=0,grp=0,issues=0 WHERE analyzed=1 AND metrics IS NULL; PRAGMA user_version = 3;")?;
+        split_strangers(&tx)?;
         tx.commit()?;
     }
     Ok(())
@@ -439,6 +452,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
                 id += k as i64;
                 n += k;
             }
+            split_strangers(c)?;
             json!({"added": n, "skipped": items.len() - n, "batch": batch})
         }
         Op::Mark { ids, rating, flag, favorite, trashed, pairs } => {
@@ -614,6 +628,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             for i in &items {
                 n += up.execute(params![i.path, i.name, stem(&i.path), i.id])?;
             }
+            split_strangers(c)?;
             json!(n)
         }
         Op::Remove { ids } => {
@@ -927,6 +942,19 @@ mod tests {
             let found = Catalog::open(&q).map(|b| b.call(r#"{"op":"check"}"#).map_or(true, |v| !v.is_null())).unwrap_or(true);
             assert!(found, "第 {p} 页损坏没有发现");
         }
+    }
+    #[test]
+    fn strangers_with_same_name_are_not_twins() {
+        let t = open("strangers"); let c = &t.0;
+        let item = |n: &str, raw: bool, cam: &str, taken: f64| json!({"path":format!("/a/{n}"),"name":n,"raw":raw,"camera":cam,"taken":taken});
+        let twins = |id: i64| c.call(&json!({"op":"twins","ids":[id]}).to_string()).unwrap();
+        // 不同相机; 同机型但不是同一次; 正常的一对 (亚秒差); 缺机型仍按文件名
+        c.call(&json!({"op":"import","items":[item("1.JPG", false, "A", 100.0), item("2.JPG", false, "B", 100.0), item("3.JPG", false, "B", 100.0), {"path":"/a/4.JPG","name":"4.JPG","taken":5.0}]}).to_string()).unwrap();
+        c.call(&json!({"op":"import","items":[item("1.NEF", true, "B", 100.0), item("2.NEF", true, "B", 900.0), item("3.NEF", true, "B", 100.4), item("4.NEF", true, "B", 100.0)]}).to_string()).unwrap();
+        assert_eq!((twins(5), twins(6), twins(7), twins(8)), (json!([5]), json!([6]), json!([3, 7]), json!([4, 8])));
+        let mut shown = ids(c, serde_json::from_value(json!({"scope":"all","pairs":true})).unwrap());
+        shown.sort();
+        assert_eq!(shown, [1, 2, 5, 6, 7, 8]);
     }
     #[test]
     fn migrates_v2_library() {

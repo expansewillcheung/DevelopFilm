@@ -327,6 +327,41 @@ enum SelfTest {
             check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW"), at("/n/y/A.ARW")]) == ([:], 1), "分不出时不猜")
             check(pair([lost(1, "/old/d1/A.ARW")], [at("/n/x/A.ARW", mtime: 5, taken: nil)]) == ([1: "/n/x/A.ARW"], 0), "唯一且无拍摄时间的照片仍可找回")
 
+            // 复制导入: 同名的一对必须用同一编号, 不同相机的同名照片不能凑成一对
+            do {
+                let day = Date(timeIntervalSince1970: 1_700_000_000), root = dir.appending(path: "copied")
+                func shot(_ folder: String, _ name: String, _ camera: String?, _ time: String?) throws -> URL {
+                    let u = dir.appending(path: "\(folder)/\(name)")
+                    try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    guard let im = ImageSupport.bitmap(8, 8, ImageSupport.sRGB)?.makeImage(), let to = CGImageDestinationCreateWithURL(u as CFURL, "public.jpeg" as CFString, 1, nil) else { throw CatalogError(message: "无法生成测试图") }
+                    var p: [CFString: Any] = [kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCHeadline: folder + name]] // 内容各不相同
+                    if let camera { p[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFModel: camera] }
+                    if let time { p[kCGImagePropertyExifDictionary] = [kCGImagePropertyExifDateTimeOriginal: time] }
+                    CGImageDestinationAddImage(to, im, p as CFDictionary)
+                    CGImageDestinationFinalize(to)
+                    return u
+                }
+                func names(_ u: [URL]) throws -> [String] { try Importer.place(u, date: day, in: root).map { try $0.get().lastPathComponent } }
+                let t = "2023:11:14 10:00:00"
+                let a = try shot("A", "DSC_0001.JPG", "CamA", t)
+                let b = [try shot("B", "DSC_0001.NEF", "CamB", t), try shot("B", "DSC_0001.JPG", "CamB", t)]
+                check(try names([a]) == ["DSC_0001.JPG"] && names(b) == ["DSC_0001-1.NEF", "DSC_0001-1.JPG"], "复制导入: 另一台相机的同名 RAW+JPEG 整组换编号")
+                check(try names(b) == ["DSC_0001-1.NEF", "DSC_0001-1.JPG"] && names([a]) == ["DSC_0001.JPG"], "复制导入: 重复导入同一张卡不产生副本")
+                let c = try shot("C", "DSC_0001.NEF", "CamC", t)
+                check(try names([c]) == ["DSC_0001-2.NEF"], "复制导入: 单独一张 RAW 不与别人的 JPEG 凑对")
+                let (d1, d2) = (try shot("D", "IMG_9.JPG", "CamD", t), try shot("D", "IMG_9.CR3", "CamD", t))
+                check(try names([d1]) == ["IMG_9.JPG"] && names([d2]) == ["IMG_9.CR3"], "复制导入: 同一次拍摄分两次导入仍是一对")
+                let (e1, e2) = (try shot("E", "X.JPG", nil, nil), try shot("F", "X.DNG", nil, nil))
+                check(try names([e1]) == ["X.JPG"] && names([e2]) == ["X-1.DNG"], "复制导入: 无法确认时分开放")
+                // 多个文件夹同时导入
+                let many = try (0..<12).map { k in [try shot("M\(k)", "P.CR3", "Cam\(k)", t), try shot("M\(k)", "P.JPG", "Cam\(k)", t)] }
+                let got = try await withThrowingTaskGroup(of: [String].self) { g in
+                    for m in many { g.addTask { try Importer.place(m, date: day, in: root).map { try $0.get().deletingPathExtension().lastPathComponent } } }
+                    return try await g.reduce(into: [[String]]()) { $0.append($1) }
+                }
+                check(got.allSatisfy { $0[0] == $0[1] } && Set(got.map { $0[0] }).count == 12, "复制导入: 12 个文件夹的同名照片并行复制, 各成一对")
+            }
+
             // 关闭「保留拍摄地点」
             let photo = dir.appending(path: "place.jpg")
             guard let bitmap = ImageSupport.bitmap(8, 8, ImageSupport.sRGB)?.makeImage(), let to = CGImageDestinationCreateWithURL(photo as CFURL, "public.jpeg" as CFString, 1, nil) else { return check(false, "无法生成测试图") }

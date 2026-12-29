@@ -462,6 +462,24 @@ import Vision
         await poll("接回硬盘后自动补分析", 60) { await store.reload(); return store.cell(ext1)?.isAnalyzed == true }
         await quiet()
 
+        // 复制导入一对同名 RAW+JPEG, 走完整流程; 独立图库复制到自己的文件夹
+        let photos = URL(fileURLWithPath: env["DEVELOPFILM_TOUR"] ?? "", isDirectory: true)
+        if let raw = try fm.contentsOfDirectory(atPath: photos.path).first(where: { $0.lowercased().hasSuffix(".nef") }) {
+            let stem = (raw as NSString).deletingPathExtension
+            let pair = try fm.contentsOfDirectory(atPath: photos.path).filter { ($0 as NSString).deletingPathExtension == stem }.map { photos.appending(path: $0) }
+            let before = store.counts?.all ?? 0
+            let r = try await Importer.shared.importItems(pair, mode: .copy) { _ in }
+            await store.reload()
+            let copies = store.cells.filter { $0.isRaw && $0.hasTwin }
+            var inside = false
+            for c in copies { if let d = try await db.detail(c.id), d.path.hasPrefix(Catalog.photosDirectory.path), fm.fileExists(atPath: d.path) { inside = true } }
+            check(r.added == 2 && r.failed.isEmpty && inside && store.counts?.all == before + 1, "复制导入 RAW+JPEG: 复制成一对, 合并显示一张")
+            let again = try await Importer.shared.importItems(pair, mode: .copy) { _ in }
+            check(again.added == 0 && again.skipped == 2, "再次复制导入同一对: 全部跳过")
+            await store.reload()
+            await quiet()
+        }
+
         // LUT: 输入范围 0–2 的反相表, 与等价的 0–1 表结果应一致
         func cube(_ name: String, _ header: String, _ top: Double) throws -> String {
             var text = "LUT_3D_SIZE 17\n\(header)\n"

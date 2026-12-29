@@ -252,6 +252,9 @@ final class Catalog: @unchecked Sendable {
         return u
     }()
 
+    /// 复制导入的目的地。独立图库也用自己的文件夹, 不碰用户的「图片」
+    static let photosDirectory = home?.appending(path: "Pictures", directoryHint: .isDirectory) ?? URL.picturesDirectory.appending(path: "DevelopFilm", directoryHint: .isDirectory)
+
     static let cacheDirectory: URL = {
         let u = home?.appending(path: "Cache", directoryHint: .isDirectory) ?? URL.cachesDirectory.appending(path: "DevelopFilm/Media", directoryHint: .isDirectory)
         if !df_cache_prepare(u.path(percentEncoded: false)) { NSLog("缓存目录不可用: %@", u.path) }
