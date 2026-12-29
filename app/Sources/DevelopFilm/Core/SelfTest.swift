@@ -394,7 +394,7 @@ enum SelfTest {
             full.shadows = 30
             let start = Date()
             _ = try await r.renderFull(s, edit: full, longEdge: nil) { _ in }
-            print(String(format: "  24MP 分块导出 (含编码)  %.0f ms", Date().timeIntervalSince(start) * 1000))
+            print(String(format: "  24MP 分块导出渲染 (不含解码与编码)  %.0f ms", Date().timeIntervalSince(start) * 1000))
         }
     }
 }
