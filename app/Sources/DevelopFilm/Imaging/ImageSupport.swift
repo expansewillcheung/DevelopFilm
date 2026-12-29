@@ -84,7 +84,7 @@ enum ImageSupport {
                 generation += 1
                 if let context { return context }
                 let c = CIContext(mtlCommandQueue: Renderer.shared.queue, options: [
-                    .workingColorSpace: extendedLinear2020, .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false, .name: "decode",
+                    .workingColorSpace: extendedLinear2020, .workingFormat: CIFormat.RGBAh.rawValue, .cacheIntermediates: false, .name: "decode",
                 ])
                 context = c
                 return c
