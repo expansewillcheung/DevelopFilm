@@ -545,7 +545,7 @@ final class BadgeView: NSView {
             if right - left > s.width { stars.draw(at: CGPoint(x: left, y: (bounds.height - s.height) / 2)); left += s.width + 4 }
         }
         if c.isRaw, bounds.width >= 130, right - left > 30 {
-            let raw = NSAttributedString(string: "RAW", attributes: [.font: NSFont.systemFont(ofSize: 9, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor])
+            let raw = NSAttributedString(string: c.hasTwin ? "RAW+J" : "RAW", attributes: [.font: NSFont.systemFont(ofSize: 9, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor])
             let s = raw.size()
             raw.draw(at: CGPoint(x: right - s.width, y: (bounds.height - s.height) / 2))
         }

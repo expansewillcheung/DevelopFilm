@@ -31,7 +31,7 @@ final class RawDecoder: @unchecked Sendable {
     /// 交互解码与预取分开排队, 预取不会挡住用户点开的照片
     private let interactive = Gate(2)
     private let background = Gate(1)
-    private let budget = min(Int(ProcessInfo.processInfo.physicalMemory / 6), 4 << 30)
+    private let budget = min(Int(ProcessInfo.processInfo.physicalMemory / 10), 3 << 30)
 
     static var rawResourcesStatus: ResourceStatus { shared.lock.withLock { shared.status } }
 

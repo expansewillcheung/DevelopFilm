@@ -24,7 +24,7 @@ pub struct Cell {
     pub rating: u8,
     pub flag: i8,
     pub suggestion: i8,
-    /// 1 raw, 2 已编辑, 4 收藏, 8 已分析
+    /// 1 raw, 2 已编辑, 4 收藏, 8 已分析, 16 有同名 JPEG/HEIF
     pub bits: u8,
     /// 编辑版本号, 用作缩略图缓存键
     pub version: u32,
@@ -53,8 +53,49 @@ CREATE INDEX IF NOT EXISTS i_tag_asset ON tags(asset);
 CREATE TABLE IF NOT EXISTS albums(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS album_assets(album INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE, asset INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE, PRIMARY KEY(album, asset)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS i_aa ON album_assets(asset);
-PRAGMA user_version = 1;
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;
+INSERT OR IGNORE INTO meta VALUES('last_id', 0);
+CREATE TRIGGER IF NOT EXISTS t_keep_id AFTER DELETE ON assets BEGIN UPDATE meta SET v=max(v,old.id) WHERE k='last_id'; END;
 ";
+
+/// 去掉扩展名的小写路径: 同目录同名的 RAW 与 JPEG 视为一对
+fn stem(path: &str) -> String {
+    let cut = path.rfind('/').map_or(0, |i| i + 1);
+    let end = path[cut..].rfind('.').filter(|&i| i > 0).map_or(path.len(), |i| cut + i);
+    path[..end].to_lowercase()
+}
+
+/// 按 user_version 逐级升级旧图库
+fn migrate(c: &mut Connection) -> R<()> {
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v < 2 {
+        let tx = c.transaction()?;
+        tx.execute_batch("ALTER TABLE assets ADD COLUMN stem TEXT;")?;
+        let rows: Vec<(i64, String)> = tx.prepare("SELECT id,path FROM assets")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<R<_>>()?;
+        {
+            let mut up = tx.prepare("UPDATE assets SET stem=? WHERE id=?")?;
+            for (id, p) in rows {
+                up.execute(params![stem(&p), id])?;
+            }
+        }
+        tx.execute_batch("CREATE INDEX i_stem ON assets(stem, raw, trashed); PRAGMA user_version = 2;")?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// 条件「有同名 RAW 的 JPEG/HEIF」
+const HIDDEN_TWIN: &str = "(a.raw=0 AND EXISTS(SELECT 1 FROM assets r WHERE r.stem=a.stem AND r.raw=1 AND r.trashed=a.trashed))";
+
+/// 合并显示时, 对 RAW 的操作同时作用于被隐藏的同名文件
+fn with_twins(c: &Connection, ids: Vec<i64>, pairs: bool) -> R<Vec<i64>> {
+    if !pairs {
+        return Ok(ids);
+    }
+    c.prepare_cached("SELECT value FROM json_each(?1) UNION SELECT b.id FROM assets a JOIN assets b ON b.stem=a.stem AND b.raw=0 WHERE a.raw=1 AND a.id IN (SELECT value FROM json_each(?1))")?
+        .query_map([ids_json(&ids)], |r| r.get(0))?
+        .collect()
+}
 
 pub struct Catalog {
     write: Mutex<Connection>,
@@ -77,6 +118,8 @@ pub struct Filter {
     /// taken / score / name / added
     pub sort: String,
     pub ascending: bool,
+    /// 有同名 RAW 时不单独显示 JPEG/HEIF
+    pub pairs: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -103,7 +146,7 @@ pub struct Item {
 enum Op {
     Import { items: Vec<Item> },
     Detail { id: i64 },
-    Mark { ids: Vec<i64>, rating: Option<u8>, flag: Option<i8>, favorite: Option<bool>, trashed: Option<bool> },
+    Mark { ids: Vec<i64>, rating: Option<u8>, flag: Option<i8>, favorite: Option<bool>, trashed: Option<bool>, #[serde(default)] pairs: bool },
     SaveEdit { ids: Vec<i64>, edit: Option<String> },
     Edit { id: i64 },
     Pending { limit: u32 },
@@ -124,7 +167,9 @@ enum Op {
     AddToAlbum { id: i64, ids: Vec<i64> },
     RemoveFromAlbum { id: i64, ids: Vec<i64> },
     Tags { limit: u32 },
-    Counts,
+    /// 连同被隐藏的同名 JPEG/HEIF 一起返回
+    Twins { ids: Vec<i64> },
+    Counts { #[serde(default)] pairs: bool },
     /// 只删除图库记录, 返回路径; 是否移动原文件到废纸篓由界面决定
     Remove { ids: Vec<i64> },
     Compact,
@@ -173,15 +218,16 @@ fn connect(path: &Path) -> R<Connection> {
 
 impl Catalog {
     pub fn open(path: &Path) -> R<Catalog> {
-        let w = connect(path)?;
+        let mut w = connect(path)?;
         w.execute_batch(SCHEMA)?;
+        migrate(&mut w)?;
         let r = connect(path)?;
         r.execute_batch("PRAGMA query_only=ON;")?;
         Ok(Catalog { write: Mutex::new(w), read: Mutex::new(r) })
     }
 
     pub fn query(&self, f: &Filter) -> R<Vec<Cell>> {
-        let mut q = String::from("SELECT a.id,a.taken,a.grp,a.width,a.height,a.issues,a.score,a.rating,a.flag,a.suggestion,a.raw,a.edit IS NOT NULL,a.favorite,a.analyzed,a.version FROM assets a WHERE ");
+        let mut q = String::from("SELECT a.id,a.taken,a.grp,a.width,a.height,a.issues,a.score,a.rating,a.flag,a.suggestion,a.raw,a.edit IS NOT NULL,a.favorite,a.analyzed,a.version,(a.raw=1 AND EXISTS(SELECT 1 FROM assets t WHERE t.stem=a.stem AND t.raw=0 AND t.trashed=a.trashed)) FROM assets a WHERE ");
         let mut args: Vec<Sql> = vec![];
         q += if f.scope == "trash" { "a.trashed=1" } else { "a.trashed=0" };
         match f.scope.as_str() {
@@ -200,6 +246,10 @@ impl Catalog {
                 args.push(f.id.into());
             }
             _ => {}
+        }
+        if f.pairs {
+            q += " AND NOT ";
+            q += HIDDEN_TWIN;
         }
         if f.min_rating > 0 {
             q += " AND a.rating>=?";
@@ -238,7 +288,7 @@ impl Catalog {
             Ok(Cell {
                 id: r.get(0)?, taken: r.get(1)?, group: r.get(2)?, width: r.get::<_, Option<u32>>(3)?.unwrap_or(0), height: r.get::<_, Option<u32>>(4)?.unwrap_or(0),
                 issues: r.get(5)?, score: r.get(6)?, rating: r.get(7)?, flag: r.get(8)?, suggestion: r.get(9)?,
-                bits: b(10, 1)? | b(11, 2)? | b(12, 4)? | b(13, 8)?, version: r.get(14)?,
+                bits: b(10, 1)? | b(11, 2)? | b(12, 4)? | b(13, 8)? | b(15, 16)?, version: r.get(14)?,
             })
         })?;
         rows.collect()
@@ -250,7 +300,7 @@ impl Catalog {
     }
 
     fn run(&self, op: Op) -> R<Value> {
-        let read_only = matches!(op, Op::Detail { .. } | Op::Edit { .. } | Op::Pending { .. } | Op::People | Op::Albums | Op::Tags { .. } | Op::Counts);
+        let read_only = matches!(op, Op::Detail { .. } | Op::Edit { .. } | Op::Pending { .. } | Op::People | Op::Albums | Op::Tags { .. } | Op::Twins { .. } | Op::Counts { .. });
         if read_only {
             return read(&self.read.lock().unwrap(), op);
         }
@@ -295,8 +345,9 @@ fn read(c: &Connection, op: Op) -> R<Value> {
             })?,
         Op::Albums => list("SELECT id,name,(SELECT count(*) FROM album_assets x JOIN assets a ON a.id=x.asset WHERE x.album=albums.id AND a.trashed=0) FROM albums ORDER BY name COLLATE NOCASE", &[], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"count":r.get::<_,i64>(2)?})))?,
         Op::Tags { limit } => list("SELECT tag,count(*) n FROM tags t JOIN assets a ON a.id=t.asset WHERE a.trashed=0 GROUP BY tag ORDER BY n DESC LIMIT ?", &[&limit], &|r| Ok(json!({"tag":r.get::<_,String>(0)?,"count":r.get::<_,i64>(1)?})))?,
-        Op::Counts => c
-            .prepare_cached("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0),max(batch) FROM assets")?
+        Op::Twins { ids } => json!(with_twins(c, ids, true)?),
+        Op::Counts { pairs } => c
+            .prepare_cached(&format!("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0),max(batch) FROM assets a{}", if pairs { format!(" WHERE NOT {HIDDEN_TWIN}") } else { String::new() }))?
             .query_row([], |r| {
                 let g = |i| -> R<i64> { Ok(r.get::<_, f64>(i)? as i64) };
                 Ok(json!({"all":g(0)?,"favorites":g(1)?,"picks":g(2)?,"rejects":g(3)?,"unreviewed":g(4)?,"edited":g(5)?,"trash":g(6)?,"pending":g(7)?,"last_batch":r.get::<_,Option<i64>>(8)?.unwrap_or(0)}))
@@ -310,14 +361,19 @@ fn write(c: &Connection, op: Op) -> R<Value> {
     Ok(match op {
         Op::Import { items } => {
             let batch: i64 = c.query_row("SELECT coalesce(max(batch),0)+1 FROM assets", [], |r| r.get(0))?;
-            let mut ins = c.prepare_cached("INSERT INTO assets(path,name,size,mtime,taken,width,height,camera,lens,iso,aperture,shutter,focal,raw,batch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING")?;
+            let mut ins = c.prepare_cached("INSERT INTO assets(path,name,size,mtime,taken,width,height,camera,lens,iso,aperture,shutter,focal,raw,batch,stem,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING")?;
+            // 编号永不复用: 缩略图缓存以编号命名, 复用会让新照片显示旧照片的图
+            let mut id: i64 = c.query_row("SELECT max(coalesce((SELECT max(id) FROM assets),0),(SELECT v FROM meta WHERE k='last_id'))", [], |r| r.get(0))?;
             let mut n = 0;
             for i in &items {
-                n += ins.execute(params![i.path, i.name, i.size, i.mtime, i.taken, i.width, i.height, i.camera, i.lens, i.iso, i.aperture, i.shutter, i.focal, i.raw, batch])?;
+                let k = ins.execute(params![i.path, i.name, i.size, i.mtime, i.taken, i.width, i.height, i.camera, i.lens, i.iso, i.aperture, i.shutter, i.focal, i.raw, batch, stem(&i.path), id + 1])?;
+                id += k as i64;
+                n += k;
             }
             json!({"added": n, "skipped": items.len() - n, "batch": batch})
         }
-        Op::Mark { ids, rating, flag, favorite, trashed } => {
+        Op::Mark { ids, rating, flag, favorite, trashed, pairs } => {
+            let ids = with_twins(c, ids, pairs)?;
             let n = exec(
                 &format!("UPDATE assets SET rating=coalesce(?2,rating),flag=coalesce(?3,flag),favorite=coalesce(?4,favorite),trashed=coalesce(?5,trashed) WHERE id {IN_IDS}"),
                 &[&ids_json(&ids), &rating.map(|r| r.min(5)), &flag.map(|f| f.signum()), &favorite, &trashed],
@@ -459,6 +515,40 @@ mod tests {
         assert_eq!(ids(c, Filter { text: "img_4 ilce".into(), ..f("all") }), [5]);
         assert_eq!(c.call(r#"{"op":"counts"}"#).unwrap()["all"], 9);
         assert!(c.call("{}").is_err());
+    }
+    #[test]
+    fn raw_jpeg_pairs() {
+        let t = open("p"); let c = &t.0;
+        c.call(r#"{"op":"import","items":[{"path":"/a/X.CR3","name":"X.CR3","raw":true},{"path":"/a/x.JPG","name":"x.JPG"},{"path":"/b/X.jpg","name":"X.jpg"},{"path":"/a/Y.jpg","name":"Y.jpg"}]}"#).unwrap();
+        let on = |s: &str| Filter { pairs: true, ascending: true, ..f(s) };
+        assert_eq!(ids(c, on("all")), [1, 3, 4]);
+        assert_eq!(c.query(&on("all")).unwrap()[0].bits & 16, 16);
+        assert_eq!(ids(c, f("all")).len(), 4);
+        assert_eq!(c.call(r#"{"op":"counts","pairs":true}"#).unwrap()["all"], 3);
+        // 删掉 RAW 时同名 JPEG 一起走, 不会突然冒出来
+        c.call(r#"{"op":"mark","ids":[1],"trashed":true,"pairs":true}"#).unwrap();
+        assert_eq!(ids(c, on("all")), [3, 4]);
+        assert_eq!(c.call(r#"{"op":"twins","ids":[1]}"#).unwrap(), json!([1, 2]));
+    }
+    #[test]
+    fn ids_are_never_reused() {
+        let t = open("r"); let c = &t.0;
+        fill(c, 3);
+        c.call(r#"{"op":"remove","ids":[2,3]}"#).unwrap();
+        c.call(r#"{"op":"import","items":[{"path":"/n","name":"n"}]}"#).unwrap();
+        assert_eq!(ids(c, f("all")).iter().max(), Some(&4));
+    }
+    #[test]
+    fn migrates_old_library() {
+        let t = open("m");
+        let p = t.1.join("old.db");
+        let o = Connection::open(&p).unwrap();
+        o.execute_batch(SCHEMA).unwrap();
+        o.execute_batch("INSERT INTO assets(path,name,taken,batch,raw) VALUES('/a/Z.NEF','Z.NEF',0,1,1),('/a/Z.jpg','Z.jpg',0,1,0); PRAGMA user_version=1;").unwrap();
+        drop(o);
+        let c = Catalog::open(&p).unwrap();
+        assert_eq!(ids(&c, Filter { pairs: true, ..f("all") }), [1]);
+        assert_eq!(ids(&Catalog::open(&p).unwrap(), f("all")).len(), 2);
     }
     #[test]
     fn edits_bump_version() {

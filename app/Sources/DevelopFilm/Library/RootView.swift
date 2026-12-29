@@ -192,6 +192,10 @@ struct FilterMenu: View {
                 Text("仅 JPEG / HEIF").tag(AssetFilter.Kind.other)
             }
             .pickerStyle(.inline)
+            Toggle("合并 RAW+JPEG", isOn: Binding { store.filter.pairs } set: { on in
+                UserDefaults.standard.set(on, forKey: "mergePairs")
+                store.filter.pairs = on
+            })
             Picker("最低评分", selection: $store.filter.minRating) {
                 Text("不限").tag(0)
                 ForEach(1...5, id: \.self) { Text(String(repeating: "★", count: $0) + " 及以上").tag($0) }

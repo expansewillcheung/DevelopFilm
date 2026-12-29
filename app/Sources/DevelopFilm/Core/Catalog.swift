@@ -37,6 +37,8 @@ struct AssetCell: Hashable, Identifiable, Sendable {
     var isEdited: Bool
     var isFavorite: Bool
     var isAnalyzed: Bool
+    /// 有同名 JPEG/HEIF, 合并显示时标为 RAW+J
+    var hasTwin: Bool
     var version: UInt32
 
     init(_ c: DFCell) {
@@ -54,6 +56,7 @@ struct AssetCell: Hashable, Identifiable, Sendable {
         isEdited = c.bits & 2 != 0
         isFavorite = c.bits & 4 != 0
         isAnalyzed = c.bits & 8 != 0
+        hasTwin = c.bits & 16 != 0
         version = c.version
     }
 }
@@ -92,8 +95,11 @@ struct AssetFilter: Encodable, Hashable, Sendable {
     var issues: Issues = []
     var sort = Sort.taken
     var ascending = false
+    /// RAW 与同名 JPEG/HEIF 合并成一张
+    var pairs = AssetFilter.mergesPairs
+    static var mergesPairs: Bool { UserDefaults.standard.object(forKey: "mergePairs") as? Bool ?? true }
 
-    private enum Keys: String, CodingKey { case scope, id, text, min_rating, tag, kind, issues, sort, ascending }
+    private enum Keys: String, CodingKey { case scope, id, text, min_rating, tag, kind, issues, sort, ascending, pairs }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
         let (name, id) = scope.parts
@@ -106,6 +112,7 @@ struct AssetFilter: Encodable, Hashable, Sendable {
         try c.encode(issues.rawValue, forKey: .issues)
         try c.encode(sort, forKey: .sort)
         try c.encode(ascending, forKey: .ascending)
+        try c.encode(pairs, forKey: .pairs)
     }
 }
 
@@ -286,7 +293,7 @@ final class Catalog: @unchecked Sendable {
     }
 
     func detail(_ id: Int64) async throws -> AssetDetail? { try await call(["op": "detail", "id": id]) }
-    func counts() async throws -> LibraryCounts { try await call(["op": "counts"]) }
+    func counts() async throws -> LibraryCounts { try await call(["op": "counts", "pairs": AssetFilter.mergesPairs]) }
     func people() async throws -> [Person] { try await call(["op": "people"]) }
     func albums() async throws -> [Album] { try await call(["op": "albums"]) }
     func tags(limit: Int) async throws -> [TagCount] { try await call(["op": "tags", "limit": limit]) }
@@ -305,7 +312,7 @@ final class Catalog: @unchecked Sendable {
     }
 
     func mark(_ ids: [Int64], rating: Int? = nil, flag: Flag? = nil, favorite: Bool? = nil, trashed: Bool? = nil) async throws {
-        var r: [String: Any] = ["op": "mark", "ids": ids]
+        var r: [String: Any] = ["op": "mark", "ids": ids, "pairs": AssetFilter.mergesPairs]
         if let rating { r["rating"] = min(5, max(0, rating)) }
         if let flag { r["flag"] = Int(flag.rawValue) }
         if let favorite { r["favorite"] = favorite }
@@ -333,7 +340,7 @@ final class Catalog: @unchecked Sendable {
 
     /// 从图库移除记录。只有 moveFilesToTrash 为 true 时才把原文件移到废纸篓 (可从废纸篓恢复)。
     func remove(_ ids: [Int64], moveFilesToTrash: Bool) async throws {
-        var ids = ids
+        var ids = AssetFilter.mergesPairs ? try await call(["op": "twins", "ids": ids]) : ids
         var failed: [String] = []
         if moveFilesToTrash {
             // 先移文件再删记录: 移动失败的照片仍留在图库里, 不会变成找不到的孤儿文件

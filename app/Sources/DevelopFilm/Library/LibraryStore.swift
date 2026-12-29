@@ -530,7 +530,21 @@ enum TagNames {
         "structure": "建筑结构", "building": "建筑", "bridge": "桥", "street": "街道", "road": "道路", "cityscape": "城市", "skyscraper": "高楼", "house": "房屋",
         "vehicle": "交通工具", "car": "汽车", "bicycle": "自行车", "train": "火车", "airplane": "飞机", "boat": "船", "motorcycle": "摩托车",
         "furniture": "家具", "document": "文档", "screenshot": "截图", "art": "艺术", "sport": "运动", "concert": "演出", "wedding": "婚礼", "celebration": "庆祝",
-        "textile": "织物", "material": "材质", "wood_processed": "木制品", "conveyance": "运载工具", "machine": "机械", "consumer_electronics": "电子产品",
+        "necktie": "领带", "suit": "西装", "flag": "旗帜", "decoration": "装饰", "utensil": "器具", "spoon": "勺子", "plate": "盘子", "cup": "杯子", "rocket": "火箭",
+        "wood": "木材", "jewelry": "首饰", "hat": "帽子", "eyeglasses": "眼镜", "sunglasses": "太阳镜", "footwear": "鞋", "dress": "连衣裙", "uniform": "制服", "costume": "戏服",
+        "bottle": "瓶子", "bowl": "碗", "fork": "叉子", "knife": "刀", "tool": "工具", "container": "容器", "toy": "玩具", "book": "书", "sign": "标牌", "light": "灯光", "lamp": "灯具",
+        "musical_instrument": "乐器", "guitar": "吉他", "piano": "钢琴", "stage": "舞台", "fireworks": "烟花", "flame": "火焰", "candle": "蜡烛", "balloon": "气球",
+        "chair": "椅子", "table": "桌子", "bed": "床", "sofa": "沙发", "window": "窗", "door": "门", "stairs": "楼梯", "interior_room": "室内空间", "kitchen_room": "厨房", "bathroom_room": "浴室",
+        "computer": "电脑", "phone": "手机", "camera": "相机", "printed_page": "印刷品", "handwriting": "手写", "map": "地图", "poster": "海报", "sculpture": "雕塑", "statue": "雕像",
+        "tower": "塔", "church": "教堂", "temple": "寺庙", "castle": "城堡", "ruins": "遗迹", "monument": "纪念碑", "arch": "拱门", "tunnel": "隧道", "railroad": "铁路", "path": "小径", "trail": "步道",
+        "park": "公园", "garden": "花园", "desert": "沙漠", "cliff": "悬崖", "rocks": "岩石", "cave": "洞穴", "island": "岛屿", "harbour": "港口", "pool": "泳池", "fountain": "喷泉",
+        "rainbow": "彩虹", "fog": "雾", "storm": "风暴", "lightning": "闪电", "aurora": "极光", "sun": "太阳", "underwater": "水下", "shore": "岸边", "field": "田野", "agriculture": "农田",
+        "adult_cat": "猫", "feline": "猫科", "canine": "犬科", "butterfly": "蝴蝶", "reptile": "爬行动物", "elephant": "大象", "cow": "牛", "sheep": "羊", "rabbit": "兔子", "zoo": "动物园",
+        "meal": "正餐", "bread": "面包", "cake": "蛋糕", "vegetable": "蔬菜", "meat": "肉类", "seafood": "海鲜", "pizza": "披萨", "noodles": "面条", "rice": "米饭", "ice_cream": "冰淇淋",
+        "tea_drink": "茶", "beer": "啤酒", "wine": "葡萄酒", "alcohol": "酒", "restaurant": "餐厅", "bar": "酒吧", "market": "市场", "store": "商店", "office": "办公室", "classroom": "教室",
+        "soccer": "足球", "basketball": "篮球", "tennis": "网球", "swimming": "游泳", "skiing": "滑雪", "cycling": "骑行", "running": "跑步", "dancing": "舞蹈", "surfing": "冲浪",
+        "bus": "公交车", "truck": "卡车", "aircraft": "航空器", "helicopter": "直升机", "watercraft": "船只", "sailboat": "帆船", "wheel": "车轮", "parade": "游行", "ceremony": "典礼", "graduation": "毕业",
+        "bride": "新娘", "groom": "新郎", "bouquet": "花束", "christmas_tree": "圣诞树", "gift": "礼物", "textile": "织物", "material": "材质", "wood_processed": "木制品", "conveyance": "运载工具", "machine": "机械", "consumer_electronics": "电子产品",
     ]
     static func localized(_ tag: String) -> String { map[tag] ?? tag.replacingOccurrences(of: "_", with: " ") }
 }

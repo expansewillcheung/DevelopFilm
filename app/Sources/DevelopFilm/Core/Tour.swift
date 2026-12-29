@@ -110,7 +110,7 @@ import Vision
             let d = try await Catalog.shared.detail(c.id)
             print("    \(d?.name ?? "?")  \(c.width)×\(c.height)  评分 \(String(format: "%.2f", c.score))  建议 \(c.suggestion)  组 \(c.group)  \((d?.faces ?? []).map { String(format: "脸[清晰%.2f 睁眼%.2f 视线%.2f 质量%.2f 人物%lld]", $0.sharp, $0.eyesOpen, $0.gaze, $0.quality, $0.person ?? -1) }.joined(separator: " "))  \(c.issues.labels.joined(separator: "、"))")
         }
-        check(store.cells.count == result.added, "网格 \(store.cells.count) 张, 人物 \(store.people.count) 位, 主题 \(store.tags.map(\.tag).prefix(8).joined(separator: ","))")
+        check(store.cells.count == result.added - 1, "网格 \(store.cells.count) 张, 人物 \(store.people.count) 位, 主题 \(store.tags.map(\.tag).prefix(8).joined(separator: ","))")
         await step("01-网格", settle: 1.5)
         store.sidebar = .people
         await step("02-人物")
@@ -126,6 +126,9 @@ import Vision
                 print("    \(name): Vision 直接检测到 \(found.count) 张脸")
             } catch { print("    \(name): Vision 人脸检测报错 \(error)") }
         }
+
+        // 同名 RAW+JPEG 只显示一张
+        check(store.cells.contains { $0.hasTwin }, "RAW+JPEG 已合并")
 
         print("\n单张")
         for c in store.cells where c.isRaw {
@@ -214,7 +217,7 @@ import Vision
         worst = 0
         let t = CACurrentMediaTime()
         await store.reload()
-        check(store.cells.count > 50000, String(format: "载入 %d 张  %.0f ms, 主线程最长停顿 %.0f ms", store.cells.count, (CACurrentMediaTime() - t) * 1000, worst * 1000))
+        check(store.cells.count >= 50000, String(format: "载入 %d 张  %.0f ms, 主线程最长停顿 %.0f ms", store.cells.count, (CACurrentMediaTime() - t) * 1000, worst * 1000))
         await step("13-大图库", settle: 1)
         if let scroll = findScroll(mainWindow?.contentView), let doc = scroll.documentView {
             worst = 0
@@ -227,10 +230,20 @@ import Vision
             check(true, String(format: "滚动 120 步, 主线程最长停顿 %.0f ms", worst * 1000))
         } else { check(false, "找不到网格") }
         await step("14-滚动后")
+        print("  内存占用 \(memory()) MB")
+        RawDecoder.shared.trimCaches()
+        Renderer.shared.trimCaches()
+        ThumbnailService.shared.trimMemory()
+        try await Task.sleep(for: .seconds(1))
+        let rest = memory()
+        check(rest < 700, "释放缓存后 \(rest) MB")
+    }
+
+    private static func memory() -> UInt64 {
         var info = task_vm_info_data_t()
         var n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
         _ = withUnsafeMutablePointer(to: &info) { p in p.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) } }
-        print("  内存占用 \(info.phys_footprint / 1_048_576) MB")
+        return info.phys_footprint / 1_048_576
     }
 
     private static func findScroll(_ v: NSView?) -> NSScrollView? {

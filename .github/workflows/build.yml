@@ -49,6 +49,7 @@ jobs:
           for n in ("astronaut", "coffee", "chelsea"): save(Image.open(n + ".png").convert("RGB"), n + ".jpg", "2026:05:03 10:00:00")
           PY
           sips -s format heic coffee.png --out coffee-heic.heic >/dev/null
+          sips -s format jpeg -Z 1200 iss030e122639.NEF --out iss030e122639.JPG >/dev/null
           rm -- *.png; ls -la
       - name: 界面巡检
         if: always()

@@ -16,7 +16,7 @@ typedef struct {
     float score;
     uint8_t rating;
     int8_t flag, suggestion;
-    uint8_t bits; // 1 raw, 2 已编辑, 4 收藏, 8 已分析
+    uint8_t bits; // 1 raw, 2 已编辑, 4 收藏, 8 已分析, 16 有同名 JPEG
     uint32_t version;
 } DFCell;
 
