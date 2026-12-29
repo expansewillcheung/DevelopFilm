@@ -2,7 +2,7 @@ name: build
 # macOS runner 按 10 倍计费, 所以只在源码变化时触发, 并取消被新提交取代的运行
 on:
   push:
-    paths: ["app/**", "core/**", "scripts/**", ".github/workflows/build.yml"]
+    paths: ["app/Sources/**", "core/**", "scripts/**", ".github/workflows/build.yml"]
   workflow_dispatch:
 concurrency:
   group: build-${{ github.ref }}
