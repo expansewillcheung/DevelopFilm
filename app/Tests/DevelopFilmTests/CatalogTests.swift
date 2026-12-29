@@ -82,7 +82,7 @@ final class CatalogTests: TestCase {
         try FileManager.default.createDirectory(at: lib, withIntermediateDirectories: true)
         let c = try LibraryBackup.open(in: lib).catalog
         _ = try await c.importItems([item("/a/1.jpg")])
-        try await LibraryBackup.make(c, in: lib)
+        _ = try await LibraryBackup.make(c, in: lib)
         _ = try await c.importItems([item("/a/2.jpg")])
         return lib
     }

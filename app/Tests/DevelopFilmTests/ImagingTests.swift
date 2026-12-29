@@ -66,7 +66,7 @@ final class ImagingTests: TestCase {
             var o = ExportOptions()
             o.keepLocation = keep
             let bad = await Exporter.shared.export([d.id], options: o, to: out) { _, _ in }
-            XCTAssertEqual(bad, [])
+            XCTAssertTrue(bad.isEmpty, "\(bad)")
             let p = try properties(out.appending(path: "edge-location.jpg"))
             XCTAssertEqual(p[gps] != nil, keep, "GPS, 保留=\(keep)")
             let text = "\(p)"
@@ -81,7 +81,7 @@ final class ImagingTests: TestCase {
             var o = ExportOptions()
             (o.format, o.longEdge, o.suffix) = (f, 640, "-\(f)")
             let bad = await Exporter.shared.export([d.id], options: o, to: dir) { _, _ in }
-            XCTAssertEqual(bad, [], "\(f)")
+            XCTAssertTrue(bad.isEmpty, "\(f) \(bad)")
             guard f != .original else { continue }
             let p = try properties(dir.appending(path: "burst-1-\(f).\(f.ext)"))
             XCTAssertEqual(max(p["PixelWidth"] as? Int ?? 0, p["PixelHeight"] as? Int ?? 0), 640, "\(f)")
@@ -123,12 +123,14 @@ final class ImagingTests: TestCase {
 
     /// 大图全尺寸导出; 尺寸必须原样
     func testLargePhotosExportFullSize() async throws {
+        let folder = dir.appending(path: "out", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for u in try TestData.all("stress") {
             let d = try await importOne(u)
             let start = Date()
-            let bad = await Exporter.shared.export([d.id], options: .init(), to: dir.appending(path: "")) { _, _ in }
-            XCTAssertEqual(bad, [], u.lastPathComponent)
-            let out = dir.appending(path: u.deletingPathExtension().lastPathComponent + "-1.jpg")
+            let bad = await Exporter.shared.export([d.id], options: .init(), to: folder) { _, _ in }
+            XCTAssertTrue(bad.isEmpty, "\(u.lastPathComponent) \(bad)")
+            let out = folder.appending(path: u.lastPathComponent)
             let p = try properties(out)
             XCTAssertEqual(p["PixelWidth"] as? Int, d.width)
             XCTAssertEqual(p["PixelHeight"] as? Int, d.height)
