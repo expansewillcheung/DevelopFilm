@@ -220,22 +220,8 @@ import Vision
 
         try await trouble()
 
-        // 单独取一次调用栈, 不影响上面的计时
-        if env["CI"] != nil {
-            store.openAsset = s.assetID
-            try await Task.sleep(for: .seconds(1))
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-            p.arguments = ["-n", "/usr/bin/sample", "\(ProcessInfo.processInfo.processIdentifier)", "6", "1", "-mayDie", "-file", output.appending(path: "return-grid.txt").path]
-            p.standardOutput = FileHandle.nullDevice
-            try? p.run()
-            // sample 附加需要数秒, 反复进出直到它结束
-            while p.isRunning {
-                store.openAsset = store.openAsset == nil ? s.assetID : nil
-                try await Task.sleep(for: .milliseconds(600))
-            }
-            store.openAsset = nil
-        }
+        await panel("16-设置", key: ",")
+        await panel("17-快捷键", key: "/")
 
         print("\n大图库 (5 万条)")
         let items = (0..<50000).map { n -> [String: Any] in
@@ -272,6 +258,25 @@ import Vision
             try? p.run()
             while p.isRunning { try await Task.sleep(for: .milliseconds(50)) }
         }
+    }
+
+    /// 用菜单快捷键打开辅助窗口, 截图后关闭
+    private static func panel(_ name: String, key: String) async {
+        let before = Set(NSApp.windows.filter(\.isVisible).map(\.windowNumber))
+        for menu in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] {
+            menu.update()
+            if let i = menu.items.firstIndex(where: { $0.keyEquivalent == key && $0.keyEquivalentModifierMask == .command }) { menu.performActionForItem(at: i); break }
+        }
+        var w: NSWindow?
+        await wait("打开窗口 \(name)", 5) { w = NSApp.windows.first { $0.isVisible && !before.contains($0.windowNumber) && $0.frame.width > 200 }; return w != nil }
+        try? await Task.sleep(for: .seconds(1))
+        guard let w else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        p.arguments = ["-x", "-o", "-l\(w.windowNumber)", output.appending(path: "\(name).png").path]
+        try? p.run()
+        while p.isRunning { try? await Task.sleep(for: .milliseconds(20)) }
+        w.close()
     }
 
     /// 损坏、丢失、重名、不可写、数据库损坏
