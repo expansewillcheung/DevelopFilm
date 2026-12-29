@@ -226,10 +226,10 @@ import Vision
             try await Task.sleep(for: .seconds(1))
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-            p.arguments = ["-n", "/usr/bin/sample", "\(ProcessInfo.processInfo.processIdentifier)", "2", "1", "-mayDie", "-file", output.appending(path: "return-grid.txt").path]
+            p.arguments = ["-n", "/usr/bin/sample", "\(ProcessInfo.processInfo.processIdentifier)", "6", "1", "-mayDie", "-file", output.appending(path: "return-grid.txt").path]
             p.standardOutput = FileHandle.nullDevice
             try? p.run()
-            try await Task.sleep(for: .milliseconds(900))
+            try await Task.sleep(for: .seconds(4))
             store.openAsset = nil
             while p.isRunning { try await Task.sleep(for: .milliseconds(50)) }
         }
