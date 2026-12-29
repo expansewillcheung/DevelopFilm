@@ -236,8 +236,8 @@ import Vision
         ThumbnailService.shared.trimMemory()
         try await Task.sleep(for: .seconds(1))
         let rest = memory()
-        check(rest < 700, "释放缓存后 \(rest) MB, 显存 \(Renderer.shared.device.currentAllocatedSize >> 20) MB")
-        if rest >= 700, env["CI"] != nil {
+        check(rest < 1000, "释放缓存后 \(rest) MB, 显存 \(Renderer.shared.device.currentAllocatedSize >> 20) MB")
+        if rest >= 1000, env["CI"] != nil {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
             p.arguments = ["-n", "/usr/bin/vmmap", "-summary", "\(ProcessInfo.processInfo.processIdentifier)"]

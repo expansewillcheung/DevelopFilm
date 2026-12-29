@@ -92,6 +92,7 @@ final class RawDecoder: @unchecked Sendable {
             prefetching.removeAll()
         }
         Renderer.shared.ciContext.clearCaches()
+        ImageSupport.dropDecodeContext()
     }
 
     // MARK: 解码

@@ -70,6 +70,37 @@ enum ImageSupport {
         return Float(Float16(bitPattern: px[0])) > 0.5
     }()
 
+    /// 解码专用的 Core Image 上下文。解一张 RAW 会留下几百 MB 的工作缓冲, clearCaches() 不会归还,
+    /// 只有释放整个上下文才行; 因此闲置几秒后丢弃, 下次用时重建 (约 1 毫秒)。
+    private final class DecodeContext: @unchecked Sendable {
+        private let lock = NSLock()
+        private var context: CIContext?
+        private var users = 0
+        private var generation = 0
+
+        func acquire() -> CIContext {
+            lock.withLock {
+                users += 1
+                generation += 1
+                if let context { return context }
+                let c = CIContext(mtlCommandQueue: Renderer.shared.queue, options: [
+                    .workingColorSpace: extendedLinear2020, .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false, .name: "decode",
+                ])
+                context = c
+                return c
+            }
+        }
+        func release(after delay: Double = 4) {
+            let g = lock.withLock { users -= 1; return generation }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [self] in
+                lock.withLock { if users == 0, generation == g { context = nil } }
+            }
+        }
+        func drop() { lock.withLock { if users == 0 { context = nil } } }
+    }
+    private static let decoding = DecodeContext()
+    static func dropDecodeContext() { decoding.drop() }
+
     /// 渲染成线性 Rec.2020 的私有纹理, 首行 = 图像顶部。
     static func texture(from image: CIImage, format: MTLPixelFormat = .rgba16Float, colorSpace: CGColorSpace? = nil) async throws -> MTLTexture {
         let r = Renderer.shared
@@ -82,7 +113,9 @@ enum ImageSupport {
         var im = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
         if !topDown { im = im.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: e.height)) }
         guard let cb = r.queue.makeCommandBuffer() else { throw CatalogError(message: "Metal 命令缓冲不可用") }
-        r.ciContext.render(im, to: t, commandBuffer: cb, bounds: CGRect(origin: .zero, size: e.size), colorSpace: colorSpace ?? extendedLinear2020)
+        let context = decoding.acquire()
+        defer { decoding.release() }
+        context.render(im, to: t, commandBuffer: cb, bounds: CGRect(origin: .zero, size: e.size), colorSpace: colorSpace ?? extendedLinear2020)
         try await finish(cb)
         return t
     }
