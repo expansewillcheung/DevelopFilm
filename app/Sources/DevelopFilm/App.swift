@@ -103,7 +103,7 @@ struct LibraryCommands: Commands {
             Button("放大缩略图", systemImage: "plus.magnifyingglass") { store.gridSize *= 1.2 }.keyboardShortcut("+")
             Button("缩小缩略图", systemImage: "minus.magnifyingglass") { store.gridSize /= 1.2 }.keyboardShortcut("-")
             Divider()
-            Button(store.isCulling ? "退出选片" : "选片模式", systemImage: "rectangle.stack.badge.checkmark") { store.isCulling.toggle() }
+            Button(store.isCulling ? "退出选片" : "选片模式", systemImage: "checkmark.rectangle.stack") { store.isCulling.toggle() }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
                 .disabled(store.cells.isEmpty || store.sidebar == .people)
             Divider()

@@ -166,7 +166,7 @@ struct LibraryView: View {
             }
         }
         ToolbarItemGroup {
-            Button("选片", systemImage: "rectangle.stack.badge.checkmark") { store.isCulling = true }
+            Button("选片", systemImage: "checkmark.rectangle.stack") { store.isCulling = true }
                 .disabled(store.cells.isEmpty)
                 .help("选片模式 (⇧⌘K)")
             Button("导入", systemImage: "square.and.arrow.down") { store.beginImport() }

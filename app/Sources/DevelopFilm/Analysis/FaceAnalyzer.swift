@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import CoreML
 import Foundation
 import Vision
@@ -13,7 +14,9 @@ enum FaceAnalyzer {
     }
 
     static func analyze(_ image: CGImage, handler: ImageRequestHandler, limit: Int = 24) async -> [Result] {
-        guard var boxes = try? await handler.perform(DetectFaceRectanglesRequest()), !boxes.isEmpty else { return [] }
+        // Vision 的人脸模型只能在神经引擎上运行, 不可用时退回 Core Image 的经典检测器
+        guard ImageSupport.hasNeuralEngine, var boxes = try? await handler.perform(DetectFaceRectanglesRequest()) else { return classic(image, limit: limit) }
+        guard !boxes.isEmpty else { return [] }
         boxes.sort { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
         boxes = Array(boxes.prefix(limit))
         var lr = DetectFaceLandmarksRequest()
@@ -27,6 +30,38 @@ enum FaceAnalyzer {
             let box = f.boundingBox.toImageCoordinates(size, origin: .upperLeft)
             let q = quals.max { iou($0, f, size) < iou($1, f, size) }
             return make(f, box, q?.captureQuality?.score ?? 0.5, size)
+        }
+    }
+
+    private static let detector = CIDetector(ofType: CIDetectorTypeFace, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh, CIDetectorMinFeatureSize: 0.05])
+
+    /// 只有双眼与嘴的位置, 其余五官按脸部平均比例推算
+    private static func classic(_ image: CGImage, limit: Int) -> [Result] {
+        let (w, h) = (CGFloat(image.width), CGFloat(image.height))
+        let found = (detector?.features(in: CIImage(cgImage: image), options: [CIDetectorEyeBlink: true]) ?? []).compactMap { $0 as? CIFaceFeature }
+        return found.sorted { $0.bounds.width > $1.bounds.width }.prefix(limit).compactMap { f in
+            guard f.hasLeftEyePosition, f.hasRightEyePosition, f.hasMouthPosition else { return nil }
+            func top(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x, y: h - p.y) }
+            func uv(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x / w, y: p.y / h) }
+            let eyes = [top(f.leftEyePosition), top(f.rightEyePosition)].sorted { $0.x < $1.x }
+            let (a, b, mouth) = (eyes[0], eyes[1], top(f.mouthPosition))
+            let gap = hypot(b.x - a.x, b.y - a.y), roll = atan2(b.y - a.y, b.x - a.x)
+            let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+            let down = CGVector(dx: mouth.x - mid.x, dy: mouth.y - mid.y)
+            let drop = hypot(down.dx, down.dy)
+            guard gap > 4, drop > 4 else { return nil }
+            func along(_ k: CGFloat) -> CGPoint { CGPoint(x: mid.x + down.dx * k, y: mid.y + down.dy * k) }
+            // 下半张脸近似半个椭圆: 从左颊经下巴到右颊
+            let jaw = (0...16).map { i -> CGPoint in
+                let t = CGFloat.pi * (1 - CGFloat(i) / 16)
+                let c = along(0.35), side = cos(t) * gap * 1.12, depth = sin(t) * 1.3
+                return CGPoint(x: c.x + side * cos(roll) + down.dx * depth, y: c.y + side * sin(roll) + down.dy * depth)
+            }
+            let r = CGRect(x: f.bounds.minX / w, y: 1 - f.bounds.maxY / h, width: f.bounds.width / w, height: f.bounds.height / h)
+            let g = FaceGeometry(rect: r, leftEye: uv(a), rightEye: uv(b), nose: uv(along(0.55)), mouth: uv(mouth), chin: uv(along(1.65)),
+                                 eyeRadius: gap * 0.23 / h, mouthSize: CGSize(width: gap * 0.78 / w, height: gap * 0.28 / h), jaw: jaw.map(uv), roll: roll)
+            let open: Float = (f.leftEyeClosed ? 0 : 0.5) + (f.rightEyeClosed ? 0 : 0.5)
+            return Result(geometry: g, quality: 0.6, eyesOpen: open, gaze: 1)
         }
     }
 

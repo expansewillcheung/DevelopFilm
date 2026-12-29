@@ -97,7 +97,9 @@ final class EditSession {
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var previewKey: Int?
     @ObservationIgnored private var renderDirty = false
-    @ObservationIgnored private var rendering = false
+    @ObservationIgnored private var inFlight = 0
+    @ObservationIgnored private var submitted = 0
+    @ObservationIgnored private var shown = 0
     @ObservationIgnored private var closed = false
     @ObservationIgnored private var cropBase: Edit.Crop?
     /// 所有会话的保存串行执行, 保证同一张照片先发的编辑先落盘
@@ -321,14 +323,14 @@ final class EditSession {
     func requestRender() {
         redraw() // 先用旧帧跟手
         renderDirty = true
-        guard !rendering else { return }
-        rendering = true
+        guard inFlight < 2 else { return }
+        inFlight += 1
         Task { await renderLoop() }
     }
 
-    /// 最多一帧在途; 期间的新请求合并, 只渲染最新状态。
+    /// 最多两帧在途, 省掉「等 GPU 完成再编码下一帧」的空档; 期间的新请求合并, 只渲染最新状态。
     private func renderLoop() async {
-        defer { rendering = false }
+        defer { inFlight -= 1 }
         while renderDirty, !closed {
             renderDirty = false
             guard let proxy = source, viewSize.width > 1, viewSize.height > 1 else { return }
@@ -344,9 +346,14 @@ final class EditSession {
             if needsFull { loadFull() }
             let s = needsFull ? fullSource ?? proxy : proxy
             let started = ProcessInfo.processInfo.systemUptime
+            submitted += 1
+            let ticket = submitted
             do {
                 let out = try await Renderer.shared.render(s, edit: e, viewport: viewport, size: size, showFrame: frameMode, histogram: isEditing)
                 guard !closed else { return }
+                // 旧帧晚到时丢弃, 画面不会倒退
+                guard ticket > shown else { continue }
+                shown = ticket
                 frame = Frame(texture: out.texture, viewport: viewport, showFrame: frameMode)
                 renderedFrames += 1
                 if !hasFrame { hasFrame = true }

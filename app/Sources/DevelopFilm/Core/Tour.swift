@@ -120,7 +120,7 @@ import Vision
         await step("03-选片")
         store.isCulling = false
 
-        for name in ["obama.jpg", "astronaut.jpg"] {
+        for name in ["obama.jpg"] where ImageSupport.hasNeuralEngine {
             do {
                 let found = try await DetectFaceRectanglesRequest().perform(on: photos.appending(path: name))
                 print("    \(name): Vision 直接检测到 \(found.count) 张脸")
