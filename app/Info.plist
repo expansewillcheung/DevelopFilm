@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>CFBundleExecutable</key><string>DevelopFilm</string>
+    <key>CFBundleIdentifier</key><string>app.developfilm.mac</string>
+    <key>CFBundleName</key><string>DevelopFilm</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+    <key>LSMinimumSystemVersion</key><string>27.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSHumanReadableCopyright</key><string>GPLv3。胶片模型与 profile 来自 spektrafilm (Andrea Volpato)。</string>
+    <key>NSPicturesFolderUsageDescription</key><string>用于导入照片, 以及把复制模式的照片存放到图库文件夹。</string>
+    <key>NSDesktopFolderUsageDescription</key><string>用于从桌面导入照片。</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>用于从文稿导入照片。</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>用于从下载导入照片。</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>用于从存储卡和移动硬盘导入照片。</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>用于从网络磁盘导入照片。</string>
+</dict>
+</plist>

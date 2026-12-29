@@ -1,0 +1,234 @@
+//! 选片: 评分、连拍归组、人脸聚类。输入来自 Vision / Core ML / Metal 的逐张分析。
+use serde::{Deserialize, Serialize};
+
+pub mod issue {
+    pub const BLUR: u32 = 1;
+    pub const EYES_CLOSED: u32 = 2;
+    pub const LOOKING_AWAY: u32 = 4;
+    pub const OVEREXPOSED: u32 = 8;
+    pub const UNDEREXPOSED: u32 = 16;
+    pub const SMUDGE: u32 = 32;
+    pub const UTILITY: u32 = 64;
+    pub const DUPLICATE: u32 = 128;
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FaceInfo {
+    /// 归一化矩形, 左上原点
+    pub rect: [f32; 4],
+    pub quality: f32,
+    pub eyes_open: f32,
+    pub gaze: f32,
+    pub sharp: f32,
+    /// base64 的 f32 特征向量
+    pub embedding: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metrics {
+    /// 0..1, 主体区域清晰度
+    pub sharp: f32,
+    /// -1..1, Vision 美学分
+    pub aesthetic: f32,
+    pub utility: bool,
+    pub smudge: f32,
+    pub clip_high: f32,
+    pub clip_low: f32,
+    /// 平均亮度相对 18% 灰, EV
+    pub ev: f32,
+}
+
+/// 合照里只关心足够大的脸, 背景路人闭眼不应毁掉一张好片。
+fn main_faces(faces: &[FaceInfo]) -> impl Iterator<Item = &FaceInfo> {
+    let max = faces.iter().map(|f| f.rect[2] * f.rect[3]).fold(0.0, f32::max);
+    faces.iter().filter(move |f| f.rect[2] * f.rect[3] >= max * 0.3)
+}
+
+pub fn evaluate(m: &Metrics, faces: &[FaceInfo]) -> (f32, u32) {
+    let mut bits = 0;
+    let main: Vec<_> = main_faces(faces).collect();
+    let focus = if main.is_empty() { m.sharp } else { main.iter().map(|f| f.sharp).fold(0.0, f32::max) };
+    let mut flag = |on: bool, b: u32| if on { bits |= b };
+    flag(focus < 0.28, issue::BLUR);
+    flag(m.clip_high > 0.06, issue::OVEREXPOSED);
+    flag(m.clip_low > 0.35 || m.ev < -3.5, issue::UNDEREXPOSED);
+    flag(m.smudge > 0.9, issue::SMUDGE);
+    flag(m.utility, issue::UTILITY);
+    let mut s = 0.45 * focus + 0.35 * (m.aesthetic * 0.5 + 0.5).clamp(0.0, 1.0) + 0.20;
+    if !main.is_empty() {
+        let n = main.len() as f32;
+        let eyes = main.iter().map(|f| f.eyes_open).fold(1.0, f32::min);
+        let gaze = main.iter().map(|f| f.gaze).sum::<f32>() / n;
+        let q = main.iter().map(|f| f.quality).sum::<f32>() / n;
+        flag(eyes < 0.35, issue::EYES_CLOSED);
+        flag(gaze < 0.35, issue::LOOKING_AWAY);
+        s = 0.30 * focus + 0.20 * (m.aesthetic * 0.5 + 0.5).clamp(0.0, 1.0) + 0.25 * eyes + 0.10 * gaze + 0.15 * q;
+    }
+    for (b, k) in [(issue::BLUR, 0.45), (issue::EYES_CLOSED, 0.6), (issue::OVEREXPOSED, 0.8), (issue::UNDEREXPOSED, 0.85), (issue::UTILITY, 0.5), (issue::SMUDGE, 0.85)] {
+        if bits & b != 0 {
+            s *= k;
+        }
+    }
+    (s.clamp(0.0, 1.0), bits)
+}
+
+pub struct Shot {
+    pub id: i64,
+    pub taken: f64,
+    pub score: f32,
+    pub issues: u32,
+    pub print: Vec<f32>,
+    pub camera: String,
+}
+
+pub struct Verdict {
+    pub id: i64,
+    /// 同组共享的代表 id; 单张为 0
+    pub group: i64,
+    pub suggestion: i8,
+    pub issues: u32,
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut l = [0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            l[i] += x[i] * y[i];
+        }
+    }
+    l.iter().sum::<f32>() + tail
+}
+
+pub fn normalize(v: &mut [f32]) {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 1e-9 {
+        v.iter_mut().for_each(|x| *x /= n);
+    }
+}
+
+/// `strictness` 0..1: 越高, 建议保留的越少。`shots` 须按机身、时间排序。
+pub fn judge(shots: &[Shot], strictness: f32) -> Vec<Verdict> {
+    let mut out = Vec::with_capacity(shots.len());
+    let mut i = 0;
+    while i < shots.len() {
+        let mut j = i + 1;
+        while j < shots.len() && shots[j].camera == shots[i].camera {
+            let dt = shots[j].taken - shots[j - 1].taken;
+            let sim = cosine(&shots[j].print, &shots[j - 1].print);
+            let known = !shots[j].print.is_empty() && !shots[j - 1].print.is_empty();
+            // 连拍 1 秒内只要构图没大变; 1 分钟内需几乎相同
+            if !(if known { (dt <= 1.0 && sim > 0.75) || (dt <= 60.0 && sim > 0.90) } else { dt <= 0.5 }) {
+                break;
+            }
+            j += 1;
+        }
+        let g = &shots[i..j];
+        let keep = if g.len() < 2 { 1 } else { ((g.len() as f32 * (0.4 - 0.3 * strictness)).round() as usize).max(1) };
+        let mut order: Vec<usize> = (0..g.len()).collect();
+        order.sort_by(|&a, &b| g[b].score.total_cmp(&g[a].score));
+        let pass = 0.40 + 0.30 * strictness;
+        let mut sug = vec![0i8; g.len()];
+        for (rank, &k) in order.iter().enumerate() {
+            let s = &g[k];
+            let fatal = s.issues & (issue::BLUR | issue::EYES_CLOSED) != 0;
+            sug[k] = if rank < keep && s.score >= pass && !fatal {
+                1
+            } else if fatal || s.score < 0.25 + 0.15 * strictness || (rank >= keep && g.len() > 1) {
+                // 组内最佳即便有瑕疵也不直接淘汰, 留给人决定
+                if rank == 0 && g.len() > 1 { 0 } else { -1 }
+            } else {
+                0
+            };
+        }
+        for (k, s) in g.iter().enumerate() {
+            let dup = if g.len() > 1 && sug[k] == -1 { issue::DUPLICATE } else { 0 };
+            out.push(Verdict { id: s.id, group: if g.len() > 1 { g[0].id } else { 0 }, suggestion: sug[k], issues: s.issues & !issue::DUPLICATE | dup });
+        }
+        i = j;
+    }
+    out
+}
+
+/// 人脸聚类: 质量高的脸先建类心, 再合并相近类。返回每张脸的类别号 (0 起)。
+/// `threshold` 是余弦相似度, 取决于嵌入模型。
+pub fn cluster(emb: &[Vec<f32>], quality: &[f32], threshold: f32) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..emb.len()).collect();
+    order.sort_by(|&a, &b| quality[b].total_cmp(&quality[a]));
+    struct C { sum: Vec<f32>, unit: Vec<f32> }
+    let mut cs: Vec<C> = vec![];
+    let mut label = vec![0; emb.len()];
+    for i in order {
+        let best = cs.iter().enumerate().map(|(k, c)| (k, cosine(&c.unit, &emb[i]))).max_by(|a, b| a.1.total_cmp(&b.1));
+        let k = match best {
+            Some((k, s)) if s >= threshold => k,
+            _ => {
+                cs.push(C { sum: vec![0.0; emb[i].len()], unit: emb[i].clone() });
+                cs.len() - 1
+            }
+        };
+        label[i] = k;
+        let c = &mut cs[k];
+        if c.sum.len() == emb[i].len() {
+            c.sum.iter_mut().zip(&emb[i]).for_each(|(a, b)| *a += b);
+            c.unit.clone_from(&c.sum);
+            normalize(&mut c.unit);
+        }
+    }
+    let mut parent: Vec<usize> = (0..cs.len()).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i { p[i] = p[p[i]]; i = p[i]; }
+        i
+    }
+    for a in 0..cs.len() {
+        for b in a + 1..cs.len() {
+            if cosine(&cs[a].unit, &cs[b].unit) > threshold + 0.03 {
+                let (x, y) = (root(&mut parent, a), root(&mut parent, b));
+                parent[x.max(y)] = x.min(y);
+            }
+        }
+    }
+    let mut names = std::collections::HashMap::new();
+    label.iter().map(|&l| { let r = root(&mut parent, l); let n = names.len(); *names.entry(r).or_insert(n) }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn shot(id: i64, t: f64, score: f32, issues: u32, p: [f32; 2]) -> Shot {
+        let mut p = p.to_vec(); normalize(&mut p);
+        Shot { id, taken: t, score, issues, print: p, camera: "x".into() }
+    }
+    #[test]
+    fn burst_keeps_best_and_flags_rest() {
+        let v = judge(&[shot(1, 0.0, 0.6, 0, [1.0, 0.0]), shot(2, 0.3, 0.9, 0, [1.0, 0.05]), shot(3, 0.6, 0.8, issue::EYES_CLOSED, [1.0, 0.0]), shot(4, 500.0, 0.8, 0, [0.0, 1.0])], 0.8);
+        assert_eq!(v.iter().map(|v| v.suggestion).collect::<Vec<_>>(), [-1, 1, -1, 1]);
+        assert_eq!(v.iter().map(|v| v.group).collect::<Vec<_>>(), [1, 1, 1, 0]);
+        assert!(v[0].issues & issue::DUPLICATE != 0 && v[1].issues == 0);
+    }
+    #[test]
+    fn flawed_burst_never_rejects_everything() {
+        let v = judge(&[shot(1, 0.0, 0.2, issue::BLUR, [1.0, 0.0]), shot(2, 0.2, 0.3, issue::BLUR, [1.0, 0.0])], 1.0);
+        assert!(v.iter().any(|v| v.suggestion >= 0));
+    }
+    #[test]
+    fn bystander_blink_is_ignored() {
+        let main = FaceInfo { rect: [0.3, 0.3, 0.3, 0.3], quality: 0.8, eyes_open: 1.0, gaze: 1.0, sharp: 0.9, ..Default::default() };
+        let bg = FaceInfo { rect: [0.0, 0.0, 0.03, 0.03], eyes_open: 0.0, ..Default::default() };
+        let (s, bits) = evaluate(&Metrics { sharp: 0.5, aesthetic: 0.4, ..Default::default() }, &[main, bg]);
+        assert!(bits == 0 && s > 0.75, "{s} {bits}");
+    }
+    #[test]
+    fn clusters_separate_people() {
+        let mk = |a: f32| { let mut v = vec![a.cos(), a.sin()]; normalize(&mut v); v };
+        let e: Vec<_> = [0.0, 0.05, 1.5, 1.55, 0.02].map(mk).into();
+        let l = cluster(&e, &[0.9, 0.5, 0.8, 0.4, 0.3], 0.95);
+        assert!(l[0] == l[1] && l[1] == l[4] && l[2] == l[3] && l[0] != l[2]);
+    }
+}

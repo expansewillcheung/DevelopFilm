@@ -1,0 +1,516 @@
+//! 图库数据库 (SQLite, WAL)。
+//!
+//! 写连接与读连接分离: 后台导入/分析写入时, 界面滚动与筛选不会被锁住。
+//! 网格查询只返回定长的 `Cell`, 十万张照片一次查询约 3 MB, 不做 JSON 编解码。
+use crate::cull::{self, FaceInfo, Metrics, Shot};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as Sql};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{path::Path, sync::Mutex};
+
+type R<T> = rusqlite::Result<T>;
+
+/// 与 include/dfcore.h 的 DFCell 一致。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Cell {
+    pub id: i64,
+    pub taken: f64,
+    pub group: i64,
+    pub width: u32,
+    pub height: u32,
+    pub issues: u32,
+    pub score: f32,
+    pub rating: u8,
+    pub flag: i8,
+    pub suggestion: i8,
+    /// 1 raw, 2 已编辑, 4 收藏, 8 已分析
+    pub bits: u8,
+    /// 编辑版本号, 用作缩略图缓存键
+    pub version: u32,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS assets(
+  id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, size INTEGER, mtime REAL,
+  taken REAL NOT NULL, width INTEGER, height INTEGER, camera TEXT, lens TEXT, iso REAL, aperture REAL, shutter REAL, focal REAL,
+  raw INTEGER NOT NULL DEFAULT 0, batch INTEGER NOT NULL, rating INTEGER NOT NULL DEFAULT 0, flag INTEGER NOT NULL DEFAULT 0,
+  favorite INTEGER NOT NULL DEFAULT 0, trashed INTEGER NOT NULL DEFAULT 0, edit TEXT, version INTEGER NOT NULL DEFAULT 0,
+  analyzed INTEGER NOT NULL DEFAULT 0, score REAL NOT NULL DEFAULT 0, issues INTEGER NOT NULL DEFAULT 0,
+  suggestion INTEGER NOT NULL DEFAULT 0, grp INTEGER NOT NULL DEFAULT 0, metrics TEXT);
+CREATE INDEX IF NOT EXISTS i_taken ON assets(trashed, taken DESC, id DESC);
+CREATE INDEX IF NOT EXISTS i_batch ON assets(batch);
+CREATE INDEX IF NOT EXISTS i_todo ON assets(id) WHERE analyzed = 0;
+CREATE TABLE IF NOT EXISTS prints(asset INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE, v BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE IF NOT EXISTS faces(id INTEGER PRIMARY KEY, asset INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  x REAL, y REAL, w REAL, h REAL, quality REAL, eyes REAL, gaze REAL, sharp REAL,
+  person INTEGER REFERENCES people(id) ON DELETE SET NULL, v BLOB);
+CREATE INDEX IF NOT EXISTS i_face_asset ON faces(asset);
+CREATE INDEX IF NOT EXISTS i_face_person ON faces(person, asset);
+CREATE TABLE IF NOT EXISTS tags(asset INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE, tag TEXT NOT NULL, conf REAL, PRIMARY KEY(tag, asset)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS i_tag_asset ON tags(asset);
+CREATE TABLE IF NOT EXISTS albums(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS album_assets(album INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE, asset INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE, PRIMARY KEY(album, asset)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS i_aa ON album_assets(asset);
+PRAGMA user_version = 1;
+";
+
+pub struct Catalog {
+    write: Mutex<Connection>,
+    read: Mutex<Connection>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Filter {
+    /// all favorites picks rejects unreviewed edited trash album person batch group
+    pub scope: String,
+    pub id: i64,
+    pub text: String,
+    pub min_rating: u8,
+    pub tag: String,
+    /// raw / other / 空
+    pub kind: String,
+    /// 只看含任一问题位的照片
+    pub issues: u32,
+    /// taken / score / name / added
+    pub sort: String,
+    pub ascending: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Item {
+    path: String,
+    name: String,
+    size: i64,
+    mtime: f64,
+    taken: f64,
+    width: u32,
+    height: u32,
+    camera: Option<String>,
+    lens: Option<String>,
+    iso: Option<f64>,
+    aperture: Option<f64>,
+    shutter: Option<f64>,
+    focal: Option<f64>,
+    raw: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Op {
+    Import { items: Vec<Item> },
+    Detail { id: i64 },
+    Mark { ids: Vec<i64>, rating: Option<u8>, flag: Option<i8>, favorite: Option<bool>, trashed: Option<bool> },
+    SaveEdit { ids: Vec<i64>, edit: Option<String> },
+    Edit { id: i64 },
+    Pending { limit: u32 },
+    SaveAnalysis { id: i64, metrics: Metrics, faces: Vec<FaceInfo>, tags: Vec<(String, f32)>, print: String },
+    /// 分析失败 (文件损坏等) 也要标记, 否则会无限重试
+    SkipAnalysis { id: i64 },
+    ResetAnalysis,
+    Judge { strictness: f32 },
+    AcceptSuggestions { ids: Vec<i64> },
+    Cluster { threshold: f32 },
+    People,
+    RenamePerson { id: i64, name: String },
+    MergePeople { from: i64, into: i64 },
+    Albums,
+    CreateAlbum { name: String },
+    RenameAlbum { id: i64, name: String },
+    DeleteAlbum { id: i64 },
+    AddToAlbum { id: i64, ids: Vec<i64> },
+    RemoveFromAlbum { id: i64, ids: Vec<i64> },
+    Tags { limit: u32 },
+    Counts,
+    /// 只删除图库记录, 返回路径; 是否移动原文件到废纸篓由界面决定
+    Remove { ids: Vec<i64> },
+    Compact,
+}
+
+fn floats(b64: &str) -> Vec<f32> {
+    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in b64.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    unblob(&out)
+}
+fn blob(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+fn unblob(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).map(|v| if v.is_finite() { v } else { 0.0 }).collect()
+}
+/// 用 json_each 传 id 列表: 语句可缓存, 也没有变量个数上限
+fn ids_json(ids: &[i64]) -> String {
+    serde_json::to_string(ids).unwrap()
+}
+const IN_IDS: &str = "IN (SELECT value FROM json_each(?1))";
+
+fn connect(path: &Path) -> R<Connection> {
+    let c = Connection::open(path)?;
+    c.busy_timeout(std::time::Duration::from_secs(10))?;
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=1073741824; PRAGMA cache_size=-32768;")?;
+    c.set_prepared_statement_cache_capacity(64);
+    Ok(c)
+}
+
+impl Catalog {
+    pub fn open(path: &Path) -> R<Catalog> {
+        let w = connect(path)?;
+        w.execute_batch(SCHEMA)?;
+        let r = connect(path)?;
+        r.execute_batch("PRAGMA query_only=ON;")?;
+        Ok(Catalog { write: Mutex::new(w), read: Mutex::new(r) })
+    }
+
+    pub fn query(&self, f: &Filter) -> R<Vec<Cell>> {
+        let mut q = String::from("SELECT a.id,a.taken,a.grp,a.width,a.height,a.issues,a.score,a.rating,a.flag,a.suggestion,a.raw,a.edit IS NOT NULL,a.favorite,a.analyzed,a.version FROM assets a WHERE ");
+        let mut args: Vec<Sql> = vec![];
+        q += if f.scope == "trash" { "a.trashed=1" } else { "a.trashed=0" };
+        match f.scope.as_str() {
+            "favorites" => q += " AND a.favorite=1",
+            "picks" => q += " AND a.flag=1",
+            "rejects" => q += " AND a.flag=-1",
+            "unreviewed" => q += " AND a.flag=0",
+            "edited" => q += " AND a.edit IS NOT NULL",
+            "album" | "person" | "batch" | "group" => {
+                q += match f.scope.as_str() {
+                    "album" => " AND a.id IN (SELECT asset FROM album_assets WHERE album=?)",
+                    "person" => " AND a.id IN (SELECT asset FROM faces WHERE person=?)",
+                    "batch" => " AND a.batch=?",
+                    _ => " AND a.grp=?",
+                };
+                args.push(f.id.into());
+            }
+            _ => {}
+        }
+        if f.min_rating > 0 {
+            q += " AND a.rating>=?";
+            args.push((f.min_rating as i64).into());
+        }
+        match f.kind.as_str() {
+            "raw" => q += " AND a.raw=1",
+            "other" => q += " AND a.raw=0",
+            _ => {}
+        }
+        if f.issues != 0 {
+            q += " AND (a.issues & ?)<>0";
+            args.push((f.issues as i64).into());
+        }
+        if !f.tag.is_empty() {
+            q += " AND a.id IN (SELECT asset FROM tags WHERE tag=?)";
+            args.push(f.tag.clone().into());
+        }
+        for w in f.text.split_whitespace() {
+            q += " AND (a.name LIKE ? ESCAPE '\\' OR a.camera LIKE ? ESCAPE '\\' OR a.lens LIKE ? ESCAPE '\\' OR a.id IN (SELECT asset FROM tags WHERE tag LIKE ? ESCAPE '\\') OR a.id IN (SELECT f.asset FROM faces f JOIN people p ON p.id=f.person WHERE p.name LIKE ? ESCAPE '\\'))";
+            let p = format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            args.extend(std::iter::repeat_n(Sql::from(p), 5));
+        }
+        let dir = if f.ascending { "ASC" } else { "DESC" };
+        let key = match f.sort.as_str() {
+            "score" => "a.score",
+            "name" => "a.name COLLATE NOCASE",
+            "added" => "a.id",
+            _ => "a.taken",
+        };
+        q += &format!(" ORDER BY {key} {dir}, a.id {dir}");
+        let c = self.read.lock().unwrap();
+        let mut st = c.prepare_cached(&q)?;
+        let rows = st.query_map(params_from_iter(args), |r| {
+            let b = |i, v| -> R<u8> { Ok(if r.get::<_, bool>(i)? { v } else { 0 }) };
+            Ok(Cell {
+                id: r.get(0)?, taken: r.get(1)?, group: r.get(2)?, width: r.get::<_, Option<u32>>(3)?.unwrap_or(0), height: r.get::<_, Option<u32>>(4)?.unwrap_or(0),
+                issues: r.get(5)?, score: r.get(6)?, rating: r.get(7)?, flag: r.get(8)?, suggestion: r.get(9)?,
+                bits: b(10, 1)? | b(11, 2)? | b(12, 4)? | b(13, 8)?, version: r.get(14)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn call(&self, request: &str) -> Result<Value, String> {
+        let op: Op = serde_json::from_str(request).map_err(|e| format!("请求格式错误: {e}"))?;
+        self.run(op).map_err(|e| format!("数据库错误: {e}"))
+    }
+
+    fn run(&self, op: Op) -> R<Value> {
+        let read_only = matches!(op, Op::Detail { .. } | Op::Edit { .. } | Op::Pending { .. } | Op::People | Op::Albums | Op::Tags { .. } | Op::Counts);
+        if read_only {
+            return read(&self.read.lock().unwrap(), op);
+        }
+        if let Op::Compact = op {
+            self.write.lock().unwrap().execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;")?;
+            return Ok(json!(null));
+        }
+        let mut c = self.write.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let v = write(&tx, op)?;
+        tx.commit()?;
+        Ok(v)
+    }
+}
+
+fn read(c: &Connection, op: Op) -> R<Value> {
+    let list = |q: &str, p: &[&dyn rusqlite::ToSql], f: &dyn Fn(&rusqlite::Row) -> R<Value>| -> R<Value> { Ok(Value::Array(c.prepare_cached(q)?.query_map(p, f)?.collect::<R<_>>()?)) };
+    Ok(match op {
+        Op::Detail { id } => {
+            let faces = list("SELECT f.x,f.y,f.w,f.h,f.quality,f.eyes,f.gaze,f.sharp,f.person,p.name FROM faces f LEFT JOIN people p ON p.id=f.person WHERE f.asset=? ORDER BY f.w*f.h DESC", &[&id], &|r| {
+                Ok(json!({"rect":[r.get::<_,f64>(0)?,r.get::<_,f64>(1)?,r.get::<_,f64>(2)?,r.get::<_,f64>(3)?],"quality":r.get::<_,f64>(4)?,"eyes":r.get::<_,f64>(5)?,"gaze":r.get::<_,f64>(6)?,"sharp":r.get::<_,f64>(7)?,"person":r.get::<_,Option<i64>>(8)?,"name":r.get::<_,Option<String>>(9)?}))
+            })?;
+            let tags = list("SELECT tag FROM tags WHERE asset=? ORDER BY conf DESC", &[&id], &|r| Ok(json!(r.get::<_, String>(0)?)))?;
+            c.prepare_cached("SELECT id,path,name,size,taken,width,height,camera,lens,iso,aperture,shutter,focal,raw,rating,flag,favorite,score,issues,suggestion,version,grp,trashed FROM assets WHERE id=?")?
+                .query_row([id], |r| {
+                    Ok(json!({"id":r.get::<_,i64>(0)?,"path":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,"size":r.get::<_,i64>(3)?,"taken":r.get::<_,f64>(4)?,
+                        "width":r.get::<_,i64>(5)?,"height":r.get::<_,i64>(6)?,"camera":r.get::<_,Option<String>>(7)?,"lens":r.get::<_,Option<String>>(8)?,"iso":r.get::<_,Option<f64>>(9)?,
+                        "aperture":r.get::<_,Option<f64>>(10)?,"shutter":r.get::<_,Option<f64>>(11)?,"focal":r.get::<_,Option<f64>>(12)?,"raw":r.get::<_,bool>(13)?,"rating":r.get::<_,i64>(14)?,
+                        "flag":r.get::<_,i64>(15)?,"favorite":r.get::<_,bool>(16)?,"score":r.get::<_,f64>(17)?,"issues":r.get::<_,i64>(18)?,"suggestion":r.get::<_,i64>(19)?,"version":r.get::<_,i64>(20)?,
+                        "group":r.get::<_,i64>(21)?,"trashed":r.get::<_,bool>(22)?,"faces":faces,"tags":tags}))
+                })
+                .optional()?
+                .unwrap_or(Value::Null)
+        }
+        Op::Edit { id } => json!(c.prepare_cached("SELECT edit FROM assets WHERE id=?")?.query_row([id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten()),
+        Op::Pending { limit } => list("SELECT id,path,raw FROM assets WHERE analyzed=0 AND trashed=0 ORDER BY id LIMIT ?", &[&limit], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"path":r.get::<_,String>(1)?,"raw":r.get::<_,bool>(2)?})))?,
+        Op::People => list(
+            "SELECT p.id,p.name,count(DISTINCT f.asset) n,(SELECT g.asset||'|'||g.x||'|'||g.y||'|'||g.w||'|'||g.h FROM faces g JOIN assets a ON a.id=g.asset WHERE g.person=p.id AND a.trashed=0 ORDER BY g.quality DESC LIMIT 1) \
+             FROM people p JOIN faces f ON f.person=p.id JOIN assets b ON b.id=f.asset AND b.trashed=0 GROUP BY p.id HAVING n>1 OR p.name IS NOT NULL ORDER BY p.name IS NULL, n DESC", &[], &|r| {
+                let cover: Vec<f64> = r.get::<_, Option<String>>(3)?.unwrap_or_default().split('|').filter_map(|s| s.parse().ok()).collect();
+                Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,Option<String>>(1)?,"count":r.get::<_,i64>(2)?,"asset":cover.first().map(|v|*v as i64).unwrap_or(0),"rect":cover.get(1..).unwrap_or(&[])}))
+            })?,
+        Op::Albums => list("SELECT id,name,(SELECT count(*) FROM album_assets x JOIN assets a ON a.id=x.asset WHERE x.album=albums.id AND a.trashed=0) FROM albums ORDER BY name COLLATE NOCASE", &[], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"count":r.get::<_,i64>(2)?})))?,
+        Op::Tags { limit } => list("SELECT tag,count(*) n FROM tags t JOIN assets a ON a.id=t.asset WHERE a.trashed=0 GROUP BY tag ORDER BY n DESC LIMIT ?", &[&limit], &|r| Ok(json!({"tag":r.get::<_,String>(0)?,"count":r.get::<_,i64>(1)?})))?,
+        Op::Counts => c
+            .prepare_cached("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0),max(batch) FROM assets")?
+            .query_row([], |r| {
+                let g = |i| -> R<i64> { Ok(r.get::<_, f64>(i)? as i64) };
+                Ok(json!({"all":g(0)?,"favorites":g(1)?,"picks":g(2)?,"rejects":g(3)?,"unreviewed":g(4)?,"edited":g(5)?,"trash":g(6)?,"pending":g(7)?,"last_batch":r.get::<_,Option<i64>>(8)?.unwrap_or(0)}))
+            })?,
+        _ => unreachable!("写操作不走读连接"),
+    })
+}
+
+fn write(c: &Connection, op: Op) -> R<Value> {
+    let exec = |q: &str, p: &[&dyn rusqlite::ToSql]| -> R<usize> { c.prepare_cached(q)?.execute(p) };
+    Ok(match op {
+        Op::Import { items } => {
+            let batch: i64 = c.query_row("SELECT coalesce(max(batch),0)+1 FROM assets", [], |r| r.get(0))?;
+            let mut ins = c.prepare_cached("INSERT INTO assets(path,name,size,mtime,taken,width,height,camera,lens,iso,aperture,shutter,focal,raw,batch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING")?;
+            let mut n = 0;
+            for i in &items {
+                n += ins.execute(params![i.path, i.name, i.size, i.mtime, i.taken, i.width, i.height, i.camera, i.lens, i.iso, i.aperture, i.shutter, i.focal, i.raw, batch])?;
+            }
+            json!({"added": n, "skipped": items.len() - n, "batch": batch})
+        }
+        Op::Mark { ids, rating, flag, favorite, trashed } => {
+            let n = exec(
+                &format!("UPDATE assets SET rating=coalesce(?2,rating),flag=coalesce(?3,flag),favorite=coalesce(?4,favorite),trashed=coalesce(?5,trashed) WHERE id {IN_IDS}"),
+                &[&ids_json(&ids), &rating.map(|r| r.min(5)), &flag.map(|f| f.signum()), &favorite, &trashed],
+            )?;
+            json!(n)
+        }
+        Op::SaveEdit { ids, edit } => json!(exec(&format!("UPDATE assets SET edit=?2,version=version+1 WHERE id {IN_IDS}"), &[&ids_json(&ids), &edit])?),
+        Op::SaveAnalysis { id, metrics, faces, tags, print } => {
+            let (score, issues) = cull::evaluate(&metrics, &faces);
+            let n = exec("UPDATE assets SET analyzed=1,score=?2,issues=?3,metrics=?4 WHERE id=?1", &[&id, &score, &issues, &serde_json::to_string(&metrics).unwrap()])?;
+            if n == 0 {
+                return Ok(Value::Null); // 分析期间照片被移除
+            }
+            exec("DELETE FROM faces WHERE asset=?", &[&id])?;
+            exec("DELETE FROM tags WHERE asset=?", &[&id])?;
+            for f in &faces {
+                let mut e = floats(&f.embedding);
+                cull::normalize(&mut e);
+                exec("INSERT INTO faces(asset,x,y,w,h,quality,eyes,gaze,sharp,v) VALUES(?,?,?,?,?,?,?,?,?,?)", &[&id, &f.rect[0], &f.rect[1], &f.rect[2], &f.rect[3], &f.quality, &f.eyes_open, &f.gaze, &f.sharp, &(!e.is_empty()).then(|| blob(&e))])?;
+            }
+            for (t, conf) in &tags {
+                exec("INSERT OR REPLACE INTO tags VALUES(?,?,?)", &[&id, t, conf])?;
+            }
+            let mut p = floats(&print);
+            if !p.is_empty() {
+                cull::normalize(&mut p);
+                exec("INSERT OR REPLACE INTO prints VALUES(?,?)", &[&id, &blob(&p)])?;
+            }
+            json!({"score": score, "issues": issues})
+        }
+        Op::SkipAnalysis { id } => json!(exec("UPDATE assets SET analyzed=1 WHERE id=?", &[&id])?),
+        Op::ResetAnalysis => json!(exec("UPDATE assets SET analyzed=0", &[])?),
+        Op::Judge { strictness } => {
+            let shots: Vec<Shot> = c
+                .prepare_cached("SELECT a.id,a.taken,a.score,a.issues,coalesce(a.camera,''),p.v FROM assets a LEFT JOIN prints p ON p.asset=a.id WHERE a.analyzed=1 AND a.trashed=0 ORDER BY 5,a.taken,a.id")?
+                .query_map([], |r| Ok(Shot { id: r.get(0)?, taken: r.get(1)?, score: r.get(2)?, issues: r.get(3)?, camera: r.get(4)?, print: r.get::<_, Option<Vec<u8>>>(5)?.map(|b| unblob(&b)).unwrap_or_default() }))?
+                .collect::<R<_>>()?;
+            // 只写有变化的行, 重复评判几乎零写入
+            let mut up = c.prepare_cached("UPDATE assets SET grp=?2,suggestion=?3,issues=?4 WHERE id=?1 AND (grp<>?2 OR suggestion<>?3 OR issues<>?4)")?;
+            let mut n = 0;
+            for v in cull::judge(&shots, strictness.clamp(0.0, 1.0)) {
+                n += up.execute(params![v.id, v.group, v.suggestion, v.issues])?;
+            }
+            json!(n)
+        }
+        // 人工标记优先, AI 建议不覆盖
+        Op::AcceptSuggestions { ids } => json!(exec(&format!("UPDATE assets SET flag=suggestion WHERE flag=0 AND suggestion<>0 AND id {IN_IDS}"), &[&ids_json(&ids)])?),
+        Op::Cluster { threshold } => {
+            let rows: Vec<(i64, Vec<f32>, f32, Option<i64>, bool)> = c
+                .prepare_cached("SELECT f.id,f.v,f.quality,f.person,p.name IS NOT NULL FROM faces f LEFT JOIN people p ON p.id=f.person WHERE f.v IS NOT NULL")?
+                .query_map([], |r| Ok((r.get(0)?, unblob(&r.get::<_, Vec<u8>>(1)?), r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<R<_>>()?;
+            let emb: Vec<_> = rows.iter().map(|r| r.1.clone()).collect();
+            let q: Vec<_> = rows.iter().map(|r| r.2).collect();
+            let labels = cull::cluster(&emb, &q, threshold);
+            // 已命名人物按多数票继承到新类, 重新聚类不丢名字
+            let mut votes: std::collections::HashMap<usize, std::collections::HashMap<i64, usize>> = Default::default();
+            for (r, &l) in rows.iter().zip(&labels) {
+                if let (Some(p), true) = (r.3, r.4) {
+                    *votes.entry(l).or_default().entry(p).or_default() += 1;
+                }
+            }
+            let mut target: std::collections::HashMap<usize, i64> = votes.iter().map(|(l, v)| (*l, *v.iter().max_by_key(|(id, n)| (**n, -**id)).unwrap().0)).collect();
+            exec("UPDATE faces SET person=NULL WHERE v IS NOT NULL AND (person IS NULL OR person NOT IN (SELECT id FROM people WHERE name IS NOT NULL))", &[])?;
+            exec("DELETE FROM people WHERE name IS NULL AND id NOT IN (SELECT person FROM faces WHERE person IS NOT NULL)", &[])?;
+            for (r, &l) in rows.iter().zip(&labels) {
+                if r.4 {
+                    continue; // 用户确认过的归属不动
+                }
+                let p = match target.get(&l) {
+                    Some(p) => *p,
+                    None => {
+                        exec("INSERT INTO people(name) VALUES(NULL)", &[])?;
+                        *target.entry(l).or_insert(c.last_insert_rowid())
+                    }
+                };
+                exec("UPDATE faces SET person=?2 WHERE id=?1", &[&r.0, &p])?;
+            }
+            json!(target.len())
+        }
+        Op::RenamePerson { id, name } => json!(exec("UPDATE people SET name=nullif(trim(?2),'') WHERE id=?1", &[&id, &name])?),
+        Op::MergePeople { from, into } => {
+            if from != into {
+                exec("UPDATE faces SET person=?2 WHERE person=?1", &[&from, &into])?;
+                exec("UPDATE people SET name=coalesce(name,(SELECT name FROM people WHERE id=?1)) WHERE id=?2", &[&from, &into])?;
+                exec("DELETE FROM people WHERE id=?", &[&from])?;
+            }
+            json!(null)
+        }
+        Op::CreateAlbum { name } => {
+            exec("INSERT INTO albums(name) VALUES(?)", &[&name])?;
+            json!(c.last_insert_rowid())
+        }
+        Op::RenameAlbum { id, name } => json!(exec("UPDATE albums SET name=?2 WHERE id=?1", &[&id, &name])?),
+        Op::DeleteAlbum { id } => json!(exec("DELETE FROM albums WHERE id=?", &[&id])?),
+        Op::AddToAlbum { id, ids } => json!(exec("INSERT OR IGNORE INTO album_assets SELECT ?2,value FROM json_each(?1)", &[&ids_json(&ids), &id])?),
+        Op::RemoveFromAlbum { id, ids } => json!(exec(&format!("DELETE FROM album_assets WHERE album=?2 AND asset {IN_IDS}"), &[&ids_json(&ids), &id])?),
+        Op::Remove { ids } => {
+            let j = ids_json(&ids);
+            let paths: Vec<String> = c.prepare_cached(&format!("SELECT path FROM assets WHERE id {IN_IDS}"))?.query_map([&j], |r| r.get(0))?.collect::<R<_>>()?;
+            exec(&format!("DELETE FROM assets WHERE id {IN_IDS}"), &[&j])?;
+            json!(paths)
+        }
+        _ => unreachable!("读操作不走写连接"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Tmp(Catalog, std::path::PathBuf);
+    impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.1); } }
+    fn open(tag: &str) -> Tmp {
+        let d = std::env::temp_dir().join(format!("dfcat-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Tmp(Catalog::open(&d.join("c.db")).unwrap(), d)
+    }
+    fn fill(c: &Catalog, n: usize) {
+        let items: Vec<_> = (0..n).map(|i| json!({"path":format!("/p/{i}.ARW"),"name":format!("IMG_{i}.ARW"),"taken":i as f64,"raw":i%2==0,"camera":"ILCE-7M4"})).collect();
+        c.call(&json!({"op":"import","items":items}).to_string()).unwrap();
+    }
+    fn ids(c: &Catalog, f: Filter) -> Vec<i64> { c.query(&f).unwrap().iter().map(|c| c.id).collect() }
+    fn f(scope: &str) -> Filter { Filter { scope: scope.into(), ..Default::default() } }
+
+    #[test]
+    fn import_mark_query() {
+        let t = open("a"); let c = &t.0;
+        fill(c, 10);
+        assert_eq!(c.call(r#"{"op":"import","items":[{"path":"/p/1.ARW","name":"x"}]}"#).unwrap()["skipped"], 1);
+        c.call(r#"{"op":"mark","ids":[1,2,3],"flag":1,"rating":9}"#).unwrap();
+        c.call(r#"{"op":"mark","ids":[3],"trashed":true}"#).unwrap();
+        assert_eq!(ids(c, f("picks")), [2, 1]);
+        assert_eq!(ids(c, f("trash")), [3]);
+        assert_eq!(ids(c, Filter { min_rating: 5, ..f("all") }), [2, 1]);
+        assert_eq!(ids(c, Filter { kind: "raw".into(), ascending: true, ..f("all") }), [1, 5, 7, 9]);
+        // LIKE 通配符必须按字面处理
+        assert_eq!(ids(c, Filter { text: "%".into(), ..f("all") }).len(), 0);
+        assert_eq!(ids(c, Filter { text: "img_4 ilce".into(), ..f("all") }), [5]);
+        assert_eq!(c.call(r#"{"op":"counts"}"#).unwrap()["all"], 9);
+        assert!(c.call("{}").is_err());
+    }
+    #[test]
+    fn edits_bump_version() {
+        let t = open("b"); let c = &t.0;
+        fill(c, 2);
+        c.call(r#"{"op":"save_edit","ids":[1],"edit":"{\"exposure\":1}"}"#).unwrap();
+        assert_eq!(c.call(r#"{"op":"edit","id":1}"#).unwrap(), json!("{\"exposure\":1}"));
+        let cell = c.query(&f("edited")).unwrap()[0];
+        assert!(cell.version == 1 && cell.bits & 2 != 0);
+        c.call(r#"{"op":"save_edit","ids":[1],"edit":null}"#).unwrap();
+        assert!(ids(c, f("edited")).is_empty());
+    }
+    #[test]
+    fn analysis_people_and_names_survive_recluster() {
+        let t = open("c"); let c = &t.0;
+        fill(c, 4);
+        // f32 [1,0] 与 [0,1] 的 base64
+        let (a, b) = ("AACAPwAAAAA=", "AAAAAAAAgD8=");
+        assert_eq!(floats(a), [1.0, 0.0]);
+        for (id, e) in [(1, a), (2, a), (3, b), (4, b)] {
+            c.call(&json!({"op":"save_analysis","id":id,"metrics":{"sharp":0.8,"aesthetic":0.5},"faces":[{"rect":[0.1,0.1,0.3,0.3],"quality":0.9,"eyes_open":1,"gaze":1,"sharp":0.9,"embedding":e}],"tags":[["portrait",0.9]],"print":a}).to_string()).unwrap();
+        }
+        assert_eq!(c.call(r#"{"op":"cluster","threshold":0.8}"#).unwrap(), 2);
+        let p = c.call(r#"{"op":"people"}"#).unwrap();
+        assert_eq!((p.as_array().unwrap().len(), &p[0]["count"], p[0]["rect"].as_array().unwrap().len()), (2, &json!(2), 4));
+        let pid = p[0]["id"].as_i64().unwrap();
+        c.call(&json!({"op":"rename_person","id":pid,"name":"小林"}).to_string()).unwrap();
+        c.call(r#"{"op":"cluster","threshold":0.8}"#).unwrap();
+        let p = c.call(r#"{"op":"people"}"#).unwrap();
+        assert!(p.as_array().unwrap().len() == 2 && p[0]["name"] == "小林" && p[0]["id"] == pid);
+        assert_eq!(ids(c, Filter { text: "小林".into(), ..f("all") }).len(), 2);
+        c.call(&json!({"op":"merge_people","from":p[1]["id"],"into":pid}).to_string()).unwrap();
+        assert_eq!(ids(c, Filter { id: pid, ..f("person") }).len(), 4);
+        c.call(r#"{"op":"judge","strictness":0.5}"#).unwrap();
+        c.call(r#"{"op":"mark","ids":[4],"flag":-1}"#).unwrap();
+        c.call(r#"{"op":"accept_suggestions","ids":[1,2,3,4]}"#).unwrap();
+        assert!(ids(c, f("rejects")).contains(&4));
+        // 级联删除, 且返回原文件路径
+        assert_eq!(c.call(r#"{"op":"remove","ids":[1]}"#).unwrap(), json!(["/p/0.ARW"]));
+        assert_eq!(ids(c, Filter { id: pid, ..f("person") }).len(), 3);
+        assert_eq!(c.call(r#"{"op":"tags","limit":5}"#).unwrap()[0]["count"], 3);
+        assert_eq!(c.call(r#"{"op":"detail","id":2}"#).unwrap()["faces"][0]["name"], "小林");
+    }
+    #[test]
+    fn albums() {
+        let t = open("d"); let c = &t.0;
+        fill(c, 3);
+        let a = c.call(r#"{"op":"create_album","name":"婚礼"}"#).unwrap().as_i64().unwrap();
+        c.call(&json!({"op":"add_to_album","id":a,"ids":[1,2,2]}).to_string()).unwrap();
+        assert_eq!(ids(c, Filter { id: a, ..f("album") }).len(), 2);
+        c.call(&json!({"op":"remove_from_album","id":a,"ids":[1]}).to_string()).unwrap();
+        assert_eq!(c.call(r#"{"op":"albums"}"#).unwrap()[0]["count"], 1);
+        c.call(r#"{"op":"compact"}"#).unwrap();
+    }
+}
