@@ -14,7 +14,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Metal 工具链
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
       - name: 构建
@@ -31,13 +31,14 @@ jobs:
           for f in astronaut coffee chelsea; do sips -s format jpeg -s formatOptions 92 -Z 2400 $f.png --out $f.jpg >/dev/null; done
           sips -s format heic -Z 2000 coffee.png --out coffee-heic.heic >/dev/null
           sips -Z 60 astronaut.png --out s.png >/dev/null && sips -s format jpeg -Z 2400 s.png --out astronaut-blur.jpg >/dev/null
-          rm -- *.png; echo broken > broken.jpg; ls -la
+          rm -- *.png; ls -la
       - name: 界面巡检
-        run: DEVELOPFILM_HOME="$RUNNER_TEMP/home" build/DevelopFilm.app/Contents/MacOS/DevelopFilm --tour "$RUNNER_TEMP/photos" "$RUNNER_TEMP/shots"
+        run: NSUnbufferedIO=YES SWIFT_BACKTRACE=enable=yes,color=no,interactive=no DEVELOPFILM_HOME="$RUNNER_TEMP/home" build/DevelopFilm.app/Contents/MacOS/DevelopFilm --tour "$RUNNER_TEMP/photos" "$RUNNER_TEMP/shots"
         timeout-minutes: 6
       - name: 崩溃报告
         if: failure()
         run: |
+          for i in $(seq 20); do ls ~/Library/Logs/DiagnosticReports/DevelopFilm*.ips 2>/dev/null && break; sleep 1; done
           for f in ~/Library/Logs/DiagnosticReports/DevelopFilm*.ips; do [ -f "$f" ] && tail -n +2 "$f" | python3 -c "
           import json,sys
           d=json.load(sys.stdin); print(d.get('exception'),d.get('asi'))

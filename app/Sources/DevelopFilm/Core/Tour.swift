@@ -54,9 +54,18 @@ import Foundation
         if let w = NSApp.windows.filter({ $0.isVisible && $0.frame.width > 300 }).max(by: { $0.frame.width < $1.frame.width }) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            p.arguments = ["-x", "-o", "-l\(w.windowNumber)", output.appending(path: "\(name).png").path]
-            try? p.run()
+            let file = output.appending(path: "\(name).png").path
+            p.arguments = ["-x", "-o", "-l\(w.windowNumber)", file]
+            do { try p.run() } catch { print("    截图失败: \(error)") }
             while p.isRunning { try? await Task.sleep(for: .milliseconds(20)) }
+            if !FileManager.default.fileExists(atPath: file) {
+                let q = Process()
+                q.executableURL = p.executableURL
+                q.arguments = ["-x", file]
+                try? q.run()
+                while q.isRunning { try? await Task.sleep(for: .milliseconds(20)) }
+                print("    窗口截图退出码 \(p.terminationStatus), 整屏 \(q.terminationStatus)")
+            }
         }
         worst = 0
     }
