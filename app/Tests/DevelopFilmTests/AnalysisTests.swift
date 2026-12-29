@@ -7,7 +7,9 @@ final class AnalysisTests: TestCase {
     private func analyze(_ name: String, in c: Catalog, taken: Double) async throws -> Int64 {
         let u = try TestData.small(name)
         let known = Set(try await c.cells(AssetFilter()).map(\.id))
-        _ = try await c.importItems([item(u.path, taken: taken)])
+        var entry = item(u.path, taken: taken)
+        entry["camera"] = "Test Camera"
+        _ = try await c.importItems([entry])
         let now = try await c.cells(AssetFilter()).map(\.id)
         let id = try XCTUnwrap(now.first { !known.contains($0) })
         let image = try XCTUnwrap(ImageSupport.thumbnail(u, pixel: 1600))
@@ -36,6 +38,26 @@ final class AnalysisTests: TestCase {
         XCTAssertTrue(cells[over]?.issues.contains(.overexposed) == true)
         XCTAssertNotEqual(cells[over]?.suggestion, .pick)
         XCTAssertTrue(cells[under]?.issues.contains(.underexposed) == true)
+    }
+
+    /// 特征相似度要能把连拍与「构图相似的不同人」分开, 阈值见 core/src/cull.rs 的 same_burst
+    func testSimilaritySeparatesBurstFromLookalikes() async throws {
+        func print(_ u: URL) async throws -> [Float] {
+            let image = try XCTUnwrap(ImageSupport.thumbnail(u, pixel: 1600))
+            return try await ImageRequestHandler(image).perform(GenerateImageFeaturePrintRequest()).floats
+        }
+        func similarity(_ a: [Float], _ b: [Float]) -> Float {
+            let dot = zip(a, b).reduce(0) { $0 + $1.0 * $1.1 }
+            return dot / (a.reduce(0) { $0 + $1 * $1 } * b.reduce(0) { $0 + $1 * $1 }).squareRoot()
+        }
+        let a = try await print(TestData.small("burst-1.jpg")), blur = try await print(TestData.small("burst-2-blur.jpg")), b = try await print(TestData.small("burst-3.jpg"))
+        let near = similarity(a, b)
+        Swift.print("  连拍两张 \(near), 清晰与模糊 \(similarity(a, blur)), 模糊与移动 \(similarity(blur, b))")
+        XCTAssertGreaterThan(near, 0.75)
+        let people = [try await print(TestData.photo("photos/portrait-2.jpg")), try await print(TestData.photo("photos/portrait-3.jpg"))]
+        let other = similarity(people[0], people[1])
+        Swift.print("  穿同样宇航服的两个人 \(other)")
+        XCTAssertLessThan(other, 0.97)
     }
 
     /// 真机: 正脸人像应找到一张脸, 睁眼, 且不判为视线偏离

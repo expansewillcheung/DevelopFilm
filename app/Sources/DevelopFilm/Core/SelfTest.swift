@@ -6,7 +6,8 @@ import simd
 
 /// 命令行 `--self-test`: 数值对照、每个编辑字段是否生效、分块导出一致性与性能。
 enum SelfTest {
-    static func run() async -> Int32 {
+    /// 调试版的耗时没有参考价值, 单元测试里不测 `timings`
+    static func run(timings: Bool = true) async -> Int32 {
         let t = Runner()
         print("DevelopFilm 自检 — \(Renderer.shared.device.name)")
         do {
@@ -16,7 +17,7 @@ enum SelfTest {
             try await t.fields(source)
             try await t.tiles()
             try await t.sharpness()
-            try await t.timings()
+            if timings { try await t.timings() }
         } catch {
             t.check(false, "运行中断: \(error.localizedDescription)")
         }

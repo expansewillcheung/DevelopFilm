@@ -121,6 +121,21 @@ pub fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     if all > 0.0 { both / all } else { 0.0 }
 }
 
+/// `s` 是否与紧挨在它前面的 `near` 属于同一次连拍。与其中最像的一张比较
+fn same_burst(near: &[Shot], s: &Shot) -> bool {
+    let dt = near.last().map_or(f64::MAX, |p| s.taken - p.taken);
+    let sim = near.iter().map(|p| cosine(&s.print, &p.print)).fold(0.0, f32::max);
+    if s.camera.is_empty() {
+        // 没有机型多半也没有拍摄时间, 用的是文件时间: 一起下载的照片会挤在同一秒。只认几乎一样的
+        return dt <= 60.0 && sim > 0.97;
+    }
+    if s.print.is_empty() || near.iter().all(|p| p.print.is_empty()) {
+        return dt <= 0.5;
+    }
+    // 1 秒内只要构图没大变; 1 分钟内需几乎相同
+    (dt <= 1.0 && sim > 0.75) || (dt <= 60.0 && sim > 0.90)
+}
+
 /// `strictness` 0..1: 越高, 建议保留的越少。`shots` 须按机身、时间排序。
 pub fn judge(shots: &[Shot], strictness: f32) -> Vec<Verdict> {
     let mut out = Vec::with_capacity(shots.len());
@@ -128,14 +143,17 @@ pub fn judge(shots: &[Shot], strictness: f32) -> Vec<Verdict> {
     while i < shots.len() {
         let mut j = i + 1;
         while j < shots.len() && shots[j].camera == shots[i].camera {
-            let dt = shots[j].taken - shots[j - 1].taken;
-            // 与组内最近几张里最像的比: 中间夹一张糊片或闪光没亮的, 不应把一组连拍切成两半
             let near = &shots[i.max(j.saturating_sub(8))..j];
-            let sim = near.iter().map(|s| cosine(&shots[j].print, &s.print)).fold(0.0, f32::max);
-            let known = !shots[j].print.is_empty() && near.iter().any(|s| !s.print.is_empty());
-            // 连拍 1 秒内只要构图没大变; 1 分钟内需几乎相同
-            if !(if known { (dt <= 1.0 && sim > 0.75) || (dt <= 60.0 && sim > 0.90) } else { dt <= 0.5 }) {
-                break;
+            if !same_burst(near, &shots[j]) {
+                // 糊得厉害或闪光没亮的一张, 特征会与前后都不像。只要 1 秒内后面还有同组的, 它就是夹在连拍中间的
+                let last = shots[j - 1].taken;
+                let next = (j + 1..shots.len().min(j + 6))
+                    .take_while(|&k| shots[k].camera == shots[i].camera && shots[k].taken - last <= 1.0)
+                    .find(|&k| !shots[k].print.is_empty() && same_burst(near, &shots[k]));
+                match next {
+                    Some(k) => j = k,
+                    None => break,
+                }
             }
             j += 1;
         }
@@ -225,6 +243,14 @@ mod tests {
     }
     #[test]
     fn overexposed_single_is_left_to_human() {
+        // 糊到与前后都不像, 仍在同一组; 但 1 秒外的不能这样接上
+        let blur = |gap| judge(&[shot(1, 0.0, 0.9, 0, [1.0, 0.0]), shot(2, 0.2, 0.2, issue::BLUR, [0.0, 1.0]), shot(3, gap, 0.8, 0, [1.0, 0.0])], 0.5);
+        assert_eq!(blur(1.0).iter().map(|v| (v.group, v.suggestion)).collect::<Vec<_>>(), [(1, 1), (1, -1), (1, -1)]);
+        assert_eq!(blur(1.5).iter().map(|v| v.group).collect::<Vec<_>>(), [0, 0, 0]);
+        // 没有拍摄信息的下载照片: 构图相似的两个人不能算重复
+        let file = |id, p| Shot { camera: String::new(), ..shot(id, 0.0, 0.8, 0, p) };
+        assert!(judge(&[file(1, [1.0, 0.0]), file(2, [0.95, 0.312])], 0.5).iter().all(|v| v.group == 0 && v.suggestion == 1));
+        assert!(judge(&[file(1, [1.0, 0.0]), file(2, [1.0, 0.0])], 0.5).iter().all(|v| v.group == 1));
         assert_eq!(judge(&[shot(1, 0.0, 0.75, issue::OVEREXPOSED, [1.0, 0.0])], 0.5)[0].suggestion, 0);
         assert_eq!(judge(&[shot(1, 0.0, 0.75, issue::UNDEREXPOSED, [1.0, 0.0])], 0.5)[0].suggestion, 1);
     }
