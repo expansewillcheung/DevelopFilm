@@ -15,6 +15,9 @@ let package = Package(
                 .linkedLibrary("sqlite3"),
             ]
         ),
+        .target(name: "TestHarness", path: "Tests/TestHarness"),
+        .testTarget(name: "DevelopFilmTests", dependencies: ["DevelopFilm", "CDFCore", "TestHarness"]),
+        .testTarget(name: "DevelopFilmBench", dependencies: ["DevelopFilm", "TestHarness"]),
     ],
     swiftLanguageModes: [.v5]
 )
