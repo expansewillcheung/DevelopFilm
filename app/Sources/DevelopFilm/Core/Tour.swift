@@ -62,7 +62,7 @@ import Vision
     /// 完成一步: 等画面稳定、报告这一步主线程最长停顿、截图
     private static func step(_ name: String, settle: Double = 0.7) async {
         try? await Task.sleep(for: .seconds(settle))
-        print(String(format: "  · %@  主线程最长停顿 %.0f ms", name, worst * 1000))
+        print(String(format: "  · %@  主线程最长停顿 %.0f ms  内存 %llu MB, 显存 %d MB", name, worst * 1000, memory(), Renderer.shared.device.currentAllocatedSize >> 20))
         // 截图命令本身不算进下一步
         if let w = mainWindow {
             let p = Process()
@@ -236,7 +236,14 @@ import Vision
         ThumbnailService.shared.trimMemory()
         try await Task.sleep(for: .seconds(1))
         let rest = memory()
-        check(rest < 700, "释放缓存后 \(rest) MB")
+        check(rest < 700, "释放缓存后 \(rest) MB, 显存 \(Renderer.shared.device.currentAllocatedSize >> 20) MB")
+        if rest >= 700, env["CI"] != nil {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            p.arguments = ["-n", "/usr/bin/vmmap", "-summary", "\(ProcessInfo.processInfo.processIdentifier)"]
+            try? p.run()
+            while p.isRunning { try await Task.sleep(for: .milliseconds(50)) }
+        }
     }
 
     private static func memory() -> UInt64 {
