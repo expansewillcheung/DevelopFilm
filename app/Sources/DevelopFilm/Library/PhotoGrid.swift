@@ -9,10 +9,13 @@ struct PhotoGrid: NSViewRepresentable {
     let size: Double
     let newAlbum: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    /// 打开单张再返回时复用同一个网格: 不必重建可见单元格, 滚动位置也原样保留
+    private static let shared = Coordinator()
+    func makeCoordinator() -> Coordinator { Self.shared }
 
     func makeNSView(context: Context) -> NSScrollView {
         let c = context.coordinator
+        if let s = c.scroll { return s }
         let view = GridView()
         view.collectionViewLayout = c.layout
         view.register(PhotoItem.self, forItemWithIdentifier: PhotoItem.id)
@@ -34,6 +37,7 @@ struct PhotoGrid: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.automaticallyAdjustsContentInsets = true
+        c.scroll = scroll
         return scroll
     }
 
@@ -50,6 +54,7 @@ struct PhotoGrid: NSViewRepresentable {
     final class Coordinator: NSObject, NSCollectionViewDataSource, NSCollectionViewDelegate, NSCollectionViewPrefetching {
         let layout = UniformGridLayout()
         weak var view: GridView?
+        var scroll: NSScrollView?
         var newAlbum: () -> Void = {}
         private var cells: [AssetCell] = []
         private var revision = -1

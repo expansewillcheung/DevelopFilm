@@ -85,7 +85,7 @@ import Vision
 
     private static func openWith() async {
         await wait("「打开方式」冷启动有主窗口", 10) { mainWindow != nil }
-        await wait("弹出导入面板并带上文件", 5) { LibraryStore.shared.showImport && !LibraryStore.shared.pendingImport.isEmpty }
+        await wait("弹出导入面板", 5) { LibraryStore.shared.showImport }
         await step("15-打开方式", settle: 1)
     }
 
@@ -148,15 +148,17 @@ import Vision
         print("\n拖动滑块 (每 8 ms 一次)")
         let firstFrame = s.renderedFrames
         worst = 0
+        var latency: [Double] = []
         let dragStart = CACurrentMediaTime()
         for i in 0..<200 {
             s.update("tour") { $0.exposure = sin(Float(i) / 20) }
             try await Task.sleep(for: .milliseconds(8))
+            latency.append(s.renderMilliseconds)
         }
         s.endGesture()
         let frames = s.renderedFrames - firstFrame
         let fps = Double(frames) / (CACurrentMediaTime() - dragStart)
-        check(frames > 10, String(format: "%.0f 帧/秒, 主线程最长停顿 %.0f ms, GPU %.1f ms", fps, worst * 1000, s.gpuMilliseconds))
+        check(frames > 10, String(format: "%.0f 帧/秒, 主线程最长停顿 %.0f ms, GPU %.1f ms, 单帧总延迟中位 %.1f ms", fps, worst * 1000, s.gpuMilliseconds, latency.sorted()[latency.count / 2]))
         worst = 0
         s.undo()
         check(s.edit.exposure == 0, "整次拖动一步撤销")

@@ -21,7 +21,11 @@ jobs:
         run: scripts/build.sh
       - name: 自检 (GPU 对照 CPU 参考实现)
         run: build/DevelopFilm.app/Contents/MacOS/DevelopFilm --self-test
+      - name: 图标名
+        if: always()
+        run: scripts/check-symbols.sh
       - name: 准备巡检照片
+        if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/photos" && cd "$RUNNER_TEMP/photos"
           sk=https://raw.githubusercontent.com/scikit-image/scikit-image/v0.24.0/skimage/data
@@ -47,6 +51,7 @@ jobs:
           sips -s format heic coffee.png --out coffee-heic.heic >/dev/null
           rm -- *.png; ls -la
       - name: 界面巡检
+        if: always()
         env:
           DEVELOPFILM_HOME: ${{ runner.temp }}/home
           DEVELOPFILM_TOUR: ${{ runner.temp }}/photos

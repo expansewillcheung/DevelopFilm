@@ -43,6 +43,9 @@ final class EditSession {
     @ObservationIgnored private(set) var gpuMilliseconds = 0.0
     @ObservationIgnored private(set) var frame: Frame?
     @ObservationIgnored private(set) var renderedFrames = 0
+    /// 从提交到拿到结果的总耗时 (含排队与编码)
+    @ObservationIgnored private(set) var renderMilliseconds = 0.0
+    @ObservationIgnored private var histogramTime = 0.0
     private(set) var hasFrame = false
     private(set) var canUndo = false
     private(set) var canRedo = false
@@ -340,6 +343,7 @@ final class EditSession {
             let needsFull = wantsFull
             if needsFull { loadFull() }
             let s = needsFull ? fullSource ?? proxy : proxy
+            let started = ProcessInfo.processInfo.systemUptime
             do {
                 let out = try await Renderer.shared.render(s, edit: e, viewport: viewport, size: size, showFrame: frameMode, histogram: isEditing)
                 guard !closed else { return }
@@ -347,7 +351,10 @@ final class EditSession {
                 renderedFrames += 1
                 if !hasFrame { hasFrame = true }
                 if placeholder != nil { placeholder = nil }
-                if let h = out.histogram { histogram = h }
+                // 拖动时每秒更新约 12 次就够看, 每帧重画直方图会拖慢滑块
+                let now = ProcessInfo.processInfo.systemUptime
+                renderMilliseconds = (now - started) * 1000
+                if let h = out.histogram, !renderDirty || now - histogramTime > 0.08 { histogram = h; histogramTime = now }
                 gpuMilliseconds = out.gpuMilliseconds
                 redraw()
             } catch is CancellationError {
