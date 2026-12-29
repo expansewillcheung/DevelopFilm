@@ -122,6 +122,12 @@ fn need_person(c: &Connection, id: i64) -> R<()> {
     if c.prepare_cached("SELECT 1 FROM people WHERE id=?")?.exists([id])? { Ok(()) } else { Err(fail("这个人物已不存在, 可能刚被合并或重新分组")) }
 }
 
+/// 叫这个名字的人物。旧图库里可能已有两个同名的, 先选界面上看得到的那位, 否则照片会归到看不见的人名下
+fn named(c: &Connection, name: &str, except: Option<i64>) -> R<Option<i64>> {
+    c.prepare_cached("SELECT id FROM people p WHERE name=?1 AND id IS NOT ?2 ORDER BY EXISTS(SELECT 1 FROM faces f JOIN assets a ON a.id=f.asset WHERE f.person=p.id AND a.trashed=0) DESC,id LIMIT 1")?
+        .query_row(params![name, except], |r| r.get(0)).optional()
+}
+
 /// 人物操作之前的样子, 供撤销。界面原样保管, 不解读
 #[derive(Serialize, Deserialize)]
 struct Before { people: Vec<KeptPerson>, faces: Vec<KeptFace> }
@@ -975,7 +981,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             need_person(c, id)?;
             let name = name.trim();
             // 在库里查同名, 不靠界面: 照片都在废纸篓的人物不会显示, 否则会出现两个同名的人
-            if let Some(same) = c.query_row("SELECT id FROM people WHERE name=? AND id<>? ORDER BY id LIMIT 1", params![name, id], |r| r.get(0)).optional()? {
+            if let Some(same) = named(c, name, Some(id))? {
                 return merge(c, id, same);
             }
             let back = before(c, &[id], &[])?;
@@ -991,7 +997,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
                     (Some(p), None)
                 }
                 // 已有同名人物就归给他, 不另建一个
-                (None, Some(n)) => match c.query_row("SELECT id FROM people WHERE name=? ORDER BY id LIMIT 1", [&n], |r| r.get(0)).optional()? {
+                (None, Some(n)) => match named(c, &n, None)? {
                     Some(p) => (Some(p), None),
                     None => (Some(next_id(c, "people")?), Some(n)),
                 },
@@ -1483,6 +1489,30 @@ mod tests {
         assert_eq!((&v["people"], &v["albums"], &v["assets"]), (&json!(1), &json!(1), &json!(50)));
         assert_eq!(c.call(r#"{"op":"albums"}"#).unwrap()[0]["count"], 50);
         assert_eq!(people(&c), [(None, 2)]);
+    }
+    /// 照片都删掉的人物仍留着名字: 再用同一个名字时不能出现两个同名的人
+    #[test]
+    fn reusing_name_of_vanished_person() {
+        for legacy in [false, true] {
+            let t = open(if legacy { "p20" } else { "p21" }); let c = &t.0;
+            fill(c, 5);
+            for (id, e) in [(1, E1), (2, E1), (3, E2), (4, E2)] { analyze(c, id, &[(0.1, e)]); }
+            cluster(c);
+            let who = |id| face(c, id, 0)["person"].as_i64().unwrap();
+            let (a, b) = (who(1), who(3));
+            assert!(a < b);
+            rename(c, a, "小林").unwrap();
+            c.call(r#"{"op":"remove","ids":[1,2]}"#).unwrap();
+            if legacy {
+                // 旧版本留下的图库里已经有两个同名的
+                c.write.lock().unwrap().execute("UPDATE people SET name='小林',pinned=1 WHERE id=?", [b]).unwrap();
+            } else {
+                rename(c, b, "小林").unwrap();
+            }
+            analyze(c, 5, &[(0.1, E1)]);
+            c.call(&json!({"op":"assign_faces","faces":[face(c, 5, 0)["id"]],"name":"小林"}).to_string()).unwrap();
+            assert_eq!(people(c), [(Some("小林".into()), 3)], "旧图库: {legacy}");
+        }
     }
     /// 抢救后仍要认得哪些脸出自哪个模型, 否则不同模型的特征又会混在一起分组
     #[test]
