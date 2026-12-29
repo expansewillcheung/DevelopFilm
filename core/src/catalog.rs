@@ -524,7 +524,10 @@ mod tests {
     struct Tmp(Catalog, std::path::PathBuf);
     impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.1); } }
     fn open(tag: &str) -> Tmp {
-        let d = std::env::temp_dir().join(format!("dfcat-{tag}-{}", std::process::id()));
+        // cargo test 默认并行; 目录必须每次调用都唯一, 否则 Drop 会删掉另一个测试正在用的库
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("dfcat-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         Tmp(Catalog::open(&d.join("c.db")).unwrap(), d)
@@ -615,7 +618,7 @@ mod tests {
     }
     #[test]
     fn edits_bump_version() {
-        let t = open("b"); let c = &t.0;
+        let t = open("e"); let c = &t.0;
         fill(c, 2);
         c.call(r#"{"op":"save_edit","ids":[1],"edit":"{\"exposure\":1}"}"#).unwrap();
         assert_eq!(c.call(r#"{"op":"edit","id":1}"#).unwrap(), json!("{\"exposure\":1}"));
