@@ -74,6 +74,7 @@ typedef struct {
     float printOffset; // log10
     float grain;       // 1 µm 标准差 → 当前像素的系数
     float tailWeight;
+    float amount;      // 0 = 原片, 1 = 完全胶片
     DFUInt positive, hasPaper, noiseX, noiseY;
 } DFFilmUniforms;
 

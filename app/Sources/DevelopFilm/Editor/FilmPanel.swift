@@ -99,6 +99,7 @@ struct FilmPanel: View {
             }
             .padding(.horizontal, 6)
         }
+        row("胶片强度", \.amount, 0...100, neutral: 100)
         row("胶片曝光", \.filmEV, -3...4, format: .ev)
         if look.paper != nil {
             row("相纸曝光", \.printEV, -2...2, format: .ev)
@@ -108,7 +109,7 @@ struct FilmPanel: View {
             session.update("filmReset") { e in
                 guard let old = e.film else { return }
                 var d = Edit.FilmLook()
-                (d.film, d.paper, d.filmEV, d.printEV, d.contrast) = (old.film, old.paper, old.filmEV, old.printEV, old.contrast)
+                (d.film, d.paper, d.filmEV, d.printEV, d.contrast, d.amount) = (old.film, old.paper, old.filmEV, old.printEV, old.contrast, old.amount)
                 e.film = d
             }
             session.endGesture()

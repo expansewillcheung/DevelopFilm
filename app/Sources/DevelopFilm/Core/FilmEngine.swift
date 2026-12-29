@@ -118,6 +118,7 @@ final class FilmTables {
         // 乳剂内散射: 指数拖尾的能量占比取自 spektrafilm, 随光晕滑块一起归零
         u.scatter = SIMD3(0.78, 0.65, 0.67) * 0.5 * min(look.halation, 1)
         u.grain = look.grain / max(micronsPerPixel, 0.5)
+        u.amount = min(max(look.amount / 100, 0), 1)
         return u
     }
 }

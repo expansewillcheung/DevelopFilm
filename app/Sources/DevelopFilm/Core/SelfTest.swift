@@ -201,7 +201,7 @@ enum SelfTest {
             let looks: [(String, (inout Edit.FilmLook) -> Void)] = [
                 ("胶片曝光", { $0.filmEV = 1 }), ("相纸曝光", { $0.printEV = 0.5 }), ("品红滤色", { $0.magenta = 20 }), ("黄滤色", { $0.yellow = 20 }),
                 ("相纸反差", { $0.contrast = 1.4 }), ("偶联剂", { $0.couplers = 0 }), ("颗粒", { $0.grain = 0 }), ("光晕", { $0.halation = 4 }),
-                ("画幅", { $0.format = 84 }), ("相纸", { $0.paper = "kodak_supra_endura" }),
+                ("画幅", { $0.format = 84 }), ("胶片强度", { $0.amount = 50 }), ("相纸", { $0.paper = "kodak_supra_endura" }),
             ]
             for (name, change) in looks {
                 var e = film
@@ -209,6 +209,9 @@ enum SelfTest {
                 let d = Self.difference(try await render(s, e), filmBase)
                 check(d.max > 2, String(format: "%@  最大 %.1f 平均 %.2f", name, d.max, d.mean))
             }
+            film.film?.amount = 0
+            let none = Self.difference(try await render(s, film), base)
+            check(none.max <= 1.5, String(format: "胶片强度 0 等于原片  最大 %.1f", none.max))
             var smooth = Edit.neutral
             smooth.beauty.smooth = 80
             var bare = smooth

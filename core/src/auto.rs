@@ -174,9 +174,10 @@ fn tone(im: &Image, st: &Stats, c: &Context) -> Tone {
         exposure,
         contrast: r(((6.5 - range) * 6.0).clamp(-15.0, 25.0)),
         highlights: r((-(hi - 1.9) * 28.0).clamp(-70.0, 0.0)),
-        shadows: r(((-4.2 - lo) * 14.0).clamp(0.0, 55.0)),
+        shadows: r(((-4.4 - lo) * 10.0).clamp(0.0, 32.0)),
         whites: r(((1.9 - hi) * 14.0).clamp(0.0, 25.0)),
         blacks: r((-(lo + 4.0) * 10.0).clamp(-25.0, 0.0)),
+        // 阴影只轻提: 深色衣物和夜景本来就该暗, 提多了会发灰, 叠胶片后颜色发艳
         // 只修正 60%: 完全去掉色偏会毁掉黄昏和室内的气氛
         temp: r((st.cast.0 / (2.0 * TEMP_GAIN) * 60.0).clamp(-45.0, 45.0)),
         tint: r((-st.cast.1 / TINT_GAIN * 60.0).clamp(-30.0, 30.0)),
@@ -274,15 +275,15 @@ fn beauty(im: &Image, faces: &[[f32; 4]]) -> Option<Beauty> {
     let m = rough[rough.len() / 2]; // 中位数不受眼睛、鼻影影响
     let ev = ev / n - 0.184f32.log2();
     Some(Beauty {
-        smooth: (20.0 + m * 420.0).clamp(20.0, 65.0).round(),
-        even: (20.0 + m * 300.0).clamp(20.0, 55.0).round(),
-        whiten: ((0.8 - ev) * 12.0).clamp(0.0, 25.0).round(),
+        smooth: (15.0 + m * 300.0).clamp(15.0, 45.0).round(),
+        even: (15.0 + m * 200.0).clamp(15.0, 38.0).round(),
+        whiten: ((0.8 - ev) * 12.0).clamp(0.0, 18.0).round(),
         // 脸型改动保持克制, 小脸和合照几乎不动
         slim: (smallness * 40.0).clamp(0.0, 14.0).round(),
         eyes: (smallness * 26.0).clamp(0.0, 10.0).round(),
         eye_bright: 20.0,
         teeth: 20.0,
-        dark_circles: 30.0,
+        dark_circles: 25.0,
     })
 }
 
@@ -386,6 +387,12 @@ mod tests {
             assert!(crate::film::FilmTables::build(&f.film, f.paper.as_deref(), Default::default()).is_some());
         }
         assert!(d.profiles().len() == 28);
+    }
+    #[test]
+    fn dark_clothes_stay_dark() {
+        // 上半是正常场景, 下半是近黑的西装
+        let r = run(&img(|x, y| if y < 40 { [0.05 + x as f32 / 128.0; 3] } else { [0.002, 0.003, 0.005] }), &Context::default());
+        assert!(r.tone.shadows > 0.0 && r.tone.shadows <= 32.0, "{:?}", r.tone);
     }
     #[test]
     fn rough_skin_gets_more_smoothing() {

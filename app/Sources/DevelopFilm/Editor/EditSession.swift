@@ -528,7 +528,7 @@ final class EditSession {
             let r = try await AutoAdjust.analyze(s, id: assetID)
             report = r
             guard let b = r.beauty else { return LibraryStore.shared.present(EditorMessage("没有找到清晰的人脸")) }
-            update("autoBeauty") { $0.beauty = b }
+            update("autoBeauty") { $0.beauty = b.scaled(BeautyLevel.current) }
             endGesture()
         }
     }
@@ -622,7 +622,7 @@ final class EditSession {
         update("film") { e in
             var l = Self.defaultLook(f)
             if let old = e.film { // 保留与片种无关的质感设置
-                (l.grain, l.halation, l.format, l.couplers) = (old.grain, old.halation, old.format, old.couplers)
+                (l.grain, l.halation, l.format, l.couplers, l.amount) = (old.grain, old.halation, old.format, old.couplers, old.amount)
             }
             if let pick { (l.paper, l.filmEV) = (pick.paper, Float(pick.filmEV)) }
             e.film = l

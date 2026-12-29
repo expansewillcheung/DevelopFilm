@@ -73,3 +73,24 @@ enum AutoAdjust {
         return Data(bytes: p, count: strlen(p))
     }
 }
+
+
+/// 自动美颜的分寸, 由用户选定后一直沿用 (批量处理同样适用)。
+enum BeautyLevel: String, CaseIterable, Identifiable {
+    case light = "轻", natural = "自然", polished = "精修"
+    static let key = "beautyLevel"
+    var id: String { rawValue }
+    static var current: BeautyLevel { UserDefaults.standard.string(forKey: key).flatMap(BeautyLevel.init) ?? .natural }
+    var skin: Float { switch self { case .light: 0.6; case .natural: 1; case .polished: 1.5 } }
+    /// 脸型比皮肤更容易失真, 「轻」完全不动脸型
+    var shape: Float { switch self { case .light: 0; case .natural: 1; case .polished: 1.4 } }
+}
+
+extension Edit.Beauty {
+    func scaled(_ level: BeautyLevel) -> Edit.Beauty {
+        var b = self
+        for k in [\Edit.Beauty.smooth, \.even, \.whiten, \.eyeBright, \.teeth, \.darkCircles] { b[keyPath: k] = min(100, (b[keyPath: k] * level.skin).rounded()) }
+        for k in [\Edit.Beauty.slim, \.eyes] { b[keyPath: k] = min(100, (b[keyPath: k] * level.shape).rounded()) }
+        return b
+    }
+}

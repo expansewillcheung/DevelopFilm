@@ -64,6 +64,8 @@ struct Edit: Codable, Hashable, Sendable {
         var halation: Float = 1 // 0...5
         /// 底片长边 (mm): 36 = 135, 56 = 6x6/645, 84 = 6x9
         var format: Float = 36
+        /// 0...100, 与未加胶片的画面混合
+        var amount: Float = 100
     }
     struct LUTLook: Codable, Hashable, Sendable { var name = ""; var amount: Float = 100 }
 

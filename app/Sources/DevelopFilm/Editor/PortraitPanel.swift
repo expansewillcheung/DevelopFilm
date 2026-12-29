@@ -7,6 +7,8 @@ struct PortraitPanel: View {
     private static let shape: [WritableKeyPath<Edit, Float>] = [\.beauty.slim, \.beauty.jaw, \.beauty.chin, \.beauty.eyes, \.beauty.nose]
     private static let features: [WritableKeyPath<Edit, Float>] = [\.beauty.eyeBright, \.beauty.teeth, \.beauty.darkCircles, \.beauty.lips]
 
+    @AppStorage(BeautyLevel.key) private var level = BeautyLevel.natural
+
     var body: some View {
         Button { session.autoBeauty() } label: {
             Label("自动美颜", systemImage: "face.smiling").frame(maxWidth: .infinity)
@@ -15,6 +17,13 @@ struct PortraitPanel: View {
         .controlSize(.large)
         .disabled(session.busy != nil || !session.hasSource)
         .help("分析肤质与五官后给出自然的美颜参数 (⇧⌘B)")
+        Picker("自动美颜程度", selection: $level) {
+            ForEach(BeautyLevel.allCases) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .help("轻: 只处理皮肤, 不动脸型")
+        .onChange(of: level) { if !session.edit.beauty.isNeutral { session.autoBeauty() } }
         if session.isPeopleReady, !session.hasPeople {
             Label("没有检测到人脸, 美颜不会生效; 液化与祛瑕仍可使用。", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
         }

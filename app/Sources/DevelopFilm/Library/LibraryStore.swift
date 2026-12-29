@@ -396,7 +396,7 @@ final class LibraryStore {
             let report = try await AutoAdjust.analyze(src, id: id)
             var e = old
             if beauty {
-                if let b = report.beauty { e.beauty = b }
+                if let b = report.beauty { e.beauty = b.scaled(BeautyLevel.current) }
             } else {
                 e.merge(report.tone)
             }

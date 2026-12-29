@@ -66,6 +66,8 @@ kernel void filmInhibit(texture2d<float, access::read> raw [[texture(0)]],
     dst.write(float4(u.couplers * silver, 1.0f), gid);
 }
 
+static inline float3 cbrt3(float3 c) { return pow(max(c, float3(0.0f)), float3(1.0f / 3.0f)); }
+
 kernel void filmDevelop(texture2d<float, access::read> raw [[texture(0)]],
                         texture2d<float, access::sample> inhibit [[texture(1)]],
                         texture2d<float, access::sample> inhibitTail [[texture(2)]],
@@ -74,6 +76,7 @@ kernel void filmDevelop(texture2d<float, access::read> raw [[texture(0)]],
                         texture3d<float, access::sample> lut2 [[texture(5)]],
                         texture2d<float, access::read> noise [[texture(6)]],
                         texture2d<float, access::write> dst [[texture(7)]],
+                        texture2d<float, access::read> scene [[texture(8)]],
                         constant DFFilmUniforms &u [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
     float2 uv = (float2(gid) + 0.5f) / float2(dst.get_width(), dst.get_height());
@@ -96,7 +99,13 @@ kernel void filmDevelop(texture2d<float, access::read> raw [[texture(0)]],
         hi = u.paperMax;
     }
     float3 xyz = exp2(lut3(lut2, (d - lo) / (hi - lo)) * 3.32192809f);
-    dst.write(float4(u.xyzToRGB * xyz, r.a), gid);
+    float3 rgb = u.xyzToRGB * xyz;
+    if (u.amount < 1.0f) {
+        // 在感知均匀的立方根域混合, 中间值不会发灰
+        float3 plain = toneMap(scene.read(gid).rgb);
+        rgb = pow(mix(cbrt3(plain), cbrt3(rgb), u.amount), 3.0f);
+    }
+    dst.write(float4(rgb, r.a), gid);
 }
 
 static inline uint pcg(thread uint &s) {

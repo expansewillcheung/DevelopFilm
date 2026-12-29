@@ -523,7 +523,7 @@ final class Renderer: @unchecked Sendable {
         try pass.run("filmInhibit", [raw, tables.curves, inhibit], width: w, height: h) { $0.set(u, 0) }
         let near = spatial && 20 / um > 0.35 ? try blur(pass, lane, inhibit, sigma: 20 / um, "inhibitA") : inhibit
         let far = spatial ? try blur(pass, lane, inhibit, sigma: 200 / um, "inhibitB") : inhibit
-        try pass.run("filmDevelop", [raw, near, far, tables.curves, tables.lut1, tables.lut2, noise, dst], width: w, height: h) { $0.set(u, 0) }
+        try pass.run("filmDevelop", [raw, near, far, tables.curves, tables.lut1, tables.lut2, noise, dst, src], width: w, height: h) { $0.set(u, 0) }
     }
 
     /// 只走胶片色彩、不含空间效果的参考通道, 供自检与 CPU 实现对照。

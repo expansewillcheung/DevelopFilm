@@ -186,6 +186,7 @@ import Vision
         s.autoBeauty()
         await wait("自动美颜", 15) { !s.edit.beauty.isNeutral }
         await step("08-人像", settle: 1.2)
+        try await beautySpill(s.assetID, s.edit.beauty)
         s.tab = .crop
         s.setAngle(6)
         await step("09-裁剪", settle: 1)
@@ -252,6 +253,35 @@ import Vision
             try? p.run()
             while p.isRunning { try await Task.sleep(for: .milliseconds(50)) }
         }
+    }
+
+    /// 磨皮只应作用于皮肤: 头部以上高度、两侧的背景必须保持不变
+    private static func beautySpill(_ id: Int64, _ beauty: Edit.Beauty) async throws {
+        guard let d = try await Catalog.shared.detail(id) else { return }
+        let src = try await RawDecoder.shared.source(id: id, path: d.path, edit: .neutral, maxPixel: 1024)
+        await RawDecoder.shared.prepareRetouch(src, id: id)
+        let (w, h) = (900, Int(900 * src.fullSize.height / src.fullSize.width))
+        func pixels(_ e: Edit) async throws -> [SIMD4<Float>] {
+            let o = try await Renderer.shared.render(src, edit: e, viewport: CGRect(x: 0, y: 0, width: 1, height: 1), size: CGSize(width: w, height: h), showFrame: false, histogram: false)
+            return try await Renderer.shared.pixels(of: o.texture)
+        }
+        var e = Edit.neutral
+        (e.beauty.smooth, e.beauty.even, e.beauty.whiten) = (beauty.smooth, beauty.even, beauty.whiten)
+        let (a, b) = (try await pixels(.neutral), try await pixels(e))
+        let faces = src.faces.map(\.rect)
+        guard !faces.isEmpty, a.count == w * h, b.count == a.count else { return check(false, "美颜范围: 没有人脸") }
+        let chin = faces.map(\.maxY).min()!
+        var (face, faceN, back, backN) = (Float(0), Float(0), Float(0), Float(0))
+        for y in 0..<Int(chin * CGFloat(h)) {
+            for x in 0..<w {
+                let p = CGPoint(x: (CGFloat(x) + 0.5) / CGFloat(w), y: (CGFloat(y) + 0.5) / CGFloat(h)), i = y * w + x
+                let v = abs(a[i] - b[i]), m = max(v.x, v.y, v.z) * 255
+                if faces.contains(where: { $0.insetBy(dx: $0.width * 0.2, dy: $0.height * 0.2).contains(p) }) { face += m; faceN += 1 }
+                else if !faces.contains(where: { $0.insetBy(dx: -$0.width * 0.35, dy: -$0.height * 0.5).contains(p) }) { back += m; backN += 1 }
+            }
+        }
+        face /= max(faceN, 1); back /= max(backN, 1)
+        check(face > 0.3 && back < face * 0.1, String(format: "美颜范围: 脸部平均变化 %.2f, 背景 %.2f (1/255), 磨皮 %.0f 匀肤 %.0f", face, back, beauty.smooth, beauty.even))
     }
 
     private static func memory() -> UInt64 {
