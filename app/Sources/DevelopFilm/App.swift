@@ -47,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pressure = source
         Task { @MainActor in
             await LibraryStore.shared.reload()
+            if UITour.isRequested { UITour.start(); return }
             AnalysisQueue.shared.start()
         }
     }

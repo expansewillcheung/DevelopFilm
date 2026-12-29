@@ -21,3 +21,31 @@ jobs:
         run: scripts/build.sh
       - name: 自检 (GPU 对照 CPU 参考实现)
         run: build/DevelopFilm.app/Contents/MacOS/DevelopFilm --self-test
+      - name: 准备巡检照片
+        run: |
+          mkdir -p "$RUNNER_TEMP/photos" && cd "$RUNNER_TEMP/photos"
+          sk=https://raw.githubusercontent.com/scikit-image/scikit-image/v0.24.0/skimage/data
+          raw=https://raw.githubusercontent.com/letmaik/rawpy/main/test
+          curl -fsSL --retry 3 --parallel -O $sk/astronaut.png -O $sk/coffee.png -O $sk/chelsea.png -O $sk/rocket.jpg \
+            -O $raw/iss030e122639.NEF -O $raw/RAW_CANON_5DMARK2_PREPROD.CR2
+          for f in astronaut coffee chelsea; do sips -s format jpeg -s formatOptions 92 -Z 2400 $f.png --out $f.jpg >/dev/null; done
+          sips -s format heic -Z 2000 coffee.png --out coffee-heic.heic >/dev/null
+          sips -Z 60 astronaut.png --out s.png >/dev/null && sips -s format jpeg -Z 2400 s.png --out astronaut-blur.jpg >/dev/null
+          rm -- *.png; echo broken > broken.jpg; ls -la
+      - name: 界面巡检
+        run: DEVELOPFILM_HOME="$RUNNER_TEMP/home" build/DevelopFilm.app/Contents/MacOS/DevelopFilm --tour "$RUNNER_TEMP/photos" "$RUNNER_TEMP/shots"
+        timeout-minutes: 6
+      - name: 崩溃报告
+        if: failure()
+        run: |
+          for f in ~/Library/Logs/DiagnosticReports/DevelopFilm*.ips; do [ -f "$f" ] && tail -n +2 "$f" | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin); print(d.get('exception'),d.get('asi'))
+          t=d['threads'][d.get('faultingThread',0)]
+          for x in t['frames'][:25]: print(d['usedImages'][x['imageIndex']].get('name'),x.get('symbol'),x.get('sourceFile'),x.get('sourceLine'))"; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: ${{ runner.temp }}/shots/*.png
+          retention-days: 3

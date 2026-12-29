@@ -233,14 +233,17 @@ struct CatalogError: LocalizedError {
 final class Catalog: @unchecked Sendable {
     static let didChange = Notification.Name("DevelopFilm.catalogDidChange")
 
+    /// 用环境变量 DEVELOPFILM_HOME 指定独立图库 (巡检与调试用), 不影响默认图库
+    private static let home = ProcessInfo.processInfo.environment["DEVELOPFILM_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+
     static let supportDirectory: URL = {
-        let u = URL.applicationSupportDirectory.appending(path: "DevelopFilm", directoryHint: .isDirectory)
+        let u = home?.appending(path: "Support", directoryHint: .isDirectory) ?? URL.applicationSupportDirectory.appending(path: "DevelopFilm", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
     }()
 
     static let cacheDirectory: URL = {
-        let u = URL.cachesDirectory.appending(path: "DevelopFilm/Media", directoryHint: .isDirectory)
+        let u = home?.appending(path: "Cache", directoryHint: .isDirectory) ?? URL.cachesDirectory.appending(path: "DevelopFilm/Media", directoryHint: .isDirectory)
         if !df_cache_prepare(u.path(percentEncoded: false)) { NSLog("缓存目录不可用: %@", u.path) }
         return u
     }()

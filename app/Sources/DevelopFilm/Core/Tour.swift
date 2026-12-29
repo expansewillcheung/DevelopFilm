@@ -1,0 +1,203 @@
+import AppKit
+import Foundation
+
+/// 命令行 `--tour <照片文件夹> <输出文件夹>`: 真实启动界面, 导入、分析、逐页打开并截图, 同时记录主线程卡顿。
+/// 只允许在用 DEVELOPFILM_HOME 指定的独立图库里运行, 不碰用户自己的图库。
+@MainActor enum UITour {
+    static var isRequested: Bool { CommandLine.arguments.contains("--tour") }
+    private static var output = URL.temporaryDirectory
+    private static var failures = 0
+    private static var worst = 0.0
+    private static var lastBeat = 0.0
+
+    static func start() {
+        let a = CommandLine.arguments
+        guard let i = a.firstIndex(of: "--tour"), a.count > i + 2, ProcessInfo.processInfo.environment["DEVELOPFILM_HOME"] != nil else {
+            print("用法: DEVELOPFILM_HOME=<临时目录> DevelopFilm --tour <照片文件夹> <输出文件夹>")
+            exit(2)
+        }
+        setvbuf(stdout, nil, _IOLBF, 0)
+        output = URL(fileURLWithPath: a[i + 2], isDirectory: true)
+        try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        lastBeat = CACurrentMediaTime()
+        let t = Timer(timeInterval: 0.004, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                let now = CACurrentMediaTime()
+                worst = max(worst, now - lastBeat)
+                lastBeat = now
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        Task {
+            do { try await run(URL(fileURLWithPath: a[i + 1], isDirectory: true)) } catch { check(false, "中断: \(error.localizedDescription)") }
+            print(failures == 0 ? "\n巡检通过" : "\n巡检有 \(failures) 项失败")
+            exit(failures == 0 ? 0 : 1)
+        }
+    }
+
+    private static func check(_ ok: Bool, _ s: String) {
+        print("  \(ok ? "✓" : "✗") \(s)")
+        if !ok { failures += 1 }
+    }
+
+    private static func wait(_ what: String, _ seconds: Double, until ok: () -> Bool) async {
+        let start = CACurrentMediaTime()
+        while !ok(), CACurrentMediaTime() - start < seconds { try? await Task.sleep(for: .milliseconds(20)) }
+        check(ok(), String(format: "%@  %.0f ms", what, (CACurrentMediaTime() - start) * 1000))
+    }
+
+    /// 完成一步: 等画面稳定、报告这一步主线程最长停顿、截图
+    private static func step(_ name: String, settle: Double = 0.7) async {
+        try? await Task.sleep(for: .seconds(settle))
+        print(String(format: "  · %@  主线程最长停顿 %.0f ms", name, worst * 1000))
+        // 截图命令本身不算进下一步
+        if let w = NSApp.windows.filter({ $0.isVisible && $0.frame.width > 300 }).max(by: { $0.frame.width < $1.frame.width }) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            p.arguments = ["-x", "-o", "-l\(w.windowNumber)", output.appending(path: "\(name).png").path]
+            try? p.run()
+            while p.isRunning { try? await Task.sleep(for: .milliseconds(20)) }
+        }
+        worst = 0
+    }
+
+    private static func run(_ photos: URL) async throws {
+        let store = LibraryStore.shared
+        NSApp.windows.first?.setFrame(NSRect(x: 40, y: 40, width: 1440, height: 860), display: true)
+        await step("00-空图库")
+
+        print("\n导入与分析")
+        let began = CACurrentMediaTime()
+        let result = try await Importer.shared.importItems([photos], mode: .reference) { _ in }
+        check(result.added > 0 && result.failed.isEmpty, String(format: "导入 %d 张, 失败 %d  %.0f ms", result.added, result.failed.count, (CACurrentMediaTime() - began) * 1000))
+        for f in result.failed { print("    \(f)") }
+        await store.reload()
+        AnalysisQueue.shared.start()
+        await wait("分析完成", 90) { (store.counts?.pending ?? 1) == 0 && !AnalysisQueue.shared.isRunning }
+        await store.reload()
+        for c in store.cells {
+            let d = try await Catalog.shared.detail(c.id)
+            print("    \(d?.name ?? "?")  \(c.width)×\(c.height)  评分 \(String(format: "%.2f", c.score))  建议 \(c.suggestion)  \(c.issues.labels.joined(separator: "、"))")
+        }
+        check(store.cells.count == result.added, "网格 \(store.cells.count) 张, 人物 \(store.people.count) 位, 主题 \(store.tags.map(\.tag).prefix(8).joined(separator: ","))")
+        await step("01-网格", settle: 1.5)
+        store.sidebar = .people
+        await step("02-人物")
+        store.sidebar = .scope(.all)
+        store.focused = store.cells.first?.id
+        store.isCulling = true
+        await step("03-选片")
+        store.isCulling = false
+
+        print("\n单张")
+        for c in store.cells where c.isRaw {
+            guard let d = try await Catalog.shared.detail(c.id) else { continue }
+            store.openAsset = c.id
+            await wait("\(d.name) 首帧", 20) { EditSession.current?.assetID == c.id && EditSession.current?.frame != nil }
+            await wait("\(d.name) 解码完成", 40) { EditSession.current?.isDecoding == false }
+            print("    解码器 \(await RawDecoder.shared.info(path: d.path).decoder)")
+            await step("04-查看-\(c.id)")
+        }
+        // 有人脸的一张用来走编辑流程
+        var target = store.cells.first?.id
+        for c in store.cells { if try await Catalog.shared.detail(c.id)?.faces.isEmpty == false { target = c.id; break } }
+        store.openAsset = target
+        await wait("人像首帧", 20) { EditSession.current?.assetID == target && EditSession.current?.frame != nil }
+        store.isEditing = true
+        await step("05-编辑-调整", settle: 1.5)
+        guard let s = EditSession.current else { check(false, "没有编辑会话"); return }
+
+        print("\n拖动滑块 (每 8 ms 一次)")
+        var frames = 0, last = s.frame.map { ObjectIdentifier($0.texture as AnyObject) }
+        worst = 0
+        let dragStart = CACurrentMediaTime()
+        for i in 0..<200 {
+            s.update("tour") { $0.exposure = sin(Float(i) / 20) }
+            try await Task.sleep(for: .milliseconds(8))
+            let now = s.frame.map { ObjectIdentifier($0.texture as AnyObject) }
+            if now != last { frames += 1; last = now }
+        }
+        s.endGesture()
+        let fps = Double(frames) / (CACurrentMediaTime() - dragStart)
+        check(frames > 10, String(format: "%.0f 帧/秒, 主线程最长停顿 %.0f ms, GPU %.1f ms", fps, worst * 1000, s.gpuMilliseconds))
+        worst = 0
+        s.undo()
+        check(s.edit.exposure == 0, "整次拖动一步撤销")
+
+        s.autoAdjust()
+        await wait("自动调整", 15) { !s.edit.isNeutral }
+        await step("06-自动调整")
+        s.tab = .film
+        await wait("胶片预览", 30) { s.filmPreviews.count >= FilmCatalog.films.count }
+        if let f = FilmCatalog.films.first(where: { $0.id == "kodak_portra_400" }) { s.chooseFilm(f) }
+        await step("07-胶片", settle: 1.2)
+        s.tab = .portrait
+        await wait("人像识别", 20) { s.isPeopleReady }
+        s.autoBeauty()
+        await wait("自动美颜", 15) { !s.edit.beauty.isNeutral }
+        await step("08-人像", settle: 1.2)
+        s.tab = .crop
+        s.setAngle(6)
+        await step("09-裁剪", settle: 1)
+        s.tab = .adjust
+        s.toggleCompare()
+        await step("10-对比原图")
+        s.toggleCompare()
+        let saved = s.edit
+        await s.flush()?.value
+        let stored = try await Catalog.shared.edit(for: s.assetID)
+        check(stored == saved, "编辑已落库")
+
+        print("\n快速切图")
+        worst = 0
+        for c in store.cells { store.openAsset = c.id; try await Task.sleep(for: .milliseconds(120)) }
+        await step("11-切图后")
+        store.openAsset = nil
+        await step("12-返回网格", settle: 1.5)
+        let untouched = try await Catalog.shared.counts().edited
+        check(untouched == 1, "切图没有把编辑写到别的照片 (已编辑 \(untouched) 张)")
+
+        print("\n导出")
+        for format in ExportOptions.Format.allCases {
+            var o = ExportOptions()
+            o.format = format
+            o.suffix = "-\(format)"
+            let t = CACurrentMediaTime()
+            let bad = await Exporter.shared.export([s.assetID], options: o, to: output) { _, _ in }
+            check(bad.isEmpty, String(format: "%@  %.0f ms %@", "\(format)", (CACurrentMediaTime() - t) * 1000, bad.first?.reason ?? ""))
+        }
+
+        print("\n大图库 (5 万条)")
+        let items = (0..<50000).map { n -> [String: Any] in
+            ["path": "/nonexistent/\(n).jpg", "name": "\(n).jpg", "size": n, "mtime": 0, "taken": Double(n) * 60, "width": 6000, "height": 4000, "raw": false]
+        }
+        try await Catalog.shared.importItems(items)
+        worst = 0
+        let t = CACurrentMediaTime()
+        await store.reload()
+        check(store.cells.count > 50000, String(format: "载入 %d 张  %.0f ms, 主线程最长停顿 %.0f ms", store.cells.count, (CACurrentMediaTime() - t) * 1000, worst * 1000))
+        await step("13-大图库", settle: 1)
+        if let scroll = findScroll(NSApp.windows.first?.contentView), let doc = scroll.documentView {
+            worst = 0
+            let top = scroll.contentView.bounds.origin.y
+            for i in 0..<120 {
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: top + (doc.frame.height - top) * Double(i) / 240))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                try await Task.sleep(for: .milliseconds(8))
+            }
+            check(true, String(format: "滚动 120 步, 主线程最长停顿 %.0f ms", worst * 1000))
+        } else { check(false, "找不到网格") }
+        await step("14-滚动后")
+        var info = task_vm_info_data_t()
+        var n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        _ = withUnsafeMutablePointer(to: &info) { p in p.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) } }
+        print("  内存占用 \(info.phys_footprint / 1_048_576) MB")
+    }
+
+    private static func findScroll(_ v: NSView?) -> NSScrollView? {
+        guard let v else { return nil }
+        if let s = v as? NSScrollView, s.documentView is NSCollectionView { return s }
+        for c in v.subviews { if let s = findScroll(c) { return s } }
+        return nil
+    }
+}
