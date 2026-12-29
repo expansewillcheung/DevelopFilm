@@ -53,7 +53,7 @@ extension RawDecoder {
         let seg = GeneratePersonSegmentationRequest()
         seg.qualityLevel = .accurate
         let raw: [CIImageOption: Any] = [.colorSpace: NSNull()]
-        let person = (try? await handler.perform(seg)).map { gray(CIImage(cgImage: $0.cgImage, options: raw), w, h) }
+        let person = (try? await handler.perform(seg).cgImage).map { gray(CIImage(cgImage: $0, options: raw), w, h) }
         var subject: [UInt8]?
         let found: InstanceMaskObservation? = try? await handler.perform(GenerateForegroundInstanceMaskRequest())
         if let found, let b = try? found.generateMask(for: found.allInstances) {
