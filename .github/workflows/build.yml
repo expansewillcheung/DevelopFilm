@@ -79,5 +79,5 @@ jobs:
         if: always()
         with:
           name: shots
-          path: ${{ runner.temp }}/shots/*.png
+          path: ${{ runner.temp }}/shots
           retention-days: 3
