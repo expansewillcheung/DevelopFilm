@@ -56,17 +56,15 @@ enum AutoAdjust {
         let b = try await Renderer.shared.analysisPixels(reference, longEdge: 384)
         struct M: Decodable { let exposure, contrast, temp, tint, saturation: Float; let shadow_tint, highlight_tint: [Float] }
         let m = try JSONDecoder().decode(M.self, from: string(df_match(a.pixels, UInt32(a.width), UInt32(a.height), b.pixels, UInt32(b.width), UInt32(b.height))))
-        // OkLab 偏移 → 色相/强度滑块; gradeUnit 是强度 100 时的色度偏移, 与 Develop.metal 一致
+        // OkLab 偏移 → 色相/强度滑块
         func grade(_ t: [Float]) -> [String: Any] {
             guard t.count == 2 else { return [:] }
             let hue = atan2(t[1], t[0]) * 180 / .pi
-            return ["hue": Double(hue < 0 ? hue + 360 : hue), "amount": Double(min(100, hypot(t[0], t[1]) / gradeUnit * 100))]
+            return ["hue": Double(hue < 0 ? hue + 360 : hue), "amount": Double(min(100, hypot(t[0], t[1]) / Uniforms.gradeUnit * 100))]
         }
         return ["exposure": Double(m.exposure), "contrast": Double(m.contrast), "temp": Double(m.temp), "tint": Double(m.tint), "saturation": Double(m.saturation),
                 "gradeShadows": grade(m.shadow_tint), "gradeHighlights": grade(m.highlight_tint)]
     }
-    static let gradeUnit: Float = 0.1
-
     private static func string(_ p: UnsafeMutablePointer<CChar>?) throws -> Data {
         guard let p else { throw CatalogError(message: "画面分析失败") }
         defer { df_string_free(p) }

@@ -33,6 +33,23 @@ final class EditTests: TestCase {
         XCTAssertEqual(back.exposure, 0)
     }
 
+    /// 0.7.0 及以前保存的编辑: 颗粒与分级色相换算成新数值, 画面才不会变
+    func testOldEditsKeepTheirLook() {
+        let e = Edit(json: #"{"film":{"film":"kodak_ektar_100","grain":1.5},"gradeShadows":{"hue":60,"amount":40,"lum":5},"gradeMidtones":{"hue":0,"amount":0,"lum":0},"gradeHighlights":{"hue":350,"amount":10,"lum":0}}"#)
+        XCTAssertEqual(e.film?.grain ?? 0, 3.36, accuracy: 1e-4)
+        XCTAssertEqual(e.gradeShadows.hue, 1.833 * 180 / .pi, accuracy: 1e-3)
+        XCTAssertEqual(e.gradeShadows.amount, 40)
+        XCTAssertEqual(e.gradeMidtones, .init(), "没有分级的区域不能显示为已修改")
+        XCTAssertEqual(e.gradeHighlights.hue, (5.934 + (0.506 + 2 * .pi - 5.934) * 50 / 60) * 180 / .pi - 360, accuracy: 1e-3)
+        XCTAssertEqual(Edit(json: #"{"film":{"film":"kodak_ektar_100"}}"#).film?.grain ?? 0, 2.24, accuracy: 1e-4, "缺省的颗粒也是旧强度")
+        XCTAssertEqual(Edit(json: e.json), e, "只换算一次")
+        XCTAssertEqual(Edit(json: "{}"), .neutral)
+        // 自动调整与追色给出的部分字段已经是新数值
+        var n = Edit.neutral
+        n.merge(["gradeShadows": ["hue": 60.0, "amount": 40.0]])
+        XCTAssertEqual(n.gradeShadows.hue, 60)
+    }
+
     func testPastedLookKeepsCropAndRetouch() {
         var a = Edit.neutral, b = Edit.neutral
         (a.exposure, a.crop.w) = (1, 0.3)

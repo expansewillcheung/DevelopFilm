@@ -4,6 +4,10 @@ import Foundation
 /// 一张照片的全部非破坏性编辑。以 JSON 存进图库数据库。
 /// 滑块除注明外均为 -100...100 或 0...100。
 struct Edit: Codable, Hashable, Sendable {
+    /// 数值含义的版本, 随编辑保存。含义变了就加一, 并在 `upgrade` 里换算旧值, 让已有照片保持原样。
+    static let currentModel = 2
+    var model = currentModel
+
     // 影调与色彩
     var exposure: Float = 0 // EV, -5...5
     var contrast: Float = 0
@@ -48,7 +52,7 @@ struct Edit: Codable, Hashable, Sendable {
 
     struct CurvePoint: Codable, Hashable, Sendable { var x: Float; var y: Float }
     struct HSL: Codable, Hashable, Sendable { var h: Float = 0; var s: Float = 0; var l: Float = 0 }
-    /// hue 0...360, amount 0...100, lum -100...100
+    /// hue 0...360 (OkLab 角度), amount 0...100, lum -100...100
     struct Grade: Codable, Hashable, Sendable { var hue: Float = 0; var amount: Float = 0; var lum: Float = 0 }
 
     struct FilmLook: Codable, Hashable, Sendable {
@@ -166,6 +170,29 @@ extension Edit {
         self = .neutral
         guard let json, let saved = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return }
         merge(saved)
+        upgrade(from: (saved["model"] as? NSNumber)?.intValue ?? 1)
+    }
+
+    /// 旧编辑换算成现在的数值, 画面不变。
+    private mutating func upgrade(from old: Int) {
+        if old < 2 {
+            // 1 → 2: 颗粒 1 改为 spektrafilm 的强度 (原来偏强 2.24 倍); 分级色相改为与色轮一致的 OkLab 角度
+            if let grain = film?.grain { film?.grain = grain * 2.24 }
+            for zone in [\Edit.gradeShadows, \.gradeMidtones, \.gradeHighlights] where self[keyPath: zone].amount != 0 {
+                let h = Self.labHue(self[keyPath: zone].hue) * 180 / .pi
+                self[keyPath: zone].hue = h >= 360 ? h - 360 : h
+            }
+        }
+        model = Self.currentModel
+    }
+
+    /// 版本 1 的分级色相 (按 HSV 理解, 0...360) → OkLab 弧度
+    private static func labHue(_ hue: Float) -> Float {
+        let deg: [Float] = [0, 30, 60, 120, 180, 240, 270, 300, 360]
+        let rad: [Float] = [0.506, 0.960, 1.833, 2.478, 3.403, 4.538, 5.236, 5.934, 0.506 + 2 * .pi]
+        let h = hue - (hue / 360).rounded(.down) * 360
+        let i = deg.firstIndex { h < $0 } ?? 8
+        return rad[i - 1] + (rad[i] - rad[i - 1]) * (h - deg[i - 1]) / (deg[i] - deg[i - 1])
     }
 
     /// 用部分字段覆盖 (自动调整、预设都走这里)。

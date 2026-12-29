@@ -111,9 +111,8 @@ final class Renderer: @unchecked Sendable {
     }
 
     private static let filmCapacity = FilmCatalog.films.count + 8
+    /// 与 spektrafilm 的 grain.blur 一致。低通会让噪声标准差降到约 0.447, 原模型同样如此, 不补偿
     private static let grainBlur: Float = 0.65
-    /// σ = 0.65 的低通会把噪声标准差降到约 0.447, 这里补回
-    private static let grainGain: Float = 2.24
 
     // MARK: - 渲染
 
@@ -124,12 +123,14 @@ final class Renderer: @unchecked Sendable {
             encodeQueue.async { [self] in
                 do {
                     let lane = max(w, h) <= 1024 ? small : main
+                    // 视口左上角在整幅画面中的像素位置: 放大后拖动时颗粒跟着照片走, 与导出一致
+                    let origin = SIMD2(Int((viewport.minX / viewport.width * CGFloat(w)).rounded()), Int((viewport.minY / viewport.height * CGFloat(h)).rounded()))
                     let output = try device.workTexture(w, h, .rgba16Float)
                     let bins = histogram ? device.makeBuffer(length: 4 * 256 * 4, options: .storageModeShared) : nil
                     guard let cb = queue.makeCommandBuffer() else { throw RendererError.resource("命令缓冲") }
                     let pass = Pass(cb, pipelines)
                     do {
-                        try encode(pass, lane: lane, source: source, edit: edit, viewport: viewport, origin: .zero, showFrame: showFrame, output: output)
+                        try encode(pass, lane: lane, source: source, edit: edit, viewport: viewport, origin: origin, showFrame: showFrame, output: output)
                         if let bins {
                             memset(bins.contents(), 0, bins.length)
                             try pass.run("histogram", [output], width: max(1, w / 2), height: max(1, h / 2)) { $0.setBuffer(bins, offset: 0, index: 0) }
@@ -576,7 +577,6 @@ final class Renderer: @unchecked Sendable {
     private func encodeFilm(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, _ dst: MTLTexture, look: Edit.FilmLook, micronsPerPixel um: Float, origin: SIMD2<Int>, scene: [Int]?) throws {
         let tables = try filmTables(look)
         var u = tables.uniforms(look, micronsPerPixel: um)
-        u.grain *= Self.grainGain
         u.noiseX = UInt32(origin.x % noise.width)
         u.noiseY = UInt32(origin.y % noise.height)
         let spatial = scene != nil

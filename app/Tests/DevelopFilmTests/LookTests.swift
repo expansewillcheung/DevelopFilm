@@ -147,7 +147,6 @@ final class LookTests: LibraryTestCase {
         func gap(_ side: Range<Int>) -> Float { abs(remainder(hue(got, side) - hue(want, side), 360)) }
         let (high, low) = (gap(200..<250), gap(10..<60))
         print("  色相差: 高光 \(high)°, 阴影 \(low)°")
-        knownBug("BUG-L3: 追色把 OkLab 角度直接当界面色相, 橙色高光会染成黄绿")
         XCTAssertLessThan(high, 15, "高光色相")
         XCTAssertLessThan(low, 15, "阴影色相")
     }

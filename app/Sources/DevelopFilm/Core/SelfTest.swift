@@ -235,6 +235,15 @@ enum SelfTest {
                 r.trimCaches()
                 if try await render(s, e) != reused || back != reused { stale.append(name) }
             }
+            // 放大后拖动: 颗粒必须跟着照片走, 局部渲染与整幅的对应部分相同
+            var grainy = film
+            (grainy.film!.grain, grainy.film!.halation) = (3, 0)
+            let full = try await render(s, grainy)
+            let part = try await r.pixels(of: r.render(s, edit: grainy, viewport: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), size: CGSize(width: 576, height: 384), showFrame: false, histogram: false).texture)
+            var (a, b): ([SIMD4<Float>], [SIMD4<Float>]) = ([], [])
+            for y in 64..<320 { for x in 64..<512 { a.append(part[y * 576 + x]); b.append(full[(y + 192) * 1152 + x + 288]) } }
+            let moved = Self.difference(a, b)
+            check(moved.mean < 0.3, String(format: "放大后颗粒跟随照片  平均 %.3f", moved.mean))
             check(stale.isEmpty, "胶片中间结果复用与重新计算一致 \(stale.joined(separator: ", "))")
 
             film.film?.amount = 0
