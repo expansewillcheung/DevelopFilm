@@ -37,7 +37,7 @@ scripts/build.sh --xcode
 - [ ] `portrait-4`（纯白背景）没有被误判为过曝
 - [ ] `earth-limb`、`night-launch`、`aurora`（本来就暗）没有被建议淘汰
 - [ ] `people-backs`（只有背影）没有识别出人脸，也没有报闭眼
-- [ ] 人物页：`portrait-1` 与 `portrait-2` 归为一人，`portrait-3` 与 `portrait-4` 归为另一人
+- [ ] 人物页：`portrait-3` 与 `portrait-4` 归为一人（虚拟机上已能做到）；`portrait-1` 与 `portrait-2` 理想情况也归为一人，但没装[人脸识别模型](../README.md#可选人脸识别模型)时很可能分成两人
 - [ ] 给人物命名，在设置里重新分析，名字还在
 
 **B. RAW**

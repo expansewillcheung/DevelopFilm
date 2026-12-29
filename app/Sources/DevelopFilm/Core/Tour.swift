@@ -135,6 +135,9 @@ import Vision
             check([a, c].count { $0.suggestion == .pick } == 1, "组内只建议保留一张清晰的")
             check(over.issues.contains(.overexposed) && over.suggestion != .pick, "过曝不建议选中")
         } else { check(false, "缺少选片测试照片") }
+        if let rocket = byName["rocket.jpg"], let person = byName["portrait-2.jpg"], let other = byName["portrait-3.jpg"] {
+            check(rocket.group == 0 && person.group == 0 && other.group == 0, "同时下载的不同照片没有被当成连拍")
+        }
         // 同名 RAW+JPEG 只显示一张
         check(store.cells.contains { $0.hasTwin }, "RAW+JPEG 已合并")
 

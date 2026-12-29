@@ -148,7 +148,8 @@ pub fn judge(shots: &[Shot], strictness: f32) -> Vec<Verdict> {
                 // 糊得厉害或闪光没亮的一张, 特征会与前后都不像。只要 1 秒内后面还有同组的, 它就是夹在连拍中间的
                 let last = shots[j - 1].taken;
                 let next = (j + 1..shots.len().min(j + 6))
-                    .take_while(|&k| shots[k].camera == shots[i].camera && shots[k].taken - last <= 1.0)
+                    // 没有机型时时间不可靠, 夹在中间说明不了什么
+                    .take_while(|&k| !shots[k].camera.is_empty() && shots[k].camera == shots[i].camera && shots[k].taken - last <= 1.0)
                     .find(|&k| !shots[k].print.is_empty() && same_burst(near, &shots[k]));
                 match next {
                     Some(k) => j = k,
@@ -251,6 +252,8 @@ mod tests {
         let file = |id, p| Shot { camera: String::new(), ..shot(id, 0.0, 0.8, 0, p) };
         assert!(judge(&[file(1, [1.0, 0.0]), file(2, [0.95, 0.312])], 0.5).iter().all(|v| v.group == 0 && v.suggestion == 1));
         assert!(judge(&[file(1, [1.0, 0.0]), file(2, [1.0, 0.0])], 0.5).iter().all(|v| v.group == 1));
+        // 同一秒下载的两张相同照片之间夹着无关的一张, 不能连成一组
+        assert!(judge(&[file(1, [1.0, 0.0]), file(2, [0.0, 1.0]), file(3, [1.0, 0.0])], 0.5).iter().all(|v| v.group == 0 && v.suggestion == 1));
         assert_eq!(judge(&[shot(1, 0.0, 0.75, issue::OVEREXPOSED, [1.0, 0.0])], 0.5)[0].suggestion, 0);
         assert_eq!(judge(&[shot(1, 0.0, 0.75, issue::UNDEREXPOSED, [1.0, 0.0])], 0.5)[0].suggestion, 1);
     }
