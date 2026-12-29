@@ -30,6 +30,8 @@ pub struct FaceInfo {
 pub struct Metrics {
     /// 0..1, 主体区域清晰度
     pub sharp: f32,
+    /// 画面里没有足够的细节, 量不出是否合焦 (雾、晴空、纯色); 此时 sharp 无意义
+    pub featureless: bool,
     /// -1..1, Vision 美学分
     pub aesthetic: f32,
     pub utility: bool,
@@ -49,7 +51,9 @@ fn main_faces(faces: &[FaceInfo]) -> impl Iterator<Item = &FaceInfo> {
 pub fn evaluate(m: &Metrics, faces: &[FaceInfo]) -> (f32, u32) {
     let mut bits = 0;
     let main: Vec<_> = main_faces(faces).collect();
-    let focus = if main.is_empty() { m.sharp } else { main.iter().map(|f| f.sharp).fold(0.0, f32::max) };
+    // 有脸时看脸, 眼睛一带总该有细节。无从判断的给中间分: 任何严格度下都不会只因清晰度未知就落到淘汰线以下
+    let unknown = main.is_empty() && m.featureless;
+    let focus = if unknown { 0.45 } else if main.is_empty() { m.sharp } else { main.iter().map(|f| f.sharp).fold(0.0, f32::max) };
     let mut flag = |on: bool, b: u32| if on { bits |= b };
     flag(focus < 0.28, issue::BLUR);
     flag(m.clip_high > 0.06, issue::OVEREXPOSED);
@@ -245,6 +249,24 @@ mod tests {
         let bg = FaceInfo { rect: [0.0, 0.0, 0.03, 0.03], eyes_open: 0.0, ..Default::default() };
         let (s, bits) = evaluate(&Metrics { sharp: 0.5, aesthetic: 0.4, ..Default::default() }, &[main, bg]);
         assert!(bits == 0 && s > 0.75, "{s} {bits}");
+    }
+    #[test]
+    fn featureless_is_not_blurry() {
+        let one = |m: &Metrics, faces: &[FaceInfo], strictness| {
+            let (score, issues) = evaluate(m, faces);
+            (issues & issue::BLUR != 0, judge(&[shot(1, 0.0, score, issues, [1.0, 0.0])], strictness)[0].suggestion)
+        };
+        // 美学分取最低: 任何严格度都不建议淘汰, 默认严格度下留给人决定
+        let fog = Metrics { featureless: true, aesthetic: -1.0, ..Default::default() };
+        for strictness in [0.0, 0.5, 1.0] {
+            let (blur, suggestion) = one(&fog, &[], strictness);
+            assert!(!blur && suggestion >= 0, "{strictness} {suggestion}");
+            assert_eq!(one(&Metrics { featureless: false, ..fog.clone() }, &[], strictness), (true, -1));
+        }
+        assert_eq!(one(&fog, &[], 0.5), (false, 0));
+        // 背景是雾, 脸却糊了: 仍以脸为准
+        let face = FaceInfo { rect: [0.3, 0.3, 0.3, 0.3], quality: 0.8, eyes_open: 1.0, gaze: 1.0, sharp: 0.1, ..Default::default() };
+        assert_eq!(one(&fog, &[face], 0.5), (true, -1));
     }
     #[test]
     fn clusters_separate_people() {

@@ -16,6 +16,8 @@ enum SelfTest {
             try await t.fields(source)
             try await t.tiles()
             try await t.sharpness()
+            try await t.scenes()
+            try await t.search()
             try await t.library()
             try await t.huge()
             try await t.timings()
@@ -260,6 +262,133 @@ enum SelfTest {
             let all = [CGRect(x: 0, y: 0, width: 1, height: 1)]
             let a = await r.sharpness(of: sharp, regions: all)[0], b = await r.sharpness(of: soft, regions: all)[0]
             check(a > 0.7 && b < 0.3, String(format: "清晰 %.2f, 模糊 %.2f", a, b))
+        }
+
+        /// 从生成的图一路走到建议: 细节太少的不能当成失焦, 真正的糊片仍要查出来
+        func scenes() async throws {
+            print("\n细节太少与失焦")
+            let w = 1600, h = 1067
+            var seed: UInt32 = 11
+            func random() -> Float {
+                seed = seed &* 1_664_525 &+ 1_013_904_223
+                return Float(seed >> 8) / 16_777_216
+            }
+            /// 近似高斯噪声, 标准差以 1/255 计
+            func grain(_ s: Float) -> Float { s == 0 ? 0 : (random() + random() + random() + random() - 2) * 1.732 * s / 255 }
+            func make(noise: Float = 0, _ f: (Float, Float) -> SIMD3<Float>) -> CGImage? {
+                guard let c = ImageSupport.bitmap(w, h, ImageSupport.sRGB), let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let v = f(Float(x) / Float(w), Float(y) / Float(h)) + grain(noise), q = p + y * c.bytesPerRow + x * 4
+                        for k in 0..<3 { q[k] = UInt8(min(max(v[k], 0), 1) * 255 + 0.5) }
+                    }
+                }
+                return c.makeImage()
+            }
+            func blurred(_ i: CGImage?, _ sigma: CGFloat) -> CGImage? {
+                guard let i else { return nil }
+                let c = CIImage(cgImage: i)
+                return r.ciContext.createCGImage(c.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: c.extent), from: c.extent)
+            }
+            func noisy(_ i: CGImage?, _ s: Float) -> CGImage? {
+                guard let i, let c = ImageSupport.bitmap(w, h, ImageSupport.sRGB), let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                c.draw(i, in: CGRect(x: 0, y: 0, width: w, height: h))
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let n = grain(s) * 255, q = p + y * c.bytesPerRow + x * 4
+                        for k in 0..<3 { q[k] = UInt8(min(max(Float(q[k]) + n, 0), 255)) }
+                    }
+                }
+                return c.makeImage()
+            }
+            let blocks = (0..<220).map { _ in (SIMD2(random(), random()), SIMD2(random(), random()) * 0.09 + 0.01, SIMD3(random(), random(), random())) }
+            /// 大小不一的色块; contrast 为相对中灰的反差
+            func texture(_ contrast: Float) -> CGImage? {
+                make { x, y in
+                    let b = blocks.last { abs(x - $0.0.x) < $0.1.x && abs(y - $0.0.y) < $0.1.y }?.2 ?? SIMD3(repeating: 0.5)
+                    return 0.5 + (b - 0.5) * contrast
+                }
+            }
+            func ridge(_ x: Float, _ y: Float, _ base: Float, _ soft: Float) -> Float { 1 / (1 + exp(-(y - base - 0.05 * sin(x * 9 + base * 20)) / soft)) }
+            let sharp = texture(0.9), faint = texture(0.25)
+            enum Want { case unknown, blur, clear, any }
+            let cases: [(String, CGImage?, Want)] = [
+                ("纯色", make { _, _ in SIMD3(0.35, 0.55, 0.85) }, .unknown),
+                ("晴空渐变", make { _, y in SIMD3(0.25, 0.45, 0.8) + y * 0.35 }, .unknown),
+                ("晴空渐变加噪点", make(noise: 2) { _, y in SIMD3(0.25, 0.45, 0.8) + y * 0.35 }, .unknown),
+                ("雾", make(noise: 1.5) { x, y in SIMD3(repeating: 0.78 - 0.06 * ridge(x, y, 0.45, 0.02) - 0.08 * ridge(x, y, 0.7, 0.015)) }, .unknown),
+                ("柔和的云", make { x, y in SIMD3(0.45, 0.6, 0.85) + 0.25 * (0.5 + 0.5 * sin(x * 14 + 3 * sin(y * 7)) * cos(y * 11)) }, .any),
+                ("夜空小月亮", make { x, y in SIMD3(repeating: hypot((x - 0.5) * 1.5, y - 0.4) < 0.008 ? 0.95 : 0.03) }, .any),
+                ("清晰", sharp, .clear),
+                ("清晰但反差低", faint, .clear),
+                ("清晰但反差很低 0.15", texture(0.15), .clear),
+                ("清晰但反差很低 0.10", texture(0.10), .clear),
+                ("清晰但反差很低 0.06", texture(0.06), .clear),
+                ("雾中清晰的山脊", make(noise: 1.5) { x, y in SIMD3(repeating: 0.78 - 0.07 * ridge(x, y, 0.45, 0.0005) - 0.07 * ridge(x, y, 0.7, 0.0005)) }, .clear),
+                ("晴空里失焦的小物", blurred(make { x, y in hypot((x - 0.5) * 1.5, y - 0.4) < 0.02 ? SIMD3(repeating: 0.1) : SIMD3(0.35, 0.55, 0.85) }, 10), .any),
+                ("模糊 σ4", blurred(sharp, 4), .blur),
+                ("模糊 σ10", blurred(sharp, 10), .blur),
+                ("模糊 σ25", blurred(sharp, 25), .blur),
+                ("模糊 σ60", blurred(sharp, 60), .any),
+                ("低反差模糊 σ4", blurred(faint, 4), .blur),
+                ("低反差模糊 σ10", blurred(faint, 10), .any),
+                ("低反差模糊 σ25", blurred(faint, 25), .any),
+                ("模糊 σ10 加噪点 2", noisy(blurred(sharp, 10), 2), .any),
+                ("模糊 σ10 加噪点 8", noisy(blurred(sharp, 10), 8), .any),
+            ]
+            let dir = URL.temporaryDirectory.appending(path: "df-scenes-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let c = try Catalog(url: dir.appending(path: "Library.db"))
+            // 间隔一小时, 各自单独评判, 不归为连拍
+            _ = try await c.importItems(cases.indices.map { ["path": "/x/\($0).jpg", "name": "\($0).jpg", "taken": Double($0) * 3600] })
+            var aesthetic: [Double] = []
+            for (i, k) in cases.enumerated() {
+                guard let image = k.1 else { return check(false, "无法生成测试图") }
+                var a = await PhotoAnalyzer.analyze(image, id: Int64(i + 1))
+                var m = a["metrics"] as? [String: Any] ?? [:]
+                aesthetic.append(m["aesthetic"] as? Double ?? 0)
+                // 只考察清晰度: 系统模型对合成图的判断不作数, 美学分取最低
+                (m["aesthetic"], m["utility"], m["smudge"]) = (-1.0, false, 0.0)
+                (a["metrics"], a["faces"]) = (m, [])
+                try await c.saveAnalysis(a)
+            }
+            for strictness in [0.5, 1] as [Float] {
+                try await c.judge(strictness: strictness)
+                for cell in try await c.cells(AssetFilter()).sorted(by: { $0.id < $1.id }) {
+                    let k = cases[Int(cell.id) - 1], blur = cell.issues.contains(.blur)
+                    let text = String(format: "%@  评分 %.2f 模糊 %@ 建议 %d (严格度 %.1f, 美学原值 %.2f)", k.0, cell.score, blur ? "是" : "否", Int(cell.suggestion.rawValue), strictness, aesthetic[Int(cell.id) - 1])
+                    switch k.2 {
+                    case .unknown: check(!blur && cell.suggestion != .reject, text)
+                    case .blur: check(blur && cell.suggestion == .reject, text)
+                    case .clear: check(!blur, text)
+                    case .any: print("    \(text)")
+                    }
+                }
+            }
+        }
+
+        /// 主题在库里是英文标识符, 中英文都要能搜到
+        func search() async throws {
+            print("\n搜索主题")
+            let dir = URL.temporaryDirectory.appending(path: "df-search-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let c = try Catalog(url: dir.appending(path: "Library.db"))
+            _ = try await c.importItems([
+                ["path": "/x/1.jpg", "name": "DSC_1.jpg", "camera": "ILCE-7M4"], ["path": "/x/2.jpg", "name": "DSC_2.jpg", "camera": "ILCE-7M4"],
+                ["path": "/x/3.jpg", "name": "海边.jpg", "camera": "X100VI"],
+            ])
+            for (id, tags) in [(1, ["blue_sky", "mountain"]), (2, ["sunset_sunrise", "ocean"]), (3, ["people"])] {
+                try await c.saveAnalysis(["id": id, "metrics": [:] as [String: Any], "faces": [] as [Any], "tags": tags.map { [$0, 0.9] as [Any] }, "print": ""])
+            }
+            for (text, want) in [("蓝天", [1]), ("日落", [2]), ("天", [1]), ("山 蓝", [1]), ("山　7m4", [1]), ("蓝天 日落", []), ("海", [2, 3]), ("海 X100", [3]), ("人物", [3]),
+                                 ("sky", [1]), ("BLUE", [1]), ("sunset", [2]), ("dsc_1", [1]), ("%", []), ("_", [1, 2]), ("蓝%", []), ("火箭", [])] as [(String, [Int64])] {
+                var f = AssetFilter()
+                f.text = text
+                let got = try await c.cells(f).map(\.id).sorted()
+                check(got == want, "「\(text)」 → \(got)")
+            }
         }
 
         /// 图库文件层面的处理, 全部在临时目录里进行

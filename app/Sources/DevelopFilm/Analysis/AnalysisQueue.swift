@@ -135,9 +135,12 @@ enum PhotoAnalyzer {
                 .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
         }.map { $0.isNull ? CGRect(x: 0, y: 0, width: 1, height: 1) : $0 }
         let grid = (0..<9).map { CGRect(x: Double($0 % 3) / 3, y: Double($0 / 3) / 3, width: 1.0 / 3, height: 1.0 / 3) }
-        let sharp = await Renderer.shared.sharpness(of: image, regions: eyes + grid)
-        let ok = sharp.count == eyes.count + 9
+        let measured = await Renderer.shared.focus(of: image, regions: eyes + grid)
+        let ok = measured != nil // 计算失败不等于照片模糊
+        let sharp = (measured ?? []).map { $0 ?? 0 }
         let whole = ok ? sharp.suffix(9).max() ?? 0 : 0.5
+        // 每一格都量不出来: 缩小后仍有明显轮廓的是失焦, 连轮廓也没有的 (雾、晴空、纯色) 无从判断
+        let featureless = ok && measured!.suffix(9).allSatisfy { $0 == nil } && !hasOutlines(image)
 
         var faceItems: [[String: Any]] = []
         for (i, f) in found.enumerated() {
@@ -153,10 +156,31 @@ enum PhotoAnalyzer {
         let l = await look
         let tags = (await classes ?? []).filter { $0.confidence > 0.3 && $0.hasMinimumPrecision(0.7, forRecall: 0.01) }.sorted { $0.confidence > $1.confidence }.prefix(8)
         let metrics: [String: Any] = [
-            "sharp": Double(whole), "aesthetic": Double(l?.overallScore ?? 0), "utility": l?.isUtility ?? false, "smudge": Double((await smudge)?.confidence ?? 0),
+            "sharp": Double(whole), "featureless": featureless, "aesthetic": Double(l?.overallScore ?? 0), "utility": l?.isUtility ?? false, "smudge": Double((await smudge)?.confidence ?? 0),
             "clip_high": Double(light.high), "clip_low": Double(light.low), "ev": Double(light.ev),
         ]
         return ["id": id, "metrics": metrics, "faces": faceItems, "tags": tags.map { [$0.identifier, Double($0.confidence)] as [Any] }, "print": (await print)?.floats.base64 ?? ""]
+    }
+
+    /// 缩小到 1/8 后是否还有轮廓。失焦只抹掉细节, 大的明暗交界缩小后又会变得陡峭;
+    /// 雾和天空的明暗变化平缓, 缩小后仍然平缓。
+    /// 门槛高于原尺寸的 0.03: 反差低到原尺寸看不见的清晰边缘, 在这里也不能算作失焦的证据。
+    private static func hasOutlines(_ image: CGImage) -> Bool {
+        let (w, h) = (image.width / 8, image.height / 8)
+        guard w > 2, h > 2, let c = ImageSupport.bitmap(w, h, ImageSupport.sRGB) else { return false }
+        c.interpolationQuality = .high
+        c.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        func luma(_ x: Int, _ y: Int) -> Float {
+            let q = p + y * c.bytesPerRow + x * 4
+            return (0.2126 * Float(q[0]) + 0.7152 * Float(q[1]) + 0.0722 * Float(q[2])) / 255
+        }
+        var n = 0
+        for y in 1..<h - 1 {
+            for x in 1..<w - 1 where hypot(luma(x + 1, y) - luma(x - 1, y), luma(x, y + 1) - luma(x, y - 1)) * 0.5 > 0.05 { n += 1 }
+        }
+        // 实测超过门槛的占比: 纯色、晴空、雾为 0, 大面积失焦的画面 2% 以上
+        return Double(n) > Double(w * h) * 0.005
     }
 
     private static func exposure(_ image: CGImage) -> (high: Float, low: Float, ev: Float) {

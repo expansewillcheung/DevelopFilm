@@ -100,13 +100,14 @@ struct AssetFilter: Encodable, Hashable, Sendable {
     var pairs = AssetFilter.mergesPairs
     static var mergesPairs: Bool { UserDefaults.standard.object(forKey: "mergePairs") as? Bool ?? true }
 
-    private enum Keys: String, CodingKey { case scope, id, text, min_rating, tag, kind, issues, sort, ascending, pairs }
+    private enum Keys: String, CodingKey { case scope, id, text, tag_words, min_rating, tag, kind, issues, sort, ascending, pairs }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
         let (name, id) = scope.parts
         try c.encode(name, forKey: .scope)
         try c.encode(id, forKey: .id)
         try c.encode(text, forKey: .text)
+        try c.encode(TagNames.matches(in: text), forKey: .tag_words)
         try c.encode(minRating, forKey: .min_rating)
         try c.encode(tag, forKey: .tag)
         try c.encode(kind, forKey: .kind)

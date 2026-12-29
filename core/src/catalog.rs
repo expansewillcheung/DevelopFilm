@@ -134,6 +134,8 @@ pub struct Filter {
     pub scope: String,
     pub id: i64,
     pub text: String,
+    /// 搜索词 → 译名里含有它的主题标识符。标签按英文存, 译名只在界面一侧有
+    pub tag_words: std::collections::HashMap<String, Vec<String>>,
     pub min_rating: u8,
     pub tag: String,
     /// raw / other / 空
@@ -316,9 +318,10 @@ impl Catalog {
             args.push(f.tag.clone().into());
         }
         for w in f.text.split_whitespace() {
-            q += " AND (a.name LIKE ? ESCAPE '\\' OR a.camera LIKE ? ESCAPE '\\' OR a.lens LIKE ? ESCAPE '\\' OR a.id IN (SELECT asset FROM tags WHERE tag LIKE ? ESCAPE '\\') OR a.id IN (SELECT f.asset FROM faces f JOIN people p ON p.id=f.person WHERE p.name LIKE ? ESCAPE '\\'))";
+            q += " AND (a.name LIKE ? ESCAPE '\\' OR a.camera LIKE ? ESCAPE '\\' OR a.lens LIKE ? ESCAPE '\\' OR a.id IN (SELECT asset FROM tags WHERE tag LIKE ? ESCAPE '\\' OR tag IN (SELECT value FROM json_each(?))) OR a.id IN (SELECT f.asset FROM faces f JOIN people p ON p.id=f.person WHERE p.name LIKE ? ESCAPE '\\'))";
             let p = format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-            args.extend(std::iter::repeat_n(Sql::from(p), 5));
+            let tags = serde_json::to_string(f.tag_words.get(w).map_or(&[][..], |t| t)).unwrap();
+            args.extend([p.clone(), p.clone(), p.clone(), p.clone(), tags, p].map(Sql::from));
         }
         let dir = if f.ascending { "ASC" } else { "DESC" };
         let key = match f.sort.as_str() {
@@ -663,6 +666,23 @@ mod tests {
         assert_eq!(ids(c, Filter { text: "img_4 ilce".into(), ..f("all") }), [5]);
         assert_eq!(c.call(r#"{"op":"counts"}"#).unwrap()["all"], 9);
         assert!(c.call("{}").is_err());
+    }
+    #[test]
+    fn search_by_translated_tag() {
+        let t = open("w"); let c = &t.0;
+        fill(c, 3);
+        for (id, tags) in [(1, json!([["blue_sky", 0.9], ["mountain", 0.8]])), (2, json!([["ocean", 0.9]]))] {
+            c.call(&json!({"op":"save_analysis","id":id,"metrics":{},"faces":[],"tags":tags,"print":""}).to_string()).unwrap();
+        }
+        let find = |text: &str, words: Value| ids(c, serde_json::from_value(json!({"scope":"all","text":text,"tag_words":words})).unwrap());
+        assert_eq!(find("蓝天", json!({"蓝天":["blue_sky"]})), [1]);
+        assert_eq!(find("蓝天 山", json!({"蓝天":["blue_sky"],"山":["mountain","hill"]})), [1]);
+        // 每个词都要符合, 可以分别落在主题与文件名上
+        assert!(find("蓝天 海", json!({"蓝天":["blue_sky"],"海":["ocean"]})).is_empty());
+        assert_eq!(find("海 img_1", json!({"海":["ocean"]})), [2]);
+        // 标识符按整词相等比较, 通配符不起作用
+        assert!(find("水", json!({"水":["%","ocea_"]})).is_empty());
+        assert_eq!(find("sky", json!({})), [1]);
     }
     #[test]
     fn raw_jpeg_pairs() {

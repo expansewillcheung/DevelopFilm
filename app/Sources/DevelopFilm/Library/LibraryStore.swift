@@ -594,5 +594,14 @@ enum TagNames {
         "bus": "公交车", "truck": "卡车", "aircraft": "航空器", "helicopter": "直升机", "watercraft": "船只", "sailboat": "帆船", "wheel": "车轮", "parade": "游行", "ceremony": "典礼", "graduation": "毕业",
         "bride": "新娘", "groom": "新郎", "bouquet": "花束", "christmas_tree": "圣诞树", "gift": "礼物", "textile": "织物", "material": "材质", "wood_processed": "木制品", "conveyance": "运载工具", "machine": "机械", "consumer_electronics": "电子产品",
     ]
+    /// 搜索词 → 中文名里含有它的标识符。库里只存英文, 译名在查询时才换算, 改译名不必动数据库
+    static func matches(in text: String) -> [String: [String]] {
+        var out: [String: [String]] = [:]
+        for w in text.split(whereSeparator: \.isWhitespace).map(String.init) {
+            let tags = map.filter { $0.value.localizedStandardContains(w) }.keys.sorted()
+            if !tags.isEmpty { out[w] = tags }
+        }
+        return out
+    }
     static func localized(_ tag: String) -> String { map[tag] ?? tag.replacingOccurrences(of: "_", with: " ") }
 }
