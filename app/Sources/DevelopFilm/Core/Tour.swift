@@ -112,7 +112,7 @@ import Vision
             let d = try await Catalog.shared.detail(c.id)
             print("    \(d?.name ?? "?")  \(c.width)×\(c.height)  评分 \(String(format: "%.2f", c.score))  建议 \(c.suggestion)  组 \(c.group)  \((d?.faces ?? []).map { String(format: "脸[清晰%.2f 睁眼%.2f 视线%.2f 质量%.2f 人物%lld]", $0.sharp, $0.eyesOpen, $0.gaze, $0.quality, $0.person ?? -1) }.joined(separator: " "))  \(c.issues.labels.joined(separator: "、"))")
         }
-        check(store.cells.count == result.added - 1, "网格 \(store.cells.count) 张, 人物 \(store.people.count) 位, 主题 \(store.tags.map(\.tag).prefix(8).joined(separator: ","))")
+        check(store.cells.count + store.cells.count { $0.hasTwin } == result.added, "网格 \(store.cells.count) 张, 人物 \(store.people.count) 位, 主题 \(store.tags.map(\.tag).prefix(8).joined(separator: ","))")
         await step("01-网格", settle: 1.5)
         store.sidebar = .people
         await step("02-人物")
