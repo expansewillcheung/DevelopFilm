@@ -11,7 +11,7 @@
 //! ```
 //! 相纸曝光/胶片曝光只是对数域加法, 拖动滑块不需要重建任何表。
 use crate::color::*;
-use crate::data::{BANDS, FilmData, Profile};
+use crate::data::{BANDS, FilmData, Profile, half_to_f32};
 use std::sync::{Arc, Mutex};
 
 pub const MAP: usize = 192;
@@ -52,16 +52,16 @@ pub struct FilmTables {
     pub density_max: [f32; 3],
     pub positive: bool,
     /// CURVE×4: 1 µm 像素下的颗粒标准差; 实际值再除以像素边长 (µm)
-    pub grain: Vec<f32>,
+    pub grain: Arc<Vec<f32>>,
     pub halation: [f32; 3],
     pub halation_sigma_um: f32,
     pub has_paper: bool,
-    pub lut1: Vec<f32>,
+    pub lut1: Arc<Vec<f32>>,
     pub paper_curve: Vec<f32>,
     pub paper_log_e: [f32; 2],
     pub paper_max: [f32; 3],
     /// LUT³×4: log10 XYZ。有相纸时输入相纸密度, 反转片时输入胶片密度
-    pub lut2: Vec<f32>,
+    pub lut2: Arc<Vec<f32>>,
     mid: MidGray,
 }
 
@@ -160,20 +160,42 @@ fn compress_xy(x: f64, y: f64, w: (f64, f64), locus: &[f64]) -> (f64, f64) {
     (w.0 + dx * d, w.1 + dy * d)
 }
 
-/// 色度图只取决于胶片本身, 而滤色/反差滑块会频繁重建其余的表, 所以单独缓存。
+/// 每个滑块只影响一部分表, 其余的按输入缓存。容量用满时丢掉最久没用的。
+struct Cache(Mutex<Vec<(String, Arc<Vec<f32>>)>>);
+/// 只取决于胶片的表 (色度图 0.6 MB, 颗粒 4 KB): 装得下全部胶片, 否则依次预览时会轮流淘汰, 每次都要重算
+static PER_FILM: Cache = Cache(Mutex::new(vec![]));
+/// 光谱 LUT, 每张 0.6 MB
+static LUTS: Cache = Cache(Mutex::new(vec![]));
+
+impl Cache {
+    fn get(&self, key: String, capacity: usize, build: impl FnOnce() -> Vec<f32>) -> Arc<Vec<f32>> {
+        let find = |c: &mut Vec<(String, Arc<Vec<f32>>)>| {
+            let e = c.iter().position(|e| e.0 == key).map(|i| c.remove(i))?;
+            c.push(e.clone());
+            Some(e.1)
+        };
+        if let Some(hit) = find(&mut self.0.lock().unwrap()) {
+            return hit;
+        }
+        // 计算时不持锁, 其他线程可以同时取别的表
+        let made = Arc::new(build());
+        let mut c = self.0.lock().unwrap();
+        if let Some(hit) = find(&mut c) {
+            return hit;
+        }
+        if c.len() >= capacity {
+            c.remove(0);
+        }
+        c.push((key, made.clone()));
+        made
+    }
+}
+
 fn exposure_map(d: &FilmData, film: &Profile, wxy: (f64, f64)) -> Arc<Vec<f32>> {
-    static CACHE: Mutex<Vec<(String, Arc<Vec<f32>>)>> = Mutex::new(vec![]);
-    if let Some(m) = CACHE.lock().unwrap().iter().find(|e| e.0 == film.id) {
-        return m.1.clone();
-    }
-    let map = build_exposure_map(d, film, wxy);
-    let map = Arc::new((0..MAP * MAP * 4).map(|i| if i % 4 == 3 { 1.0 } else { map[i / 4 * 3 + i % 4] as f32 }).collect::<Vec<f32>>());
-    let mut c = CACHE.lock().unwrap();
-    if c.len() >= 6 {
-        c.remove(0); // 每张 0.6 MB, 保留最近几种即可
-    }
-    c.push((film.id.clone(), map.clone()));
-    map
+    PER_FILM.get(format!("map/{}", film.id), 64, || {
+        let map = build_exposure_map(d, film, wxy);
+        (0..MAP * MAP * 4).map(|i| if i % 4 == 3 { 1.0 } else { map[i / 4 * 3 + i % 4] as f32 }).collect()
+    })
 }
 
 fn build_exposure_map(d: &FilmData, film: &Profile, wxy: (f64, f64)) -> Vec<f64> {
@@ -196,32 +218,49 @@ fn build_exposure_map(d: &FilmData, film: &Profile, wxy: (f64, f64)) -> Vec<f64>
             s[k * 3 + c] = (sens[k * 3 + c] * window[k] * b / a) as f32;
         }
     }
-    let spectra = d.need("spectra");
+    let spectra = d.half_bytes("spectra");
     let locus = f64s(d.need("locus"));
     let mut raw = vec![0f64; MAP * MAP * 3];
-    for (px, sp) in raw.chunks_exact_mut(3).zip(spectra.chunks_exact(BANDS)) {
-        let mut acc = [0f32; 3];
-        for (v, s) in sp.iter().zip(s.chunks_exact(3)) {
+    par_rows(&mut raw, MAP * 3, |i, row| {
+        let mut sp = [0f32; BANDS];
+        for (px, src) in row.chunks_exact_mut(3).zip(spectra[i * MAP * BANDS * 2..].chunks_exact(BANDS * 2)) {
+            for (v, b) in sp.iter_mut().zip(src.chunks_exact(2)) {
+                *v = half_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            }
+            let mut acc = [0f32; 3];
+            for (v, s) in sp.iter().zip(s.chunks_exact(3)) {
+                for c in 0..3 {
+                    acc[c] += v * s[c];
+                }
+            }
             for c in 0..3 {
-                acc[c] += v * s[c];
+                px[c] = acc[c] as f64;
             }
         }
-        for c in 0..3 {
-            px[c] = acc[c] as f64;
-        }
-    }
+    });
     let m = (MAP - 1) as f64;
     let mut out = vec![0f64; MAP * MAP * 3];
-    for i in 0..MAP {
-        for j in 0..MAP {
+    par_rows(&mut out, MAP * 3, |i, row| {
+        for (j, px) in row.chunks_exact_mut(3).enumerate() {
             let (qx, qy) = (i as f64 / m, j as f64 / m);
             let r = qx.sqrt();
             let (x, y) = compress_xy(1.0 - r, qy * r, wxy, &locus);
-            let v = bilinear(&raw, tri2quad(x, y));
-            out[(i * MAP + j) * 3..][..3].copy_from_slice(&v);
+            px.copy_from_slice(&bilinear(&raw, tri2quad(x, y)));
         }
-    }
+    });
     out
+}
+
+/// 按行分给多个线程, 结果与逐行顺序计算完全相同。
+fn par_rows<T: Send>(data: &mut [T], stride: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let rows = (data.len() / stride).div_ceil(threads);
+    std::thread::scope(|s| {
+        for (k, part) in data.chunks_mut(stride * rows).enumerate() {
+            let f = &f;
+            s.spawn(move || part.chunks_mut(stride).enumerate().for_each(|(i, row)| f(k * rows + i, row)));
+        }
+    });
 }
 
 /// 三染料层 -> 三通道积分。染料透过率可分离, 逐轴预计算后相乘,
@@ -245,41 +284,31 @@ fn spectral_lut(dye: &[f64], base: &[f64], lo: [f64; 3], hi: [f64; 3], weight: &
         .map(|(c, k)| (weight[k * 3 + c] * 10f64.powf(-base[k])) as f32)
         .collect();
     let mut out = vec![0f32; LUT * LUT * LUT * 4];
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-    let slab = LUT * LUT * 4;
-    std::thread::scope(|s| {
-        // z = 黄层 (B), y = 品红层 (G), x = 青层 (R), 与 Metal 3D 纹理布局一致
-        for (chunk_i, chunk) in out.chunks_mut(slab * LUT.div_ceil(threads)).enumerate() {
-            let (axis, w) = (&axis, &w);
-            s.spawn(move || {
-                for (dz, plane) in chunk.chunks_mut(slab).enumerate() {
-                    let z = chunk_i * LUT.div_ceil(threads) + dz;
-                    let tz = &axis[2][z * BANDS..][..BANDS];
-                    for y in 0..LUT {
-                        let ty = &axis[1][y * BANDS..][..BANDS];
-                        let mut zyw = [[0f32; BANDS]; 3];
-                        for c in 0..3 {
-                            for k in 0..BANDS {
-                                zyw[c][k] = tz[k] * ty[k] * w[c * BANDS + k];
-                            }
-                        }
-                        for x in 0..LUT {
-                            let tx = &axis[0][x * BANDS..][..BANDS];
-                            let px = &mut plane[(y * LUT + x) * 4..][..4];
-                            for c in 0..3 {
-                                let mut lanes = [0f32; 9];
-                                for (a, b) in tx.chunks_exact(9).zip(zyw[c].chunks_exact(9)) {
-                                    for l in 0..9 {
-                                        lanes[l] += a[l] * b[l];
-                                    }
-                                }
-                                px[c] = (lanes.iter().sum::<f32>() + 1e-10).log10();
-                            }
-                            px[3] = 1.0;
+    // z = 黄层 (B), y = 品红层 (G), x = 青层 (R), 与 Metal 3D 纹理布局一致
+    par_rows(&mut out, LUT * LUT * 4, |z, plane| {
+        let tz = &axis[2][z * BANDS..][..BANDS];
+        for y in 0..LUT {
+            let ty = &axis[1][y * BANDS..][..BANDS];
+            let mut zyw = [[0f32; BANDS]; 3];
+            for c in 0..3 {
+                for k in 0..BANDS {
+                    zyw[c][k] = tz[k] * ty[k] * w[c * BANDS + k];
+                }
+            }
+            for x in 0..LUT {
+                let tx = &axis[0][x * BANDS..][..BANDS];
+                let px = &mut plane[(y * LUT + x) * 4..][..4];
+                for c in 0..3 {
+                    let mut lanes = [0f32; 9];
+                    for (a, b) in tx.chunks_exact(9).zip(zyw[c].chunks_exact(9)) {
+                        for l in 0..9 {
+                            lanes[l] += a[l] * b[l];
                         }
                     }
+                    px[c] = (lanes.iter().sum::<f32>() + 1e-10).log10();
                 }
-            });
+                px[3] = 1.0;
+            }
         }
     });
     out
@@ -381,7 +410,7 @@ impl FilmTables {
             ((0..BANDS * 3).map(|i| ill[i / 3] * cmf[i] / y).collect(), white(&ill, &cmf))
         };
 
-        let (mut lut1, mut paper_curve) = (vec![0f32; LUT * LUT * LUT * 4], vec![0f32; CURVE * 4]);
+        let (mut lut1, mut paper_curve) = (Arc::new(vec![]), vec![0f32; CURVE * 4]);
         let (mut paper_log_e, mut paper_max) = ([0f32; 2], [0f32; 3]);
         let (lut2, view_white);
         if let Some(paper) = paper {
@@ -397,7 +426,9 @@ impl FilmTables {
                     lamp[k] * f * sens[i]
                 })
                 .collect();
-            lut1 = spectral_lut(&dye, &base, lo, max, &mid.print);
+            // 键用取整前的浮点位, 任何改动都算新表
+            let key = format!("print/{}/{}/{:x}/{:x}", film.id, paper.id, prm.m_shift.to_bits(), prm.y_shift.to_bits());
+            lut1 = LUTS.get(key, 12, || spectral_lut(&dye, &base, lo, max, &mid.print));
 
             let model = f64s(d.need(&format!("{}.model", paper.id)));
             let layers = model.len() / 9;
@@ -418,17 +449,13 @@ impl FilmTables {
             let pmax: [f64; 3] = std::array::from_fn(|c| (0..CURVE).map(|i| paper_curve[i * 4 + c] as f64).fold(0.0, f64::max));
             paper_max = pmax.map(|v| v as f32);
             let (w, wh) = scan(paper);
-            lut2 = spectral_lut(
-                &f64s(d.need(&format!("{}.dye", paper.id))),
-                &f64s(d.need(&format!("{}.base", paper.id))),
-                [0.0; 3],
-                pmax,
-                &w,
-            );
+            lut2 = LUTS.get(format!("scan/{}/{:x}", paper.id, g.to_bits()), 12, || {
+                spectral_lut(&f64s(d.need(&format!("{}.dye", paper.id))), &f64s(d.need(&format!("{}.base", paper.id))), [0.0; 3], pmax, &w)
+            });
             view_white = wh;
         } else {
             let (w, wh) = scan(film);
-            lut2 = spectral_lut(&dye, &base, lo, max, &w);
+            lut2 = LUTS.get(format!("scan/{}", film.id), 12, || spectral_lut(&dye, &base, lo, max, &w));
             view_white = wh;
         }
         let xyz_to_rgb = mul(&inverse(&REC2020_TO_XYZ), &adapt(&CAT02, view_white, D65));
@@ -449,7 +476,7 @@ impl FilmTables {
             couplers: flat(&coup),
             density_max: max.map(|v| v as f32),
             positive: film.positive,
-            grain: grain_table(d, film, &curves, max),
+            grain: PER_FILM.get(format!("grain/{}", film.id), 64, || grain_table(d, film, &curves, max)),
             halation,
             halation_sigma_um: if still { 65.0 } else { 50.0 },
             has_paper: paper.is_some(),

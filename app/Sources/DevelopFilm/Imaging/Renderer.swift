@@ -28,6 +28,10 @@ final class Renderer: @unchecked Sendable {
         let limit: Int
         var caches: [StageCache] = []
         let scratch = TextureSet()
+        /// 胶片前两步 (曝光与光晕、偶联剂抑制) 的结果留在 scratch 里, 这里记着它们属于哪次输入。
+        /// 颗粒、相纸曝光、滤色、反差、强度只影响最后一步, 拖动时不必重算前面的模糊。
+        var light: (key: AnyHashable, raw: MTLTexture)?
+        var coupled: (key: AnyHashable, near: MTLTexture, far: MTLTexture)?
         init(limit: Int) { self.limit = limit }
 
         func cache(for source: RenderSource) -> StageCache {
@@ -45,6 +49,7 @@ final class Renderer: @unchecked Sendable {
         func clear() {
             caches.removeAll()
             scratch.removeAll()
+            (light, coupled) = (nil, nil)
         }
     }
 
@@ -104,6 +109,7 @@ final class Renderer: @unchecked Sendable {
         }
     }
 
+    private static let filmCapacity = FilmCatalog.films.count + 8
     private static let grainBlur: Float = 0.65
     /// σ = 0.65 的低通会把噪声标准差降到约 0.447, 这里补回
     private static let grainGain: Float = 2.24
@@ -450,7 +456,7 @@ final class Renderer: @unchecked Sendable {
             struct FilmKey: Hashable { var look: Edit.FilmLook; var origin: SIMD2<Int>; var scale: Float }
             if cache.needsUpdate("film", Dependent(upstream: sceneVersion, value: FilmKey(look: look, origin: origin, scale: pixelScale))) {
                 let sourceLong = Float(max(source.fullSize.width, source.fullSize.height)) * pixelScale
-                try encodeFilm(pass, lane, scene, film, look: look, micronsPerPixel: look.format * 1000 / sourceLong, origin: origin)
+                try encodeFilm(pass, lane, scene, film, look: look, micronsPerPixel: look.format * 1000 / sourceLong, origin: origin, scene: [cache.id] + sceneVersion)
             }
             scene = film
         }
@@ -478,52 +484,84 @@ final class Renderer: @unchecked Sendable {
     }
 
     /// 高斯模糊。σ 较大时先缩小, 代价与 σ 无关; 结果可能是低分辨率, 由采样器放大。
-    private func blur(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, sigma: Float, _ name: String) throws -> MTLTexture {
+    /// 对同一张图做多次模糊时传入同一个 `halves`, 缩小只做一次。
+    private func blur(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, sigma: Float, _ name: String, halves: inout Set<Int>) throws -> MTLTexture {
         let d = sigma >= 24 ? 8 : sigma >= 10 ? 4 : sigma >= 4 ? 2 : 1
         var input = src
         let (w, h) = ((src.width + d - 1) / d, (src.height + d - 1) / d)
         if d > 1 {
             input = try lane.scratch.get("half\(d)", w, h, .rgba16Float, device)
-            try pass.run("resample", [src, input], width: w, height: h) { $0.set(UInt32(d / 2), 0) }
+            if halves.insert(d).inserted {
+                try pass.run("resample", [src, input], width: w, height: h) { $0.set(UInt32(d / 2), 0) }
+            }
         }
         let out = try lane.scratch.get(name, w, h, .rgba16Float, device)
         pass.mps(MPSImageGaussianBlur(device: device, sigma: max(0.3, sigma / Float(d))), input, out)
         return out
     }
 
-    private func encodeFilm(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, _ dst: MTLTexture, look: Edit.FilmLook, micronsPerPixel um: Float, origin: SIMD2<Int>, spatial: Bool = true) throws {
+    private func blur(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, sigma: Float, _ name: String) throws -> MTLTexture {
+        var halves = Set<Int>()
+        return try blur(pass, lane, src, sigma: sigma, name, halves: &halves)
+    }
+
+    /// scene: 输入画面的版本; 为空时不含空间效果, 也不复用前几步 (自检用)
+    private func encodeFilm(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, _ dst: MTLTexture, look: Edit.FilmLook, micronsPerPixel um: Float, origin: SIMD2<Int>, scene: [Int]?) throws {
         let tables = try filmTables(look)
         var u = tables.uniforms(look, micronsPerPixel: um)
         u.grain *= Self.grainGain
         u.noiseX = UInt32(origin.x % noise.width)
         u.noiseY = UInt32(origin.y % noise.height)
+        let spatial = scene != nil
         if !spatial { u.grain = 0 }
         let (w, h) = (src.width, src.height)
 
-        var raw = try lane.scratch.get("raw0", w, h, .rgba16Float, device)
-        try pass.run("filmExpose", [src, tables.exposureMap, raw], width: w, height: h) { $0.set(u, 0) }
-        // 乳剂内散射
-        if spatial, look.halation > 0, 12 / um > 0.35 {
-            let soft = try blur(pass, lane, raw, sigma: 12 / um, "scatter")
-            let out = try lane.scratch.get("raw1", w, h, .rgba16Float, device)
-            try pass.run("filmScatter", [raw, soft, out], width: w, height: h) { $0.set(u, 0) }
-            raw = out
+        // 1. 胶片曝光、乳剂内散射、光晕
+        struct LightKey: Hashable { var scene: [Int]; var width, height: Int; var film: String; var ev, halation, um: Float }
+        let lightKey = LightKey(scene: scene ?? [], width: w, height: h, film: look.film, ev: look.filmEV, halation: look.halation, um: um)
+        var raw: MTLTexture
+        if spatial, let hit = lane.light, hit.key == AnyHashable(lightKey) {
+            raw = hit.raw
+        } else {
+            (lane.light, lane.coupled) = (nil, nil)
+            raw = try lane.scratch.get("raw0", w, h, .rgba16Float, device)
+            try pass.run("filmExpose", [src, tables.exposureMap, raw], width: w, height: h) { $0.set(u, 0) }
+            if spatial, look.halation > 0, 12 / um > 0.35 {
+                let soft = try blur(pass, lane, raw, sigma: 12 / um, "scatter")
+                let out = try lane.scratch.get("raw1", w, h, .rgba16Float, device)
+                try pass.run("filmScatter", [raw, soft, out], width: w, height: h) { $0.set(u, 0) }
+                raw = out
+            }
+            // 片基反射光晕, 三次反弹
+            if spatial, look.halation > 0 {
+                let s = tables.sigmaHalation / um
+                var halves = Set<Int>()
+                let b1 = try blur(pass, lane, raw, sigma: s, "hal1", halves: &halves)
+                let b2 = try blur(pass, lane, raw, sigma: s * 1.4142, "hal2", halves: &halves)
+                let b3 = try blur(pass, lane, raw, sigma: s * 1.7321, "hal3", halves: &halves)
+                let out = try lane.scratch.get("raw2", w, h, .rgba16Float, device)
+                try pass.run("filmHalation", [raw, b1, b2, b3, out], width: w, height: h) { $0.set(u, 0) }
+                raw = out
+            }
+            if spatial { lane.light = (AnyHashable(lightKey), raw) }
         }
-        // 片基反射光晕, 三次反弹
-        if spatial, look.halation > 0 {
-            let s = tables.sigmaHalation / um
-            let b1 = try blur(pass, lane, raw, sigma: s, "hal1")
-            let b2 = try blur(pass, lane, raw, sigma: s * 1.4142, "hal2")
-            let b3 = try blur(pass, lane, raw, sigma: s * 1.7321, "hal3")
-            let out = try lane.scratch.get("raw2", w, h, .rgba16Float, device)
-            try pass.run("filmHalation", [raw, b1, b2, b3, out], width: w, height: h) { $0.set(u, 0) }
-            raw = out
+
+        // 2. 偶联剂抑制, 在乳剂中横向扩散 (边缘增强的来源)
+        struct CoupledKey: Hashable { var light: LightKey; var couplers: Float }
+        let coupledKey = CoupledKey(light: lightKey, couplers: look.couplers)
+        let near, far: MTLTexture
+        if spatial, let hit = lane.coupled, hit.key == AnyHashable(coupledKey) {
+            (near, far) = (hit.near, hit.far)
+        } else {
+            lane.coupled = nil
+            let inhibit = try lane.scratch.get("inhibit", w, h, .rgba16Float, device)
+            try pass.run("filmInhibit", [raw, tables.curves, inhibit], width: w, height: h) { $0.set(u, 0) }
+            near = spatial && 20 / um > 0.35 ? try blur(pass, lane, inhibit, sigma: 20 / um, "inhibitA") : inhibit
+            far = spatial ? try blur(pass, lane, inhibit, sigma: 200 / um, "inhibitB") : inhibit
+            if spatial { lane.coupled = (AnyHashable(coupledKey), near, far) }
         }
-        // 偶联剂抑制, 在乳剂中横向扩散 (边缘增强的来源)
-        let inhibit = try lane.scratch.get("inhibit", w, h, .rgba16Float, device)
-        try pass.run("filmInhibit", [raw, tables.curves, inhibit], width: w, height: h) { $0.set(u, 0) }
-        let near = spatial && 20 / um > 0.35 ? try blur(pass, lane, inhibit, sigma: 20 / um, "inhibitA") : inhibit
-        let far = spatial ? try blur(pass, lane, inhibit, sigma: 200 / um, "inhibitB") : inhibit
+
+        // 3. 显影、颗粒、印相
         try pass.run("filmDevelop", [raw, near, far, tables.curves, tables.lut1, tables.lut2, noise, dst, src], width: w, height: h) { $0.set(u, 0) }
     }
 
@@ -532,7 +570,7 @@ final class Renderer: @unchecked Sendable {
         let src = try makeTable(device, colors.flatMap { [$0.x, $0.y, $0.z, $0.w] }, colors.count, 1)
         let dst = try device.workTexture(colors.count, 1, .rgba16Float)
         try await submit { [self] pass in
-            try encodeFilm(pass, small, src, dst, look: look, micronsPerPixel: 10, origin: .zero, spatial: false)
+            try encodeFilm(pass, small, src, dst, look: look, micronsPerPixel: 10, origin: .zero, scene: nil)
         }
         return try await pixels(of: dst)
     }
@@ -546,7 +584,8 @@ final class Renderer: @unchecked Sendable {
         }
         let tables = try FilmTables(key, device: device)
         films.append((key, tables))
-        if films.count > 8 { films.removeFirst() }
+        // 装得下全部胶片: 预览条会依次渲染每一种, 容量不足时每次都要全部重建, 并挤掉正在编辑的那份
+        if films.count > Self.filmCapacity { films.removeFirst() }
         return tables
     }
 

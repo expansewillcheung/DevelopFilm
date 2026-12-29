@@ -73,6 +73,9 @@ struct Stage {
 
 /// 一张照片在某一用途下的中间结果。只在渲染队列上访问。
 final class StageCache {
+    /// 不用对象地址作标识: 释放后地址可能被新对象重用
+    let id: Int
+    private nonisolated(unsafe) static var count = 0
     weak var source: RenderSource?
     var stages: [String: Stage] = [:]
     let textures = TextureSet()
@@ -80,7 +83,11 @@ final class StageCache {
     var stamps: [DFStampUniforms] = []
     var fieldIndex = 0
 
-    init(_ source: RenderSource) { self.source = source }
+    init(_ source: RenderSource) {
+        self.source = source
+        Self.count += 1
+        id = Self.count
+    }
 
     /// 键变化时返回 true 并递增版本; 下游把上游版本并入自己的键。
     func needsUpdate(_ name: String, _ key: AnyHashable) -> Bool {

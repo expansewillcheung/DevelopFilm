@@ -211,6 +211,22 @@ enum SelfTest {
                 let d = Self.difference(try await render(s, e), filmBase)
                 check(d.max > 2, String(format: "%@  最大 %.1f 平均 %.2f", name, d.max, d.mean))
             }
+            // 滑块只重算受影响的步骤, 结果必须与清空缓存后从头计算逐位相同
+            let other = try portrait(width: 768, height: 512)
+            var stale: [String] = []
+            for (name, change) in looks + [("曝光", { _ in })] {
+                var e = film
+                change(&e.film!)
+                if name == "曝光" { e.exposure = 0.5 }
+                _ = try await render(s, film)
+                let reused = try await render(s, e)
+                _ = try await render(other, e) // 另一张照片占用同一组中间纹理
+                let back = try await render(s, e)
+                r.trimCaches()
+                if try await render(s, e) != reused || back != reused { stale.append(name) }
+            }
+            check(stale.isEmpty, "胶片中间结果复用与重新计算一致 \(stale.joined(separator: ", "))")
+
             film.film?.amount = 0
             let none = Self.difference(try await render(s, film), base)
             check(none.max <= 1.5, String(format: "胶片强度 0 等于原片  最大 %.1f", none.max))
