@@ -11,11 +11,14 @@ enum FaceAnalyzer {
         var quality: Float
         var eyesOpen: Float
         var gaze: Float
+        /// 套用阈值之前的测量值, 只供测量工具读取
+        var raw: FaceTrace.Raw?
     }
 
     static func analyze(_ image: CGImage, handler: ImageRequestHandler, limit: Int = 24) async -> [Result] {
         // Vision 的人脸模型只能在神经引擎上运行, 不可用时退回 Core Image 的经典检测器
         guard ImageSupport.hasNeuralEngine, var boxes = try? await handler.perform(DetectFaceRectanglesRequest()) else { return classic(image, limit: limit) }
+        FaceTrace.current?.note(.vision, found: boxes.count, limit: limit)
         guard !boxes.isEmpty else { return [] }
         boxes.sort { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
         boxes = Array(boxes.prefix(limit))
@@ -39,6 +42,7 @@ enum FaceAnalyzer {
     private static func classic(_ image: CGImage, limit: Int) -> [Result] {
         let (w, h) = (CGFloat(image.width), CGFloat(image.height))
         let found = (detector?.features(in: CIImage(cgImage: image), options: [CIDetectorEyeBlink: true]) ?? []).compactMap { $0 as? CIFaceFeature }
+        FaceTrace.current?.note(.classic, found: found.count, limit: limit)
         return found.sorted { $0.bounds.width > $1.bounds.width }.prefix(limit).compactMap { f in
             guard f.hasLeftEyePosition, f.hasRightEyePosition, f.hasMouthPosition else { return nil }
             func top(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x, y: h - p.y) }
@@ -87,7 +91,7 @@ enum FaceAnalyzer {
             func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + rect.width * x, y: rect.minY + rect.height * y) }
             let g = FaceGeometry(rect: rect, leftEye: at(0.3, 0.38), rightEye: at(0.7, 0.38), nose: at(0.5, 0.6), mouth: at(0.5, 0.78), chin: at(0.5, 1),
                                  eyeRadius: rect.height * 0.08, mouthSize: CGSize(width: rect.width * 0.36, height: rect.height * 0.12), jaw: [], roll: 0)
-            return Result(geometry: g, quality: quality, eyesOpen: 1, gaze: gazeScore(yaw, pitch, 0))
+            return Result(geometry: g, quality: quality, eyesOpen: 1, gaze: gazeScore(yaw, pitch, 0), raw: .init(yaw: yaw, pitch: pitch))
         }
         func pts(_ r: FaceObservation.Landmarks2D.Region) -> [CGPoint] { r.pointsInImageCoordinates(size, origin: .upperLeft) }
         // Vision 的左右以被摄者为准; 这里统一成画面左右
@@ -101,11 +105,12 @@ enum FaceAnalyzer {
             let r = p.map { CGPoint(x: $0.x * cos(roll) + $0.y * sin(roll), y: -$0.x * sin(roll) + $0.y * cos(roll)) }
             return (r.map(\.x).max()! - r.map(\.x).min()!, r.map(\.y).max()! - r.map(\.y).min()!)
         }
-        var open: [Float] = [], shift: [CGFloat] = [], widths: [CGFloat] = []
+        var open: [Float] = [], ratios: [Float] = [], shift: [CGFloat] = [], widths: [CGFloat] = []
         for (e, pupil) in eyes {
             let m = measure(e)
             widths.append(m.w)
-            open.append(smooth(Float(m.h / max(m.w, 1)), 0.12, 0.26)) // 眼部纵横比
+            ratios.append(Float(m.h / max(m.w, 1))) // 眼部纵横比
+            open.append(smooth(ratios.last!, 0.12, 0.26))
             if let p = pupil.first {
                 let c = center(e)
                 shift.append(((p.x - c.x) * cos(roll) + (p.y - c.y) * sin(roll)) / max(m.w, 1))
@@ -123,7 +128,8 @@ enum FaceAnalyzer {
         let chin = contour.max { -$0.x * sin(roll) + $0.y * cos(roll) < -$1.x * sin(roll) + $1.y * cos(roll) } ?? CGPoint(x: box.midX, y: box.maxY)
         let g = FaceGeometry(rect: rect, leftEye: uv(a), rightEye: uv(b), nose: uv(nose.isEmpty ? CGPoint(x: box.midX, y: box.midY) : center(nose)), mouth: uv(mouth), chin: uv(chin),
                              eyeRadius: (widths[0] + widths[1]) / 4 / size.height, mouthSize: CGSize(width: ms.0 / size.width, height: ms.1 / size.height), jaw: contour.map(uv), roll: roll)
-        return Result(geometry: g, quality: quality, eyesOpen: eyesOpen, gaze: gazeScore(yaw, pitch, Double(drift)))
+        return Result(geometry: g, quality: quality, eyesOpen: eyesOpen, gaze: gazeScore(yaw, pitch, Double(drift)),
+                      raw: .init(yaw: yaw, pitch: pitch, ratios: ratios, widths: widths.map { Float($0) }, drift: shift.isEmpty ? nil : Double(drift)))
     }
 
     private static func gazeScore(_ yaw: Double, _ pitch: Double, _ drift: Double) -> Float {

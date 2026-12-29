@@ -9,6 +9,10 @@ enum Main {
             // 不能用 dispatchMain(): 主队列会离开主线程, 发到 OperationQueue.main 的通知会互相等死
             while true { CFRunLoopRun() }
         }
+        if FaceMeasure.isRequested {
+            Task.detached { exit(await FaceMeasure.main()) }
+            dispatchMain()
+        }
         DevelopFilmApp.main()
     }
 }

@@ -79,10 +79,7 @@ import Vision
         guard CrashGuard.shared.enter(p.id) else { return (try? await Catalog.shared.skipAnalysis(p.id, missing: false)) != nil }
         defer { CrashGuard.shared.leave(p.id) }
         do {
-            var made = ImageSupport.thumbnail(url, pixel: 1600, embedded: p.raw)
-            // 少数机型只内嵌很小的预览, 会被误判为模糊
-            if p.raw, made.map({ max($0.width, $0.height) < 1000 }) ?? true { made = ImageSupport.thumbnail(url, pixel: 1600, embedded: false) ?? made }
-            guard let image = made else { throw CatalogError(message: "无法读取") }
+            guard let image = PhotoAnalyzer.input(url, raw: p.raw) else { throw CatalogError(message: "无法读取") }
             try await Catalog.shared.saveAnalysis(await PhotoAnalyzer.analyze(image, id: p.id))
             return true
         } catch {
@@ -118,6 +115,14 @@ final class CrashGuard: @unchecked Sendable {
 }
 
 enum PhotoAnalyzer {
+    /// 分析用的图: 长边 1600, 已摆正
+    static func input(_ url: URL, raw: Bool) -> CGImage? {
+        let made = ImageSupport.thumbnail(url, pixel: 1600, embedded: raw)
+        // 少数机型只内嵌很小的预览, 会被误判为模糊
+        if raw, made.map({ max($0.width, $0.height) < 1000 }) ?? true { return ImageSupport.thumbnail(url, pixel: 1600, embedded: false) ?? made }
+        return made
+    }
+
     static func analyze(_ image: CGImage, id: Int64) async -> [String: Any] {
         let handler = ImageRequestHandler(image)
         async let faces = FaceAnalyzer.analyze(image, handler: handler)
@@ -127,6 +132,7 @@ enum PhotoAnalyzer {
         // 没有神经引擎时这个请求会在 Vision 内部直接中止进程, 无法用 try 捕获, 只能事先避开
         async let smudge = ImageSupport.hasNeuralEngine ? try? await handler.perform(DetectLensSmudgeRequest()) : nil
         let found = await faces
+        FaceTrace.current?.faces = found
 
         // 清晰度: 有人脸看双眼一带, 否则取 3×3 分区里最清楚的一格 (主体未必居中, 浅景深也不误判)
         let eyes = found.map { f -> CGRect in
