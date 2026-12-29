@@ -62,13 +62,13 @@ struct Sidebar: View {
             Button("取消", role: .cancel) {}
             Button("保存") {
                 let n = trimmed
-                if !n.isEmpty { store.perform { try await Catalog.shared.renameAlbum(a.id, to: n) } }
+                if !n.isEmpty { store.change { try await Catalog.shared.renameAlbum(a.id, to: n) } }
             }
         }
         .confirmationDialog("删除相簿「\(deleting?.name ?? "")」?", isPresented: present($deleting), presenting: deleting) { a in
             Button("删除相簿", role: .destructive) {
                 if store.sidebar == .scope(.album(a.id)) { store.sidebar = .scope(.all) }
-                store.perform { try await Catalog.shared.deleteAlbum(a.id) }
+                store.change { try await Catalog.shared.deleteAlbum(a.id) }
             }
         } message: { _ in Text("照片仍保留在图库中。") }
     }

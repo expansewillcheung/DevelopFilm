@@ -389,7 +389,7 @@ final class LibraryStore {
 
     func judge() {
         let s = Float(strictness)
-        perform { try await Catalog.shared.judge(strictness: s) }
+        change { try await Catalog.shared.judge(strictness: s) }
     }
 
     // MARK: 相簿与人物

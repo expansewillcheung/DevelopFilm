@@ -25,11 +25,12 @@ fi
 
 # libdfcore.a 改动后 SwiftPM 不会自动重新链接
 find app/.build -name 'DevelopFilmPackageTests.xctest' -maxdepth 4 -prune -exec rm -rf {} + 2>/dev/null || true
-swift build --package-path app --build-tests
+# 优化构建: 未优化时, 自检里的打光与人脸几何要慢几十倍
+swift build --package-path app -c release --build-tests -Xswiftc -enable-testing
 
 HOME_DIR=$(mktemp -d "${TMPDIR:-/tmp}/df-test.XXXXXX")
 trap 'rm -rf "$HOME_DIR"' EXIT
 mkdir -p "$HOME_DIR/Pictures" "$HOME_DIR/Library"
 # 性能基准由 scripts/bench.sh 单独跑
 [[ $# -gt 0 ]] || set -- --skip DevelopFilmBench
-DEVELOPFILM_HOME="$HOME_DIR" CFFIXED_USER_HOME="$HOME_DIR" swift test --package-path app --skip-build "$@"
+DEVELOPFILM_HOME="$HOME_DIR" CFFIXED_USER_HOME="$HOME_DIR" swift test --package-path app -c release --skip-build -Xswiftc -enable-testing "$@"
