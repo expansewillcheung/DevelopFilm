@@ -55,7 +55,7 @@
 
 - 光谱积分预计算为查找表
 - 33³ 查找表用三线性插值，曝光色度图用双线性插值
-- 颗粒由逐像素随机抽样改为解析方差加高斯噪声，默认强度约为上游的 2.24 倍
+- 颗粒由逐像素随机抽样改为解析方差加高斯噪声，强度 1 等于上游默认。0.7.0 build 8 及以前偏强 2.24 倍，旧编辑读取时会换算，外观不变
 - 光晕与偶联剂扩散用高斯近似；偶联剂的长尾只用一个高斯
 - 乳剂散射的权重减半，扩散范围偏窄
 - 没有相纸眩光、扫描锐化和自动曝光
@@ -77,7 +77,23 @@
 - 非默认的滤色、反差、曝光
 - 没有作为默认的 5 种相纸：Ektacolor Edge、Endura Premier、Supra Endura、Ultra Endura、Vision Premier 2393
 
-模型与真实胶片冲印扫描件之间，也没有做过对比。
+## 与真实胶片比
+
+2026-12-30 与厂商公布的数据表对照。特性曲线、感光度本来就取自数据表，再比只能说明没抄错，不算证据。
+
+| 项目 | 结果 | 依据 |
+|---|---|---|
+| 颗粒粗细，反转片 | 吻合：4 款算出 8.1–9.1，公布 8–10 | 48 µm 圆孔的 RMS 颗粒度 |
+| 颗粒粗细，电影负片 | 大致吻合：多数在公布值的 1.0–1.5 倍，500T 蓝层只有 0.65 倍 | 从曲线图读数，误差约 10% |
+| 胶片之间的颗粒差别 | 偏小：500T 与 50D 的蓝层公布值差 2.4 倍，这里只差 1.1 倍 | 同上 |
+| 锐度 | 偏锐：9 款平均，30 线对/毫米处是公布值的 1.6 倍，50 处是 2.5 倍 | MTF 曲线，图读误差约 5–10% |
+| 色彩、反差、光晕 | 无法判断 | 没有找到真实胶片的色卡实测或光晕实测 |
+
+锐度偏高来自较弱的乳剂散射。换成上游的散射，50 线对/毫米处约为公布值的 1.1 倍。上游的散射本就参照实测 MTF 设定，所以它相符不算完全独立的证据。
+
+这些值按公式计算，不是量成片得来的，也不含镜头与扫描。与冲印扫描件的直接对比还没有做过。
+
+来源：[Velvia 100](https://archive.org/download/manualsonline-id-8a2be063-a576-9414-fd21-a085127eed70/8a2be063-a576-9414-fd21-a085127eed70.pdf)、[Provia 100F](https://asset.fujifilm.com/www/jp/files/2025-09/4fc51a5c0951d8692af25e0792e464de/datasheet_provia100f_01.pdf)、[Ektachrome E100](https://cdn.shopify.com/s/files/1/0339/5113/files/e4000_ektachrome_100.pdf)、[Kodachrome 64](https://125px.com/docs/film/kodak/e88-2009_06.pdf)、[Portra 400](https://125px.com/docs/film/kodak/e4050_portra_400-2016.pdf)、[Vision3 50D](https://juneleung.github.io/filmdoc/Kodak/CrNeg/5203_ti2657.pdf)、[250D](https://www.kodak.com/content/products-brochures/Film/VISION3-250D-Technical-Data-EN.pdf)、[500T](https://juneleung.github.io/filmdoc/Kodak/CrNeg/5219-Vision3-500T-tech.pdf)
 
 ### 速度
 
@@ -88,6 +104,8 @@
 | 换胶片到出图 | 25.7 ms | 19.6 ms |
 | 拖动滑块（套胶片） | 62 帧/秒 | 66 帧/秒 |
 | 渲染胶片（仅 GPU） | 17.0 ms | 15.9 ms |
+
+build 9 又把散射的两步合并，改胶片曝光或光晕时 GPU 时间从 14.8 ms 降到 13.3 ms（2880×1920）。与合并前相比，99.9% 的像素差别不到 0.5/255，个别像素最大约 4/255。
 
 完整对照见[测试报告](../TEST_REPORT.md)。
 

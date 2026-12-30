@@ -57,8 +57,9 @@ final class RawDecoder: @unchecked Sendable {
         }
     }
 
-    func source(id: Int64, path: String, edit: Edit, maxPixel: CGFloat?) async throws -> RenderSource {
-        let s = try await load(key(id, path, edit, maxPixel), gate: interactive)
+    /// yielding: 排到预取的队里, 不占用户点开照片时要用的名额
+    func source(id: Int64, path: String, edit: Edit, maxPixel: CGFloat?, yielding: Bool = false) async throws -> RenderSource {
+        let s = try await load(key(id, path, edit, maxPixel), gate: yielding ? background : interactive)
         if edit.needsPeople { await prepareRetouch(s, id: id) }
         if edit.lighting.needsRelief { await prepareRelief(s, id: id) }
         return s

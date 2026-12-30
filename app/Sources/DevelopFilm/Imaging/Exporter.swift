@@ -43,17 +43,36 @@ final class Exporter: Sendable {
             return [ExportFailure(name: folder.lastPathComponent, reason: "文件夹不存在或没有写入权限, 没有导出任何照片。")]
         }
         var failures: [ExportFailure] = []
-        // 逐张处理: 单张全尺寸已占满 GPU, 并行只会抬高内存峰值
+        // 渲染逐张进行, 单张全尺寸已占满 GPU。能重叠的是前后两步: 提前解码下一张, 同时编码上一张。
+        // 各最多一张, 内存占用有上限, 文件也按顺序写出
+        var writing: (name: String, task: Task<Void, Error>)?
+        func finishWriting() async {
+            guard let w = writing else { return }
+            writing = nil
+            do { try await w.task.value } catch { failures.append(ExportFailure(name: w.name, reason: error.localizedDescription)) }
+        }
+        let overlap = o.format != .original && ProcessInfo.processInfo.physicalMemory > 12 << 30
+        var ahead: Task<Loaded, Error>?
+        defer { ahead?.cancel() }
         for (i, id) in ids.enumerated() {
             if Task.isCancelled { break }
             await progress(i, ids.count)
             var name = "#\(id)"
+            // 前后两张分在两个队里才能同时解码, 而且总给用户点开照片留一个名额
+            let loading = ahead ?? Task { try await Self.load(id, o, yielding: false) }
+            ahead = overlap && i + 1 < ids.count ? Task { [next = ids[i + 1]] in try await Self.load(next, o, yielding: i % 2 == 0) } : nil
             do {
-                guard let d = try await Catalog.shared.detail(id) else { throw CatalogError(message: "照片已不在图库中") }
-                name = d.name
-                try await export(d, o, folder)
-            } catch is CancellationError { break } catch { failures.append(ExportFailure(name: name, reason: error.localizedDescription)) }
+                name = try await Catalog.shared.detail(id)?.name ?? name
+                let photo = try await withTaskCancellationHandler { try await loading.value } onCancel: { loading.cancel() }
+                let write = try await prepare(photo, o, folder)
+                await finishWriting()
+                writing = (name, Task.detached(priority: .userInitiated) { try write() })
+            } catch is CancellationError { break } catch {
+                await finishWriting()
+                failures.append(ExportFailure(name: name, reason: error.localizedDescription))
+            }
         }
+        await finishWriting()
         await progress(ids.count, ids.count)
         return failures
     }
@@ -70,25 +89,33 @@ final class Exporter: Sendable {
         return n
     }
 
-    private func export(_ d: AssetDetail, _ o: ExportOptions, _ folder: URL) async throws {
+    private struct Loaded: Sendable { let detail: AssetDetail; let edit: Edit; let source: RenderSource? }
+
+    private static func load(_ id: Int64, _ o: ExportOptions, yielding: Bool) async throws -> Loaded {
+        guard let d = try await Catalog.shared.detail(id) else { throw CatalogError(message: "照片已不在图库中") }
+        if o.format == .original { return Loaded(detail: d, edit: .neutral, source: nil) }
+        let edit = try await Catalog.shared.edit(for: id)
+        return Loaded(detail: d, edit: edit, source: try await RawDecoder.shared.source(id: id, path: d.path, edit: edit, maxPixel: nil, yielding: yielding))
+    }
+
+    /// 渲染, 返回编码与写文件的那一步
+    private func prepare(_ p: Loaded, _ o: ExportOptions, _ folder: URL) async throws -> @Sendable () throws -> Void {
+        let d = p.detail
         let stem = d.url.deletingPathExtension().lastPathComponent + o.suffix.replacing("/", with: "-")
-        let ext = o.format == .original ? d.url.pathExtension : o.format.ext
-        if o.format == .original {
-            try FileManager.default.copyItem(at: d.url, to: Self.unique(folder, stem, ext))
-            return
+        guard let source = p.source else {
+            return { try FileManager.default.copyItem(at: d.url, to: Self.unique(folder, stem, d.url.pathExtension)) }
         }
-        let edit = try await Catalog.shared.edit(for: d.id)
-        let source = try await RawDecoder.shared.source(id: d.id, path: d.path, edit: edit, maxPixel: nil)
-        let image = try await Renderer.shared.renderFull(source, edit: edit, longEdge: o.longEdge.map { CGFloat($0) }, progress: { _ in })
+        let ext = o.format.ext
+        let image = try await Renderer.shared.renderFull(source, edit: p.edit, longEdge: o.longEdge.map { CGFloat($0) }, progress: { _ in })
             .settingProperties(Self.metadata(d.url, o))
 
-        // 先写临时文件再改名, 中断时不留下半张图
-        let temp = folder.appending(path: ".\(UUID().uuidString).\(ext)")
-        defer { try? FileManager.default.removeItem(at: temp) }
-        let ctx = Renderer.shared.ciContext
-        let space = o.colorSpace.cg
-        let q: [CIImageRepresentationOption: Any] = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): min(1, max(0, o.quality))]
-        try await Task.detached(priority: .userInitiated) {
+        return {
+            // 先写临时文件再改名, 中断时不留下半张图
+            let temp = folder.appending(path: ".\(UUID().uuidString).\(ext)")
+            defer { try? FileManager.default.removeItem(at: temp) }
+            let ctx = Renderer.shared.ciContext
+            let space = o.colorSpace.cg
+            let q: [CIImageRepresentationOption: Any] = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): min(1, max(0, o.quality))]
             switch o.format {
             case .jpeg: try ctx.writeJPEGRepresentation(of: image, to: temp, colorSpace: space, options: q)
             case .heif:
@@ -98,8 +125,8 @@ final class Exporter: Sendable {
             case .png: try ctx.writePNGRepresentation(of: image, to: temp, format: .RGBA8, colorSpace: space, options: [:])
             case .original: break
             }
-        }.value
-        try FileManager.default.moveItem(at: temp, to: Self.unique(folder, stem, ext))
+            try FileManager.default.moveItem(at: temp, to: Self.unique(folder, stem, ext))
+        }
     }
 
     private static func unique(_ folder: URL, _ stem: String, _ ext: String) -> URL {

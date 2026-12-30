@@ -58,12 +58,14 @@ final class Renderer: @unchecked Sendable {
     private let main = Lane(limit: 2), small = Lane(limit: 1), export = Lane(limit: 1)
     private var films: [(key: FilmTables.Key, tables: FilmTables)] = []
     private var luts: [String: LUT] = [:]
-    private let noise, blank, neutralGuide: MTLTexture
+    private let noise, blank, neutralGuide, impulse: MTLTexture
+    /// 小半径模糊的权重表宽度, 够放 σ < 4
+    private static let kernelWidth = 33
     private let blankLUT, blankShadow: MTLTexture
     private static let log = Logger(subsystem: "DevelopFilm", category: "Renderer")
 
     private static let kernels = ["liquifyStamp", "warp", "resample", "guidePrep", "guideCoefficients", "skinPrep", "develop", "warpRelief", "lightShadow", "relight", "glowMix",
-                                  "filmExpose", "filmScatter", "filmHalation", "filmInhibit", "filmDevelop", "noiseFill",
+                                  "filmExpose", "filmScatterRow", "filmScatterColumn", "filmScatter", "filmHalation", "filmInhibit", "filmDevelop", "noiseFill",
                                   "finish", "histogram", "sharpnessStats"]
 
     private init() {
@@ -89,6 +91,9 @@ final class Renderer: @unchecked Sendable {
             pipelines = states
             blank = try device.workTexture(1, 1, .rgba16Float, storage: .shared)
             neutralGuide = try device.workTexture(1, 1, .rgba16Float, storage: .shared)
+            impulse = try device.workTexture(Self.kernelWidth, 1, .r32Float, storage: .shared)
+            impulse.replace(region: MTLRegionMake2D(0, 0, Self.kernelWidth, 1), mipmapLevel: 0,
+                            withBytes: (0..<Self.kernelWidth).map { $0 == Self.kernelWidth / 2 ? Float(1) : 0 }, bytesPerRow: Self.kernelWidth * 4)
             blankLUT = try makeTable(device, [Float](repeating: 0, count: 32), 2, 2, 2)
             blankShadow = try device.shadowTexture(1, 1)
             let texel = MTLRegionMake2D(0, 0, 1, 1)
@@ -594,9 +599,20 @@ final class Renderer: @unchecked Sendable {
             raw = try lane.scratch.get("raw0", w, h, .rgba16Float, device)
             try pass.run("filmExpose", [src, tables.exposureMap, raw], width: w, height: h) { $0.set(u, 0) }
             if spatial, look.halation > 0, 12 / um > 0.35 {
-                let soft = try blur(pass, lane, raw, sigma: 12 / um, "scatter")
                 let out = try lane.scratch.get("raw1", w, h, .rgba16Float, device)
-                try pass.run("filmScatter", [raw, soft, out], width: w, height: h) { $0.set(u, 0) }
+                let sigma = 12 / um
+                if sigma < 4 {
+                    // 自己做可分离模糊, 把纵向一遍与混合合并, 比 MPS 加单独混合快。权重取 MPS 对脉冲的响应, 与原来的差别通常不到半级。
+                    let radius = Int32((sigma * 3.6).rounded(.up))
+                    let weights = try lane.scratch.get("scatterWeights", Self.kernelWidth, 1, .r32Float, device)
+                    pass.mps(MPSImageGaussianBlur(device: device, sigma: sigma), impulse, weights)
+                    let row = try lane.scratch.get("scatterRow", w, h, .rgba16Float, device)
+                    try pass.run("filmScatterRow", [raw, weights, row], width: w, height: h) { $0.set(radius, 0) }
+                    try pass.run("filmScatterColumn", [raw, row, weights, out], width: w, height: h) { $0.set(u, 0); $0.set(radius, 1) }
+                } else {
+                    let soft = try blur(pass, lane, raw, sigma: sigma, "scatter")
+                    try pass.run("filmScatter", [raw, soft, out], width: w, height: h) { $0.set(u, 0) }
+                }
                 raw = out
             }
             // 片基反射光晕, 三次反弹

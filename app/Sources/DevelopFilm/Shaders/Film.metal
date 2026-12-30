@@ -30,6 +30,34 @@ kernel void filmExpose(texture2d<float, access::read> src [[texture(0)]],
     dst.write(float4(clamp(e * b * u.exposure, float3(0.0f), float3(60000.0f)), px.a), gid);
 }
 
+static inline float3 blurRow(texture2d<float, access::read> src, texture2d<float, access::read> weights, int radius, uint2 gid, int2 step) {
+    int2 last = int2(src.get_width(), src.get_height()) - 1;
+    float3 acc = float3(0.0f);
+    for (int i = -radius; i <= radius; ++i) {
+        int2 p = clamp(int2(gid) + i * step, int2(0), last);
+        acc += src.read(uint2(p)).rgb * weights.read(uint2(int(weights.get_width()) / 2 + i, 0)).x;
+    }
+    return acc;
+}
+/// 散射模糊的横向一遍; 纵向与混合在 filmScatterColumn 里一次做完
+kernel void filmScatterRow(texture2d<float, access::read> raw [[texture(0)]],
+                           texture2d<float, access::read> weights [[texture(1)]],
+                           texture2d<float, access::write> dst [[texture(2)]],
+                           constant int &radius [[buffer(0)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    dst.write(float4(blurRow(raw, weights, radius, gid, int2(1, 0)), 1.0f), gid);
+}
+kernel void filmScatterColumn(texture2d<float, access::read> raw [[texture(0)]],
+                        texture2d<float, access::read> row [[texture(1)]],
+                        texture2d<float, access::read> weights [[texture(2)]],
+                        texture2d<float, access::write> dst [[texture(3)]],
+                        constant DFFilmUniforms &u [[buffer(0)]],
+                        constant int &radius [[buffer(1)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    float4 r = raw.read(gid);
+    dst.write(float4(mix(r.rgb, blurRow(row, weights, radius, gid, int2(0, 1)), u.scatter), r.a), gid);
+}
+/// 半径大时用缩小后模糊的结果
 kernel void filmScatter(texture2d<float, access::read> raw [[texture(0)]],
                         texture2d<float, access::sample> blur [[texture(1)]],
                         texture2d<float, access::write> dst [[texture(2)]],
