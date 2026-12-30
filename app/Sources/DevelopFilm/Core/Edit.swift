@@ -5,7 +5,7 @@ import Foundation
 /// 滑块除注明外均为 -100...100 或 0...100。
 struct Edit: Codable, Hashable, Sendable {
     /// 数值含义的版本, 随编辑保存。含义变了就加一, 并在 `upgrade` 里换算旧值, 让已有照片保持原样。
-    static let currentModel = 2
+    static let currentModel = 3
     var model = currentModel
 
     // 影调与色彩
@@ -71,6 +71,8 @@ struct Edit: Codable, Hashable, Sendable {
         var format: Float = 36
         /// 0...100, 与未加胶片的画面混合
         var amount: Float = 100
+        /// 锐度与颗粒的标定。1 = 0.7.0 build 9 及以前, 2 = 按厂商数据表。旧照片保持 1, 重新选胶片或重置质感后换成新的。
+        var emulsion = 2
     }
     struct LUTLook: Codable, Hashable, Sendable { var name = ""; var amount: Float = 100 }
 
@@ -183,6 +185,8 @@ extension Edit {
                 self[keyPath: zone].hue = h >= 360 ? h - 360 : h
             }
         }
+        // 2 → 3: 新胶片按厂商数据标定; 已有的保留原来的锐度与颗粒
+        if old < 3 { film?.emulsion = 1 }
         model = Self.currentModel
     }
 

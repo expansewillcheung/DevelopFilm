@@ -68,7 +68,7 @@ typedef struct {
 
 typedef struct {
     matrix_float3x3 rgbToXYZ, xyzToRGB, couplers;
-    vector_float3 densityMax, paperMax, halation, scatter;
+    vector_float3 densityMax, paperMax, halation, scatter, grainScale;
     vector_float2 logE, paperLogE;
     float exposure;    // 2^胶片EV
     float printOffset; // log10

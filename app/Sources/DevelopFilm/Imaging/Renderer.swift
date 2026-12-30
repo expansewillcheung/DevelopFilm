@@ -65,7 +65,7 @@ final class Renderer: @unchecked Sendable {
     private static let log = Logger(subsystem: "DevelopFilm", category: "Renderer")
 
     private static let kernels = ["liquifyStamp", "warp", "resample", "guidePrep", "guideCoefficients", "skinPrep", "develop", "warpRelief", "lightShadow", "relight", "glowMix",
-                                  "filmExpose", "filmScatterRow", "filmScatterColumn", "filmScatter", "filmHalation", "filmInhibit", "filmDevelop", "noiseFill",
+                                  "filmExpose", "filmScatterRow", "filmScatterColumn", "filmScatter", "filmSpreadRow", "filmSpreadColumn", "filmHalation", "filmInhibit", "filmDevelop", "noiseFill",
                                   "finish", "histogram", "sharpnessStats"]
 
     private init() {
@@ -589,8 +589,8 @@ final class Renderer: @unchecked Sendable {
         let (w, h) = (src.width, src.height)
 
         // 1. 胶片曝光、乳剂内散射、光晕
-        struct LightKey: Hashable { var scene: [Int]; var width, height: Int; var film: String; var ev, halation, um: Float }
-        let lightKey = LightKey(scene: scene ?? [], width: w, height: h, film: look.film, ev: look.filmEV, halation: look.halation, um: um)
+        struct LightKey: Hashable { var scene: [Int]; var width, height: Int; var film: String; var emulsion: Int; var ev, halation, um: Float }
+        let lightKey = LightKey(scene: scene ?? [], width: w, height: h, film: look.film, emulsion: look.emulsion, ev: look.filmEV, halation: look.halation, um: um)
         var raw: MTLTexture
         if spatial, let hit = lane.light, hit.key == AnyHashable(lightKey) {
             raw = hit.raw
@@ -598,7 +598,16 @@ final class Renderer: @unchecked Sendable {
             (lane.light, lane.coupled) = (nil, nil)
             raw = try lane.scratch.get("raw0", w, h, .rgba16Float, device)
             try pass.run("filmExpose", [src, tables.exposureMap, raw], width: w, height: h) { $0.set(u, 0) }
-            if spatial, look.halation > 0, 12 / um > 0.35 {
+            if spatial, look.emulsion >= 2 {
+                let k = FilmCalibration.of(look.film)
+                let radius = k.radius(micronsPerPixel: um)
+                let core = k.weights(k.core, micronsPerPixel: um, radius: radius), wide = k.weights(k.wide, micronsPerPixel: um, radius: radius)
+                let a = try lane.scratch.get("scatterRow", w, h, .rgba16Float, device), b = try lane.scratch.get("scatterRowWide", w, h, .rgba16Float, device)
+                let out = try lane.scratch.get("raw1", w, h, .rgba16Float, device)
+                try pass.run("filmSpreadRow", [raw, a, b], width: w, height: h) { $0.set(Int32(radius), 0); $0.set(array: core, 1); $0.set(array: wide, 2) }
+                try pass.run("filmSpreadColumn", [raw, a, b, out], width: w, height: h) { $0.set(u, 0); $0.set(Int32(radius), 1); $0.set(array: core, 2); $0.set(array: wide, 3) }
+                raw = out
+            } else if spatial, look.halation > 0, 12 / um > 0.35 {
                 let out = try lane.scratch.get("raw1", w, h, .rgba16Float, device)
                 let sigma = 12 / um
                 if sigma < 4 {

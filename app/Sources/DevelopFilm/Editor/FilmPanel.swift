@@ -134,7 +134,7 @@ struct FilmPanel: View {
 
     private func isTuned(_ l: Edit.FilmLook) -> Bool {
         let d = Edit.FilmLook()
-        return (l.magenta, l.yellow, l.couplers, l.grain, l.halation, l.format) != (d.magenta, d.yellow, d.couplers, d.grain, d.halation, d.format)
+        return (l.magenta, l.yellow, l.couplers, l.grain, l.halation, l.format) != (d.magenta, d.yellow, d.couplers, d.grain, d.halation, d.format) || l.emulsion != d.emulsion
     }
 
     private func field<V>(_ path: WritableKeyPath<Edit.FilmLook, V>) -> Binding<V> {

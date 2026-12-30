@@ -57,6 +57,42 @@ kernel void filmScatterColumn(texture2d<float, access::read> raw [[texture(0)]],
     float4 r = raw.read(gid);
     dst.write(float4(mix(r.rgb, blurRow(row, weights, radius, gid, int2(0, 1)), u.scatter), r.a), gid);
 }
+/// 按厂商 MTF 标定的散射: 每层两个高斯, 逐通道权重不同, 一次横向、一次纵向做完
+kernel void filmSpreadRow(texture2d<float, access::read> raw [[texture(0)]],
+                          texture2d<float, access::write> coreOut [[texture(1)]],
+                          texture2d<float, access::write> wideOut [[texture(2)]],
+                          constant int &radius [[buffer(0)]],
+                          constant float4 *core [[buffer(1)]],
+                          constant float4 *wide [[buffer(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    int last = int(raw.get_width()) - 1, x = int(gid.x);
+    float3 c = raw.read(gid).rgb, a = c * core[0].rgb, b = c * wide[0].rgb;
+    for (int i = 1; i <= radius; ++i) {
+        float3 s = raw.read(uint2(max(x - i, 0), gid.y)).rgb + raw.read(uint2(min(x + i, last), gid.y)).rgb;
+        a += s * core[i].rgb;
+        b += s * wide[i].rgb;
+    }
+    coreOut.write(float4(a, 1.0f), gid);
+    wideOut.write(float4(b, 1.0f), gid);
+}
+kernel void filmSpreadColumn(texture2d<float, access::read> raw [[texture(0)]],
+                             texture2d<float, access::read> coreRow [[texture(1)]],
+                             texture2d<float, access::read> wideRow [[texture(2)]],
+                             texture2d<float, access::write> dst [[texture(3)]],
+                             constant DFFilmUniforms &u [[buffer(0)]],
+                             constant int &radius [[buffer(1)]],
+                             constant float4 *core [[buffer(2)]],
+                             constant float4 *wide [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    int last = int(raw.get_height()) - 1, y = int(gid.y);
+    float3 a = coreRow.read(gid).rgb * core[0].rgb, b = wideRow.read(gid).rgb * wide[0].rgb;
+    for (int i = 1; i <= radius; ++i) {
+        uint2 p = uint2(gid.x, max(y - i, 0)), q = uint2(gid.x, min(y + i, last));
+        a += (coreRow.read(p).rgb + coreRow.read(q).rgb) * core[i].rgb;
+        b += (wideRow.read(p).rgb + wideRow.read(q).rgb) * wide[i].rgb;
+    }
+    dst.write(float4(mix(a, b, u.scatter), raw.read(gid).a), gid);
+}
 /// 半径大时用缩小后模糊的结果
 kernel void filmScatter(texture2d<float, access::read> raw [[texture(0)]],
                         texture2d<float, access::sample> blur [[texture(1)]],
@@ -114,7 +150,7 @@ kernel void filmDevelop(texture2d<float, access::read> raw [[texture(0)]],
     float3 d = curveRow(curves, (e - u.logE.x) / (u.logE.y - u.logE.x), 1.0f);
 
     if (u.grain > 0.0f) {
-        float3 sigma = curveRow(curves, d / u.densityMax, 2.0f) * u.grain;
+        float3 sigma = curveRow(curves, d / u.densityMax, 2.0f) * u.grain * u.grainScale;
         float3 n = noise.read(uint2((gid.x + u.noiseX) % noise.get_width(), (gid.y + u.noiseY) % noise.get_height())).rgb;
         d = clamp(d + n * sigma, float3(kFilmMin), u.densityMax);
     }

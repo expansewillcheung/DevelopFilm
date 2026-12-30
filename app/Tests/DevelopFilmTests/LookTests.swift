@@ -36,6 +36,80 @@ final class LookTests: LibraryTestCase {
         return Feel(light: f.light / Float(p.count), warm: f.warm / Float(p.count))
     }
 
+    // MARK: 厂商标定
+
+    /// 拍一张正弦条纹, 量成片里还剩多少反差 (相对很粗的条纹), 应接近厂商公布的 MTF。
+    /// 135 画幅 6000 像素宽, 每像素 6 µm。
+    func testSharpnessFollowsTheDatasheet() async throws {
+        XCTAssertEqual(Set(FilmCalibration.table.keys), Set(FilmCatalog.films.map(\.id)), "每款胶片都要有标定")
+        func contrast(_ film: String, _ cyclesPerMM: Float) async throws -> SIMD3<Float> {
+            let w = 6000, h = 8, k = 2 * Float.pi * cyclesPerMM * 0.006
+            var px = [Float](repeating: 1, count: w * h * 4)
+            for i in 0..<w * h { for c in 0..<3 { px[i * 4 + c] = 0.184 * (1 + 0.1 * sin(k * Float(i % w))) } }
+            let s = RenderSource(texture: try makeTable(Renderer.shared.device, px, w, h), fullSize: CGSize(width: w, height: h), isRaw: true)
+            var e = Edit.neutral
+            var look = EditSession.defaultLook(try XCTUnwrap(FilmCatalog.profile(film)))
+            look.grain = 0
+            e.film = look
+            let p = try await render(s, e, size: CGSize(width: w, height: h))
+            var (a, b, m) = (SIMD3<Double>.zero, SIMD3<Double>.zero, SIMD3<Double>.zero)
+            for x in 1000..<5000 {
+                let q = p[4 * w + x], v = SIMD3(Double(q.x), Double(q.y), Double(q.z)), t = Double(k) * Double(x)
+                a += v * sin(t); b += v * cos(t); m += v
+            }
+            return SIMD3<Float>((a * a + b * b).squareRoot() / m)
+        }
+        // 公布值: 30 与 50 线对/毫米, R/G/B, 从数据表曲线读图; 只公布一条曲线的三层相同
+        let published: [String: (SIMD3<Float>, SIMD3<Float>)] = [
+            "fujifilm_c200": ([82, 82, 82], [58, 58, 58]),
+            "fujifilm_pro_400h": ([74, 74, 74], [51, 51, 51]),
+            "fujifilm_provia_100f": ([68, 68, 68], [34.5, 34.5, 34.5]),
+            "fujifilm_velvia_100": ([65, 65, 65], [45, 45, 45]),
+            "fujifilm_xtra_400": ([82, 82, 82], [58, 58, 58]),
+            "kodak_ektachrome_100": ([45, 62, 70], [23, 37, 46]),
+            "kodak_ektar_100": ([62, 82, 74], [29, 54, 54]),
+            "kodak_kodachrome_64": ([65, 65, 65], [30, 30, 30]),
+            "kodak_portra_160": ([59, 90.5, 75], [31, 67, 55]),
+            "kodak_portra_400": ([65, 88, 88], [39, 61, 64]),
+            "kodak_portra_800": ([56, 88, 88], [30.5, 57, 67]),
+            "kodak_verita_200d": ([54, 78, 66], [26, 45, 38.5]),
+            "kodak_vision3_200t": ([66, 86, 93.5], [34, 55, 67]),
+            "kodak_vision3_250d": ([57, 76, 84], [31, 53, 62]),
+            "kodak_vision3_500t": ([57.5, 79, 86.5], [32.5, 52.5, 59]),
+            "kodak_vision3_50d": ([57, 69, 61], [31, 42, 39]),
+        ]
+        var errors: [Float] = []
+        for (film, (at30, at50)) in published.sorted(by: { $0.key < $1.key }) {
+            let base = try await contrast(film, 0.5)
+            for (f, want) in [(Float(30), at30), (50, at50)] {
+                let got = try await contrast(film, f) / base * 100
+                print("MTF \(film) \(f): 公布 \(want) 实测 \(got)")
+                for c in 0..<3 { XCTAssertEqual(got[c] / want[c], 1, accuracy: 0.21, "\(film) \(f) 通道 \(c)"); errors.append(abs(got[c] / want[c] - 1)) }
+            }
+        }
+        XCTAssertLessThan(errors.reduce(0, +) / Float(errors.count), 0.08, "平均误差")
+    }
+
+    /// 颗粒强度按 FilmCalibration 缩放: 均匀灰上新旧两种标定的噪点之比就是标定系数
+    func testGrainFollowsTheCalibration() async throws {
+        func noise(_ film: String, _ emulsion: Int) async throws -> Float {
+            let n = 256
+            let s = RenderSource(texture: try makeTable(Renderer.shared.device, [Float](repeating: 0.184, count: n * n * 4), n, n), fullSize: CGSize(width: n, height: n), isRaw: true)
+            var e = Edit.neutral
+            var look = EditSession.defaultLook(try XCTUnwrap(FilmCatalog.profile(film)))
+            (look.emulsion, look.format) = (emulsion, 3) // 约 12 µm/像素
+            e.film = look
+            let p = try await render(s, e, size: CGSize(width: n, height: n)).map { log(max($0.y, 1e-5)) }
+            let m = p.reduce(0, +) / Float(p.count)
+            return (p.reduce(0) { $0 + ($1 - m) * ($1 - m) } / Float(p.count)).squareRoot()
+        }
+        for film in ["fujifilm_xtra_400", "kodak_kodachrome_64", "kodak_portra_800", "kodak_ektar_100"] {
+            let (new, old) = (try await noise(film, 2), try await noise(film, 1))
+            print("颗粒 \(film): \(new / old), 标定 \(FilmCalibration.of(film).grain.y)")
+            XCTAssertEqual(new / old / FilmCalibration.of(film).grain.y, 1, accuracy: 0.06, film)
+        }
+    }
+
     // MARK: 追色
 
     private func ramp(_ name: String, _ tint: SIMD3<Float>, _ lo: Float, _ hi: Float) throws -> URL {

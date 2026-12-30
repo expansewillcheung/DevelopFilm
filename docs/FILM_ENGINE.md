@@ -18,7 +18,7 @@
 ## 计算流程
 
 1. **曝光**：场景线性 Rec.2020 转到胶片的参考光源，查表得到三层感光量
-2. **散射**：乳剂内的散射，高斯近似，σ 为 12 µm，分辨率不足以看出时跳过
+2. **散射**：乳剂内的散射，每层两个高斯，宽窄与比例按各款胶片公布的 MTF 拟合。旧编辑仍用一个 12 µm 高斯
 3. **光晕**：光线从片基反射造成的溢光，三个高斯叠加，静态片 σ 以 65 µm 为基准，电影卷 50 µm，按有无防光晕层取不同强度
 4. **偶联剂**：显影时各层互相抑制，并向周围扩散，带来色彩分离与边缘对比
 5. **显影与颗粒**：查密度曲线，再加上按密度计算幅度的噪声
@@ -57,7 +57,7 @@
 - 33³ 查找表用三线性插值，曝光色度图用双线性插值
 - 颗粒由逐像素随机抽样改为解析方差加高斯噪声，强度 1 等于上游默认。0.7.0 build 8 及以前偏强 2.24 倍，旧编辑读取时会换算，外观不变
 - 光晕与偶联剂扩散用高斯近似；偶联剂的长尾只用一个高斯
-- 乳剂散射的权重减半，扩散范围偏窄
+- 乳剂散射与颗粒强度按厂商数据逐款标定，不用上游的统一参数，见[与真实胶片比](#与真实胶片比)
 - 没有相纸眩光、扫描锐化和自动曝光
 - 输出端不使用 CAM16-UCS 色域压缩，改为在 Display P3 内向同亮度的灰收拢
 - 增加了「胶片强度」和「印相反差」
@@ -79,21 +79,27 @@
 
 ## 与真实胶片比
 
-2026-12-30 与厂商公布的数据表对照。特性曲线、感光度本来就取自数据表，再比只能说明没抄错，不算证据。
+build 10 起，每款胶片的锐度与颗粒按厂商数据表标定，数值在 `Core/FilmCalibration.swift`。特性曲线、感光度本来就取自数据表，不需要再调。
 
-| 项目 | 结果 | 依据 |
+| 项目 | 标定后 | 依据 |
 |---|---|---|
-| 颗粒粗细，反转片 | 吻合：4 款算出 8.1–9.1，公布 8–10 | 48 µm 圆孔的 RMS 颗粒度 |
-| 颗粒粗细，电影负片 | 大致吻合：多数在公布值的 1.0–1.5 倍，500T 蓝层只有 0.65 倍 | 从曲线图读数，误差约 10% |
-| 胶片之间的颗粒差别 | 偏小：500T 与 50D 的蓝层公布值差 2.4 倍，这里只差 1.1 倍 | 同上 |
-| 锐度 | 偏锐：9 款平均，30 线对/毫米处是公布值的 1.6 倍，50 处是 2.5 倍 | MTF 曲线，图读误差约 5–10% |
+| 锐度 | 在成片上量，16 款 30 与 50 线对/毫米处平均误差 5.6%，最大 20%（build 9 在 50 处约为公布值的 2.5 倍） | 数据表的 MTF 曲线，读图误差约 5–10% |
+| 颗粒，反转片与富士负片 | 按公布的单一数值缩放：Velvia、Provia、E100 为 8，Kodachrome 64 为 10，三款富士负片为 4 | 48 µm 圆孔的 RMS 颗粒度 ×1000 |
+| 颗粒，电影负片与 Verita | 三层分别缩放到公布曲线，取净密度 0.5、1.0、1.5 三处的平均，单独一处最多差 29% | 粒度曲线，读图误差约 10% |
+| 颗粒，柯达照相负片 | **推算**：以 Portra 400 不变为基准，按 Print Grain Index 的差换算，22 个单位算一倍 | 柯达不公布这些胶片的 RMS，并说明两种指标不能直接换算 |
 | 色彩、反差、光晕 | 无法判断 | 没有找到真实胶片的色卡实测或光晕实测 |
 
-锐度偏高来自较弱的乳剂散射。换成上游的散射，50 线对/毫米处约为公布值的 1.1 倍。上游的散射本就参照实测 MTF 设定，所以它相符不算完全独立的证据。
+没有厂商数据、用替代值的：
 
-这些值按公式计算，不是量成片得来的，也不含镜头与扫描。与冲印扫描件的直接对比还没有做过。
+- Gold 200、UltraMax 400 没有公布 MTF，取 Portra 160、400、800 与 Ektar 100 的平均
+- Portra 800 的两种增感版本没有单独的 MTF，以未增感的曲线为准
+- 富士与 Kodachrome 只公布一条 MTF 曲线，三层用同一目标
 
-来源：[Velvia 100](https://archive.org/download/manualsonline-id-8a2be063-a576-9414-fd21-a085127eed70/8a2be063-a576-9414-fd21-a085127eed70.pdf)、[Provia 100F](https://asset.fujifilm.com/www/jp/files/2025-09/4fc51a5c0951d8692af25e0792e464de/datasheet_provia100f_01.pdf)、[Ektachrome E100](https://cdn.shopify.com/s/files/1/0339/5113/files/e4000_ektachrome_100.pdf)、[Kodachrome 64](https://125px.com/docs/film/kodak/e88-2009_06.pdf)、[Portra 400](https://125px.com/docs/film/kodak/e4050_portra_400-2016.pdf)、[Vision3 50D](https://juneleung.github.io/filmdoc/Kodak/CrNeg/5203_ti2657.pdf)、[250D](https://www.kodak.com/content/products-brochures/Film/VISION3-250D-Technical-Data-EN.pdf)、[500T](https://juneleung.github.io/filmdoc/Kodak/CrNeg/5219-Vision3-500T-tech.pdf)
+散射标定时已计入光晕（强度 1）与偶联剂的边缘增强（强度 1），改动这两个滑块会偏离公布值。照片本身的镜头与传感器模糊会叠加在上面，所以成片比同一镜头直接拍胶片略柔。颗粒随密度的变化仍沿用上游，单一密度处可能有偏差。与冲印扫描件的直接对比还没有做过。
+
+编辑里的 `emulsion` 记录用哪套标定：1 是 build 9 及以前，2 是厂商数据。旧编辑读取时记为 1，渲染结果与 build 9 逐位相同；重新选胶片或重置「滤色与质感」后换成 2。
+
+来源：[Velvia 100](https://archive.org/download/manualsonline-id-8a2be063-a576-9414-fd21-a085127eed70/8a2be063-a576-9414-fd21-a085127eed70.pdf)、[Provia 100F](https://asset.fujifilm.com/www/jp/files/2025-09/4fc51a5c0951d8692af25e0792e464de/datasheet_provia100f_01.pdf)、[Ektachrome E100](https://cdn.shopify.com/s/files/1/0339/5113/files/e4000_ektachrome_100.pdf)、[Kodachrome 64](https://125px.com/docs/film/kodak/e88-2009_06.pdf)、[Portra 400](https://125px.com/docs/film/kodak/e4050_portra_400-2016.pdf)、[Vision3 50D](https://juneleung.github.io/filmdoc/Kodak/CrNeg/5203_ti2657.pdf)、[250D](https://www.kodak.com/content/products-brochures/Film/VISION3-250D-Technical-Data-EN.pdf)、[500T](https://juneleung.github.io/filmdoc/Kodak/CrNeg/5219-Vision3-500T-tech.pdf)、[200T](https://www.kodak.com/content/products-brochures/Film/VISION-200T-Technical-Data_ES.pdf)、[Verita 200D](https://www.kodak.com/content/pdfs/motion/KODAK-VERITA-200D-5206-7206-technical-information.pdf)、[Portra 160](https://www.kodakprofessional.com/sites/default/files/2025-07/e4051.pdf)、[Portra 800](https://cdn.shopify.com/s/files/1/0339/5113/files/e4040_portra_800.pdf)、[UltraMax 400](https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/E7023_max_400.pdf)、[C200](https://asset.fujifilm.com/master/emea/files/2020-10/98c3d5087c253f51c132a5d46059f131/films_c200_datasheet_01.pdf)。500T 数据表的 R、B 标注与柯达其他胶片相反，按标反处理
 
 ### 速度
 
@@ -106,6 +112,8 @@
 | 渲染胶片（仅 GPU） | 17.0 ms | 15.9 ms |
 
 build 9 又把散射的两步合并，改胶片曝光或光晕时 GPU 时间从 14.8 ms 降到 13.3 ms（2880×1920）。与合并前相比，99.9% 的像素差别不到 0.5/255，个别像素最大约 4/255。
+
+build 10 按厂商数据标定散射后，同一操作为 13.7 ms，导出 24MP 约慢 5%（只算渲染，不含解码与编码）。
 
 完整对照见[测试报告](../TEST_REPORT.md)。
 

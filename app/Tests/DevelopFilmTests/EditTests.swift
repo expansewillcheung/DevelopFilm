@@ -44,6 +44,11 @@ final class EditTests: TestCase {
         XCTAssertEqual(Edit(json: #"{"film":{"film":"kodak_ektar_100"}}"#).film?.grain ?? 0, 2.24, accuracy: 1e-4, "缺省的颗粒也是旧强度")
         XCTAssertEqual(Edit(json: e.json), e, "只换算一次")
         XCTAssertEqual(Edit(json: "{}"), .neutral)
+        XCTAssertEqual(e.film?.emulsion, 1, "已有照片保留原来的锐度与颗粒")
+        let build9 = Edit(json: #"{"model":2,"film":{"film":"kodak_ektar_100","grain":1}}"#)
+        XCTAssertEqual(build9.film?.emulsion, 1)
+        XCTAssertEqual(build9.film?.grain, 1, "build 9 的颗粒已是新单位")
+        XCTAssertEqual(Edit.FilmLook().emulsion, 2, "新套用的胶片按厂商数据")
         // 自动调整与追色给出的部分字段已经是新数值
         var n = Edit.neutral
         n.merge(["gradeShadows": ["hue": 60.0, "amount": 40.0]])
