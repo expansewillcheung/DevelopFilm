@@ -41,6 +41,22 @@ final class AnalysisTests: TestCase {
         XCTAssertTrue(cells[under]?.issues.contains(.underexposed) == true)
     }
 
+    /// 回归: 经典检测器会同步等待系统后台任务, 曾占满并发线程而永久卡死 (没有神经引擎的机器)
+    func testClassicDetectorDoesNotHangWhenManyRunAtOnce() throws {
+        let image = try XCTUnwrap(ImageSupport.thumbnail(try TestData.small("burst-1.jpg"), pixel: 1600))
+        let done = expectation(description: "全部完成")
+        Task.detached {
+            let found = await withTaskGroup(of: Int.self) { g in
+                for _ in 0..<48 { g.addTask { await FaceAnalyzer.classic(image, limit: 24).count } }
+                return await g.reduce(into: Set<Int>()) { $0.insert($1) }
+            }
+            XCTAssertEqual(found.count, 1, "同一张图每次结果应相同")
+            XCTAssertNotEqual(found, [0], "应找到人脸")
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 60)
+    }
+
     /// 特征相似度要能把连拍与「构图相似的不同人」分开, 阈值见 core/src/cull.rs 的 same_burst
     func testSimilaritySeparatesBurstFromLookalikes() async throws {
         func print(_ u: URL) async throws -> [Float] {
