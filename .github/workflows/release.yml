@@ -1,0 +1,100 @@
+name: release
+# 在 GitHub 上编译、测试、打包 DMG, 并发布 Release。版本号取自 app/Info.plist, 说明取自 CHANGELOG.md
+#   发布: Actions › release › Run workflow, 分支选 main 并勾选「发布」; 或推送标签 v<版本号>
+#   试打包: 不勾选「发布」, 或在 PR 里改动打包脚本。DMG 在该次运行页面底部下载, 保留 7 天
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", "scripts/build.sh", "scripts/dmg.sh", "scripts/release-notes.sh"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 发布 (不勾选则只打包)
+        type: boolean
+        default: false
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: 核对版本号
+        id: version
+        env:
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish == true }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          v=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" app/Info.plist)
+          [[ $v =~ ^[0-9]+(\.[0-9]+)+$ ]] || fail "版本号格式不对: $v"
+          scripts/release-notes.sh "$v" - - >/dev/null || fail "CHANGELOG.md 里没有 $v 的更新记录"
+          if [[ $GITHUB_REF == refs/tags/* ]]; then
+            [[ $GITHUB_REF_NAME == "v$v" ]] || fail "标签 $GITHUB_REF_NAME 与 Info.plist 的版本 $v 不一致"
+          elif [[ $PUBLISH == true ]]; then
+            [[ $GITHUB_REF == refs/heads/main ]] || fail "只能从 main 发布, 当前是 $GITHUB_REF"
+            refs=$(git ls-remote --tags origin "refs/tags/v$v") || fail "读不到远端标签"
+            [[ -z $refs ]] || fail "v$v 已经存在, 请先提高 app/Info.plist 的版本号"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Metal 工具链
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Rust 测试
+        run: cargo test --release --locked --manifest-path core/Cargo.toml
+      - name: 编译并打包
+        run: scripts/dmg.sh
+      - name: 检查安装包里的应用
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mnt=$RUNNER_TEMP/dmg
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "build/DevelopFilm-$VERSION.dmg"
+          trap 'hdiutil detach "$mnt" -force' EXIT
+          codesign --verify --deep --strict --verbose=2 "$mnt/DevelopFilm.app"
+          [[ -L $mnt/Applications ]]
+          DEVELOPFILM_HOME="$RUNNER_TEMP/home" "$mnt/DevelopFilm.app/Contents/MacOS/DevelopFilm" --self-test
+      - name: 校验值与说明
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dmg=DevelopFilm-$VERSION.dmg
+          mkdir -p build/release && mv "build/$dmg" build/release/
+          cd build/release
+          shasum -a 256 "$dmg" > "$dmg.sha256"
+          ../../scripts/release-notes.sh "$VERSION" "$dmg" "$(cut -d' ' -f1 "$dmg.sha256")" > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DevelopFilm-dmg
+          path: build/release
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: package
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 只有这一步能写仓库
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DevelopFilm-dmg
+      - name: 创建 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          sha256sum -c "DevelopFilm-$VERSION.dmg.sha256"
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "DevelopFilm $VERSION" --notes-file notes.md \
+            "DevelopFilm-$VERSION.dmg" "DevelopFilm-$VERSION.dmg.sha256"
