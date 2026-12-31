@@ -301,6 +301,28 @@ final class Catalog: @unchecked Sendable {
     private let lock = NSLock()
     private var notifyPending = false
 
+    /// 侧栏各部分依据的数据写过几次。数字没变就不必重新统计
+    struct Stamp: Equatable, Sendable { var counts = 0, people = 0, albums = 0, tags = 0 }
+    private var _stamp = Stamp()
+    /// 要在查询之前读取: 写入先落库再改数字, 查询期间的写入会让下次重新统计
+    var stamp: Stamp { lock.withLock { _stamp } }
+    private func wrote(_ op: String) {
+        lock.withLock {
+            switch op {
+            // 只读, 或不改变内容
+            case "detail", "edit", "pending", "unreachable", "check", "paths", "stale_faces", "twins", "counts", "people", "albums", "tags", "choose", "backup", "compact": return
+            // 只改照片自身的标记、编辑与评判, 与人物、相簿、主题无关
+            case "rate", "save_edit", "accept_suggestions", "judge", "skip_analysis", "requeue", "reset_analysis": break
+            case "save_analysis": _stamp.people += 1; _stamp.tags += 1
+            case "rename_person", "merge_people", "assign_faces", "remove_from_person", "restore_people", "cluster": _stamp.people += 1
+            case "create_album", "rename_album", "delete_album", "add_to_album", "remove_from_album": _stamp.albums += 1
+            // 导入、移到废纸篓、删除等, 以及以后新增的操作: 全部重新统计
+            default: _stamp.people += 1; _stamp.albums += 1; _stamp.tags += 1
+            }
+            _stamp.counts += 1
+        }
+    }
+
     init(url: URL) throws {
         var error: UnsafeMutablePointer<CChar>?
         guard let h = df_catalog_open(url.path(percentEncoded: false), &error) else {
@@ -555,7 +577,9 @@ final class Catalog: @unchecked Sendable {
         // NaN 会让 JSONSerialization 抛 Objective-C 异常直接崩溃, 必须先检查
         guard JSONSerialization.isValidJSONObject(request) else { throw CatalogError(message: "请求包含无效数值") }
         let json = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+        let name = request["op"] as? String ?? "", op = name == "mark" && request["trashed"] == nil ? "rate" : name
         return try await onQueue { [self] in
+            defer { wrote(op) }
             guard let p = df_catalog_call(handle, json) else { throw CatalogError(message: "图库内部错误") }
             defer { df_string_free(p) }
             return Data(bytes: p, count: strlen(p))
