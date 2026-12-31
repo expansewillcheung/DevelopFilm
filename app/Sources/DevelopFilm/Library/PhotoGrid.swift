@@ -8,7 +8,6 @@ struct PhotoGrid: NSViewRepresentable {
     let focused: Int64?
     let size: Double
     let newAlbum: () -> Void
-    let delete: () -> Void
 
     /// 打开单张再返回时复用同一个网格: 不必重建可见单元格, 滚动位置也原样保留
     private static let shared = Coordinator()
@@ -43,7 +42,7 @@ struct PhotoGrid: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        (context.coordinator.newAlbum, context.coordinator.delete) = (newAlbum, delete)
+        context.coordinator.newAlbum = newAlbum
         context.coordinator.update(revision: revision, selection: selection, focused: focused, size: size)
     }
 
@@ -57,7 +56,6 @@ struct PhotoGrid: NSViewRepresentable {
         weak var view: GridView?
         var scroll: NSScrollView?
         var newAlbum: () -> Void = {}
-        var delete: () -> Void = {}
         private var cells: [AssetCell] = []
         private var revision = -1
         private var selection: Set<Int64> = []
@@ -244,7 +242,7 @@ struct PhotoGrid: NSViewRepresentable {
                 add("恢复", "arrow.uturn.backward") { s.trash(restore: true) }
                 add("在访达中显示", "folder", key: "r", [.command, .shift]) { s.revealInFinder() }
                 menu.addItem(.separator())
-                add("删除…", "trash.slash") { [weak self] in self?.delete() }
+                add("删除…", "trash.slash") { s.askToDelete() }
                 return menu
             }
             let chosen = s.targets.compactMap { s.cell($0) }

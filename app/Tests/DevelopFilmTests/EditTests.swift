@@ -174,6 +174,8 @@ final class MissingOriginalTests: TestCase {
     /// 导入后删掉原文件, 等会话报告打不开
     private func openMissing(_ edit: Edit? = nil) async throws -> (EditSession, AssetDetail) {
         let d = try await importOne(TestData.small("burst-3.jpg"))
+        // 公用图库里不留下读不到的照片, 别的用例会数它
+        addTeardownBlock { try await Catalog.shared.remove([d.id], moveFilesToTrash: false) }
         if let edit { try await Catalog.shared.saveEdit(edit, for: [d.id]) }
         try FileManager.default.removeItem(at: d.url)
         LibraryStore.shared.errorMessage = nil

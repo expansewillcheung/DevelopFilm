@@ -80,7 +80,7 @@ struct LibraryView: View {
         } else if store.cells.isEmpty {
             empty
         } else {
-            PhotoGrid(revision: store.revision, selection: store.selection, focused: store.focused, size: store.gridSize) { albumName = ""; newAlbum = true } delete: { confirmDelete = true }
+            PhotoGrid(revision: store.revision, selection: store.selection, focused: store.focused, size: store.gridSize) { albumName = ""; newAlbum = true }
                 .ignoresSafeArea(.container, edges: .top)
         }
     }

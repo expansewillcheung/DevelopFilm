@@ -75,6 +75,8 @@ build/DevelopFilm.app/Contents/MacOS/DevelopFilm
 
 照片文件夹里要有 `burst-1.jpg`、`burst-2-blur.jpg`、`burst-3.jpg`、`over.jpg`，以及一对同名的 RAW 与 JPEG，否则对应的检查会失败。连拍样片要写入相机机型，没有机型的照片不按连拍归组。制作方法见 [`build.yml`](../.github/workflows/build.yml) 的「准备巡检照片」。
 
+`\` 与 `⌘\` 的按键检查要求应用在最前面。锁屏时会跳过并说明，要解锁后再跑一遍。
+
 全部通过时退出码为 0，有失败时为 1，缺少必填变量时为 2。
 
 ## 持续集成
