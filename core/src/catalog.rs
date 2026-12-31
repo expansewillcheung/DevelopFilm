@@ -1103,7 +1103,7 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             let mut n = 0;
             for i in &items {
                 // 那个文件已是图库里的另一张, 只是大小写不同: 两条记录指向同一个文件的话, 删一张会带走另一张
-                if known_by_other_case(c, &i.path)? {
+                if known_by_other_case(c, &i.path)?.is_some() {
                     continue;
                 }
                 n += up.execute(params![i.path, i.name, stem(&i.path), i.id])?;
