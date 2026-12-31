@@ -328,6 +328,14 @@ final class Catalog: @unchecked Sendable {
     }
 
     func detail(_ id: Int64) async throws -> AssetDetail? { try await call(["op": "detail", "id": id]) }
+    /// 合并显示时被 RAW 隐藏的同名 JPEG/HEIF
+    func hiddenTwins(of id: Int64) async throws -> [AssetDetail] {
+        guard AssetFilter.mergesPairs else { return [] }
+        let ids: [Int64] = try await call(["op": "twins", "ids": [id]])
+        var out: [AssetDetail] = []
+        for t in ids where t != id { if let d = try await detail(t) { out.append(d) } }
+        return out
+    }
     func counts() async throws -> LibraryCounts { try await call(["op": "counts", "pairs": AssetFilter.mergesPairs]) }
     func people() async throws -> [Person] { try await call(["op": "people", "pairs": AssetFilter.mergesPairs]) }
     func albums() async throws -> [Album] { try await call(["op": "albums", "pairs": AssetFilter.mergesPairs]) }
