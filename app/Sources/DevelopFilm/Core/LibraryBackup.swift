@@ -75,7 +75,9 @@ enum LibraryBackup {
 
     /// 每天一份; 空图库不备份, 以免挤掉有用的旧备份
     static func daily() async throws {
-        guard isDue(in: Catalog.supportDirectory), try await Catalog.shared.counts().all > 0 else { return }
+        guard isDue(in: Catalog.supportDirectory) else { return }
+        let n = try await Catalog.shared.counts()
+        guard n.all + n.trash > 0 else { return }
         try await make()
     }
 
@@ -282,6 +284,7 @@ enum LibraryBackup {
             onStep?()
         }
         clear(cache) // 在删掉 record 之前: 中断后重做时会再清一次
+        try? fm.removeItem(at: support.appending(path: "analyzing.json")) // 按照片编号记的崩溃次数, 换了图库就对不上了
         let mark = support.appending(path: marker)
         if fm.fileExists(atPath: mark.path) { try fm.removeItem(at: mark); onStep?() }
         try fm.removeItem(at: r)
