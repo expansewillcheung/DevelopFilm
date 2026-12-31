@@ -68,6 +68,20 @@ final class BackupTests: FileTestCase {
         return s
     }
 
+    // MARK: 打开
+
+    func testPreloadIsHarmless() throws {
+        let u = dir.appending(path: "x.db")
+        LibraryBackup.preload(u)
+        XCTAssertFalse(fm.fileExists(atPath: u.path))
+        for size in [0, 1, 5 << 20 + 7] {
+            let d = Data(repeating: 0x5a, count: size)
+            try d.write(to: u)
+            LibraryBackup.preload(u)
+            XCTAssertEqual(try Data(contentsOf: u), d)
+        }
+    }
+
     // MARK: 恢复
 
     func testRestoreBringsEverythingBack() async throws {

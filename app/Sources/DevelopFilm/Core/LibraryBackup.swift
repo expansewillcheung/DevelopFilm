@@ -145,6 +145,7 @@ enum LibraryBackup {
             return try recover(gone ? "找不到图库数据库文件" : "图库数据库变成了空文件", &none, in: support, cache, readable: false)
         }
         // 损坏常常只在某一页, 打开时不报错, 用到那一页才出错, 所以必须主动检查
+        preload(db)
         var partial: Catalog?
         for _ in 0..<2 { // 重新打开再查一次, 两次都坏才算数
             partial = nil
@@ -293,6 +294,24 @@ enum LibraryBackup {
     }
 
     private static func size(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.resolvingSymlinksInPath().path))?[.size] as? Int) ?? 0 }
+
+    /// 把整个文件顺序读进系统缓存。逐页检查会跳着读遍全部页, 不在缓存里时比顺序读慢十倍以上 (600 MB 的图库约 5 秒对 0.5 秒)。
+    /// 只读且不管读错: 好坏仍由随后的检查判断。在打开数据库之前调用: 按 POSIX 规则, 同一进程关闭这个文件的描述符会放掉 SQLite 在它上面的锁。
+    /// 超过内存四分之一的部分不读, 以免把刚读进来的又挤出去
+    static func preload(_ db: URL) {
+        let f = Darwin.open(db.path, O_RDONLY)
+        guard f >= 0 else { return }
+        defer { close(f) }
+        var info = stat()
+        guard fstat(f, &info) == 0 else { return }
+        let block = 1 << 20, lanes = 4
+        let blocks = (min(Int(info.st_size), Int(ProcessInfo.processInfo.physicalMemory / 4)) + block - 1) / block
+        DispatchQueue.concurrentPerform(iterations: min(lanes, blocks)) { lane in
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: block, alignment: 16384)
+            defer { buffer.deallocate() }
+            for i in stride(from: lane, to: blocks, by: lanes) where pread(f, buffer, block, off_t(i * block)) < 0 { return }
+        }
+    }
 
     /// 确认内容已写到磁盘, 而不只是在缓存里
     private static func flush(_ u: URL) throws {

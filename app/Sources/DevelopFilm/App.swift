@@ -40,6 +40,7 @@ struct DevelopFilmApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var keyMonitor: Any?
     private var pressure: DispatchSourceMemoryPressure?
+    private var idleTrim: IdleTrim?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -58,6 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         source.resume()
         pressure = source
+        idleTrim = IdleTrim()
+        idleTrim?.watch()
         Task { @MainActor in
             await LibraryStore.shared.reload()
             if let n = Catalog.openNote { LibraryStore.shared.inform("图库数据库", n) }
@@ -88,6 +91,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension FocusedValues {
     /// 设置或快捷键窗口在最前时为 true, 这时菜单不应改动图库。标在辅助窗口上: 万一取不到值, 菜单照常可用, 而不是全部失效
     @Entry var isHelperWindow: Bool?
+}
+
+/// 回到图库一段时间后归还单张视图占用的内存 (实测约 0.9 GB)。
+/// 渲染的中间纹理很快就能重建, 先放; 解码结果重做一张 RAW 要两秒, 留久一些, 方便来回看同一张。
+@MainActor final class IdleTrim {
+    private let steps: [(after: Duration, trim: () -> Void)]
+    private let isBusy: @MainActor () -> Bool
+    private var task: Task<Void, Never>?
+
+    init(steps: [(after: Duration, trim: () -> Void)] = [(.seconds(10), { Renderer.shared.trimCaches() }), (.seconds(110), { RawDecoder.shared.trimCaches() })],
+         isBusy: @escaping @MainActor () -> Bool = { LibraryStore.shared.openAsset != nil || LibraryStore.shared.batch != nil }) {
+        (self.steps, self.isBusy) = (steps, isBusy)
+    }
+
+    /// 打开或关闭照片、批量任务开始或结束时重新计时
+    func watch() {
+        task?.cancel()
+        let busy = withObservationTracking { isBusy() } onChange: { [weak self] in Task { @MainActor in self?.watch() } }
+        guard !busy, wasBusy else { wasBusy = busy || wasBusy; return }
+        task = Task { [steps] in
+            for s in steps {
+                try? await Task.sleep(for: s.after)
+                guard !Task.isCancelled else { return }
+                s.trim()
+            }
+            wasBusy = false
+        }
+    }
+    /// 上次清理后又打开过照片; 否则没有可清的
+    private var wasBusy = false
 }
 
 struct LibraryCommands: Commands {
