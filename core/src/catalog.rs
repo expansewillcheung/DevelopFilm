@@ -361,13 +361,19 @@ const HIDDEN_TWIN: &str = "(a.raw=0 AND EXISTS(SELECT 1 FROM assets r WHERE r.st
 /// 相簿、人物、批次里: 只有同名 RAW 也在同一范围时才隐藏 JPEG, 否则这张照片会两头都看不到
 fn hidden_twin_in(scope: &str) -> Option<String> {
     let member = match scope {
-        "album" => "r.id IN (SELECT asset FROM album_assets WHERE album=?)",
-        "person" => "r.id IN (SELECT asset FROM faces WHERE person=?)",
+        // +r.id: 按文件名找同名 RAW 再看在不在范围里; 不加时 SQLite 会对每张 JPEG 把整个相簿试一遍
+        "album" => "+r.id IN (SELECT asset FROM album_assets WHERE album=?)",
+        "person" => "+r.id IN (SELECT asset FROM faces WHERE person=?)",
         "batch" => "r.batch=?",
         _ => return None,
     };
     Some(format!("(a.raw=0 AND EXISTS(SELECT 1 FROM assets r WHERE r.stem=a.stem AND r.raw=1 AND r.trashed=a.trashed AND {member}))"))
 }
+
+/// 名字里含有搜索词 (第一个参数) 或译名对得上 (第二个参数, JSON 数组) 的主题。
+/// 逐个跳到下一个不同的标签, 只比较几百个标签名, 不必把每张照片的每个标签都比一遍
+const MATCHING_TAGS: &str = "WITH RECURSIVE d(x) AS (SELECT min(tag) FROM tags UNION ALL SELECT (SELECT min(tag) FROM tags WHERE tag>x) FROM d WHERE x IS NOT NULL) \
+    SELECT x FROM d WHERE x LIKE ? ESCAPE '\\' UNION SELECT value FROM json_each(?)";
 
 /// 合并显示时, 对 RAW 的操作同时作用于被隐藏的同名文件。
 /// 只有两者同在图库或同在废纸篓时才算一对: 删除废纸篓里的 RAW 不能带走图库里的 JPEG
@@ -383,6 +389,8 @@ fn with_twins(c: &Connection, ids: Vec<i64>, pairs: bool) -> R<Vec<i64>> {
 pub struct Catalog {
     write: Mutex<Connection>,
     read: Mutex<Connection>,
+    /// 侧栏的统计 (人物、相簿、主题、计数) 单独用一个连接, 网格与单张查询不必排在它们后面
+    side: Mutex<Connection>,
     path: std::path::PathBuf,
 }
 
@@ -760,9 +768,12 @@ impl Catalog {
         migrate(&mut w)?;
         people_columns(&w)?;
         recheck_eyes(&w)?;
-        let r = connect(path)?;
-        r.execute_batch("PRAGMA query_only=ON;")?;
-        Ok(Catalog { write: Mutex::new(w), read: Mutex::new(r), path: path.into() })
+        let reader = || -> R<_> {
+            let r = connect(path)?;
+            r.execute_batch("PRAGMA query_only=ON;")?;
+            Ok(Mutex::new(r))
+        };
+        Ok(Catalog { read: reader()?, side: reader()?, write: Mutex::new(w), path: path.into() })
     }
 
     pub fn query(&self, f: &Filter) -> R<Vec<Cell>> {
@@ -817,7 +828,7 @@ impl Catalog {
             args.push(f.tag.clone().into());
         }
         for w in f.text.split_whitespace() {
-            q += " AND (a.name LIKE ? ESCAPE '\\' OR a.camera LIKE ? ESCAPE '\\' OR a.lens LIKE ? ESCAPE '\\' OR a.id IN (SELECT asset FROM tags WHERE tag LIKE ? ESCAPE '\\' OR tag IN (SELECT value FROM json_each(?))) OR a.id IN (SELECT f.asset FROM faces f JOIN people p ON p.id=f.person WHERE p.name LIKE ? ESCAPE '\\'))";
+            q += &format!(" AND (a.name LIKE ? ESCAPE '\\' OR a.camera LIKE ? ESCAPE '\\' OR a.lens LIKE ? ESCAPE '\\' OR a.id IN (SELECT asset FROM tags WHERE tag IN ({MATCHING_TAGS})) OR a.id IN (SELECT f.asset FROM faces f JOIN people p ON p.id=f.person WHERE p.name LIKE ? ESCAPE '\\'))");
             let p = format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
             let tags = serde_json::to_string(f.tag_words.get(w).map_or(&[][..], |t| t)).unwrap();
             args.extend([p.clone(), p.clone(), p.clone(), p.clone(), tags, p].map(Sql::from));
@@ -863,7 +874,8 @@ impl Catalog {
     fn run(&self, op: Op) -> R<Value> {
         let read_only = matches!(op, Op::Detail { .. } | Op::Edit { .. } | Op::Pending { .. } | Op::People { .. } | Op::Albums { .. } | Op::Check | Op::Unreachable | Op::Tags { .. } | Op::Paths | Op::StaleFaces { .. } | Op::Twins { .. } | Op::Counts { .. });
         if read_only {
-            return read(&self.read.lock().unwrap(), op);
+            let side = matches!(op, Op::People { .. } | Op::Albums { .. } | Op::Tags { .. } | Op::Counts { .. } | Op::StaleFaces { .. });
+            return read(&if side { &self.side } else { &self.read }.lock().unwrap(), op);
         }
         if let Op::Choose(r) = &op {
             return pick::preview(&self.path, r);
@@ -908,21 +920,26 @@ fn read(c: &Connection, op: Op) -> R<Value> {
         Op::Pending { limit } => list(&format!("SELECT id,path,raw FROM assets a WHERE analyzed=0 AND trashed=0 AND NOT {HIDDEN_TWIN} ORDER BY id LIMIT ?"), &[&limit], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"path":r.get::<_,String>(1)?,"raw":r.get::<_,bool>(2)?})))?,
         // 成对的 RAW 与 JPEG 在合并显示时只算一张, 与点进去看到的张数一致
         Op::People { pairs } => list(
-            &format!("SELECT p.id,p.name,count(DISTINCT {}) n,(SELECT g.asset||'|'||g.x||'|'||g.y||'|'||g.w||'|'||g.h FROM faces g JOIN assets a ON a.id=g.asset WHERE g.person=p.id AND a.trashed=0 ORDER BY g.quality DESC LIMIT 1) \
-             FROM people p JOIN faces f ON f.person=p.id JOIN assets b ON b.id=f.asset AND b.trashed=0 GROUP BY p.id HAVING n>1 OR p.name IS NOT NULL OR p.pinned=1 ORDER BY p.name IS NULL, n DESC",
-                if pairs { "CASE WHEN b.raw=0 THEN coalesce((SELECT min(r.id) FROM assets r JOIN faces h ON h.asset=r.id AND h.person=p.id WHERE r.stem=b.stem AND r.raw=1 AND r.trashed=0),b.id) ELSE b.id END" } else { "b.id" }), &[], &|r| {
+            // CROSS JOIN 固定先后: 从每个人的脸找照片。MATERIALIZED: 张数只算一遍, 不在筛选与排序时重算
+            &format!("WITH q AS MATERIALIZED (SELECT p.id,p.name,p.pinned,count(DISTINCT {}) n,(SELECT g.id FROM faces g CROSS JOIN assets a ON a.id=g.asset WHERE g.person=p.id AND a.trashed=0 ORDER BY g.quality DESC LIMIT 1) cover \
+             FROM people p CROSS JOIN faces f ON f.person=p.id CROSS JOIN assets b ON b.id=f.asset AND b.trashed=0 GROUP BY p.id) \
+             SELECT q.id,q.name,q.n,c.asset||'|'||c.x||'|'||c.y||'|'||c.w||'|'||c.h FROM q LEFT JOIN faces c ON c.id=q.cover WHERE q.n>1 OR q.name IS NOT NULL OR q.pinned=1 ORDER BY q.name IS NULL, q.n DESC",
+                if pairs { "CASE WHEN b.raw=0 THEN coalesce((SELECT min(r.id) FROM assets r CROSS JOIN faces h ON h.asset=r.id AND h.person=p.id WHERE r.stem=b.stem AND r.raw=1 AND r.trashed=0),b.id) ELSE b.id END" } else { "b.id" }), &[], &|r| {
                 let cover: Vec<f64> = r.get::<_, Option<String>>(3)?.unwrap_or_default().split('|').filter_map(|s| s.parse().ok()).collect();
                 Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,Option<String>>(1)?,"count":r.get::<_,i64>(2)?,"asset":cover.first().map(|v|*v as i64).unwrap_or(0),"rect":cover.get(1..).unwrap_or(&[])}))
             })?,
         Op::Albums { pairs } => list(
-            &format!("SELECT id,name,(SELECT count(*) FROM album_assets x JOIN assets a ON a.id=x.asset WHERE x.album=albums.id AND a.trashed=0{}) FROM albums ORDER BY name COLLATE NOCASE",
-                if pairs { " AND NOT (a.raw=0 AND EXISTS(SELECT 1 FROM assets r JOIN album_assets y ON y.asset=r.id AND y.album=x.album WHERE r.stem=a.stem AND r.raw=1 AND r.trashed=0))" } else { "" }), &[], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"count":r.get::<_,i64>(2)?})))?,
+            // CROSS JOIN: 从相簿成员出发, 否则 SQLite 可能对每个相簿都扫一遍全部照片
+            &format!("SELECT id,name,(SELECT count(*) FROM album_assets x CROSS JOIN assets a ON a.id=x.asset WHERE x.album=albums.id AND a.trashed=0{}) FROM albums ORDER BY name COLLATE NOCASE",
+                if pairs { " AND NOT (a.raw=0 AND EXISTS(SELECT 1 FROM assets r CROSS JOIN album_assets y ON y.asset=r.id AND y.album=x.album WHERE r.stem=a.stem AND r.raw=1 AND r.trashed=0))" } else { "" }), &[], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"count":r.get::<_,i64>(2)?})))?,
         Op::Unreachable => list("SELECT id,path,raw FROM assets WHERE analyzed=? AND trashed=0", &[&UNREACHABLE], &|r| Ok(json!({"id":r.get::<_,i64>(0)?,"path":r.get::<_,String>(1)?,"raw":r.get::<_,bool>(2)?})))?,
         Op::Check => {
             let m: String = c.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
             if m == "ok" { Value::Null } else { json!(m) }
         }
-        Op::Tags { limit } => list("SELECT tag,count(*) n FROM tags t JOIN assets a ON a.id=t.asset WHERE a.trashed=0 GROUP BY tag ORDER BY n DESC LIMIT ?", &[&limit], &|r| Ok(json!({"tag":r.get::<_,String>(0)?,"count":r.get::<_,i64>(1)?})))?,
+        // 先数全部, 再减去废纸篓里的: 不必为每个标签去查它的照片
+        Op::Tags { limit } => list("SELECT tag,sum(k) n FROM (SELECT tag,count(*) k FROM tags GROUP BY tag UNION ALL SELECT tag,-count(*) FROM tags WHERE asset IN (SELECT id FROM assets WHERE trashed=1) GROUP BY tag) \
+             GROUP BY tag HAVING n>0 ORDER BY n DESC,tag LIMIT ?", &[&limit], &|r| Ok(json!({"tag":r.get::<_,String>(0)?,"count":r.get::<_,i64>(1)?})))?,
         Op::Paths => {
             let mut q = c.prepare_cached("SELECT id,path,name,size,mtime,taken FROM assets")?;
             let v = q.query_map([], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "path": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "size": r.get::<_, i64>(3)?, "mtime": r.get::<_, f64>(4)?, "taken": r.get::<_, f64>(5)?})))?;
@@ -1301,6 +1318,78 @@ mod tests {
         c.call(&json!({"op":"remove_from_album","id":a,"ids":[1]}).to_string()).unwrap();
         assert_eq!(c.call(r#"{"op":"albums"}"#).unwrap()[0]["count"], 1);
         c.call(r#"{"op":"compact"}"#).unwrap();
+    }
+
+    /// 统计与搜索改写过查询方式, 结果必须与直白的写法逐项相同
+    #[test]
+    fn fast_queries_match_plain_ones() {
+        let t = open("eq"); let c = &t.0;
+        let mut seed = 7u64;
+        let mut r = |k: u64| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) % k };
+        let items: Vec<_> = (0..400).map(|i| json!({"path":format!("/p/{}.{}", i / 2 + i % 2 * (i / 2 % 3 / 2) * 1000, if i % 2 == 0 { "ARW" } else { "JPG" }),"name":format!("I{i}"),"taken":i as f64,"raw":i%2==0})).collect();
+        c.call(&json!({"op":"import","items":items}).to_string()).unwrap();
+        {
+            let w = c.write.lock().unwrap();
+            w.execute_batch("INSERT INTO people(name,pinned) VALUES('甲',0),(NULL,0),('乙_x',0),(NULL,1),(NULL,0),('没有照片',0); INSERT INTO albums(name) VALUES('b'),('A'),('空');").unwrap();
+            for id in 1..=400i64 {
+                for _ in 0..r(3) { w.execute("INSERT INTO faces(asset,x,y,w,h,quality,eyes,gaze,sharp,person) VALUES(?,?,0.1,0.2,0.3,?,1,1,1,?)", params![id, r(9) as f64 / 10.0, r(4) as f64 / 4.0, 1 + r(5) as i64]).unwrap(); }
+                for _ in 0..r(4) { w.execute("INSERT OR IGNORE INTO tags VALUES(?,?,0.5)", params![id, ["sky", "blue_sky", "blueXsky", "ocean", "%", "Sky"][r(6) as usize]]).unwrap(); }
+                for a in 1..=2 { if r(3) == 0 { w.execute("INSERT INTO album_assets VALUES(?,?)", [a, id]).unwrap(); } }
+            }
+            w.execute("INSERT INTO tags VALUES(400,'只在废纸篓',1)", []).unwrap();
+            w.execute("UPDATE assets SET trashed=1 WHERE id%7=0 OR id=400", []).unwrap();
+        }
+        let plain = |q: &str| -> Vec<Vec<Sql>> {
+            let w = c.write.lock().unwrap();
+            let mut s = w.prepare(q).unwrap();
+            let n = s.column_count();
+            s.query_map([], |r| (0..n).map(|i| r.get(i)).collect()).unwrap().collect::<R<_>>().unwrap()
+        };
+        let int = |v: &Value| Sql::Integer(v.as_i64().unwrap());
+        for pairs in [false, true] {
+            let twin = |j: &str| format!("SELECT min(r.id) FROM assets r JOIN {j} WHERE r.stem=b.stem AND r.raw=1 AND r.trashed=0");
+            let one = if pairs { format!("CASE WHEN b.raw=0 THEN coalesce(({}),b.id) ELSE b.id END", twin("faces h ON h.asset=r.id AND h.person=p.id")) } else { "b.id".into() };
+            let want = plain(&format!("SELECT p.id,count(DISTINCT {one}) n,(SELECT g.asset FROM faces g JOIN assets a ON a.id=g.asset WHERE g.person=p.id AND a.trashed=0 ORDER BY g.quality DESC,g.asset,g.id LIMIT 1),(SELECT g.x FROM faces g JOIN assets a ON a.id=g.asset WHERE g.person=p.id AND a.trashed=0 ORDER BY g.quality DESC,g.asset,g.id LIMIT 1)
+                FROM people p JOIN faces f ON f.person=p.id JOIN assets b ON b.id=f.asset AND b.trashed=0 GROUP BY p.id HAVING n>1 OR p.name IS NOT NULL OR p.pinned=1 ORDER BY p.name IS NULL,n DESC"));
+            let got = c.call(&json!({"op":"people","pairs":pairs}).to_string()).unwrap();
+            let got: Vec<_> = got.as_array().unwrap().iter().map(|p| vec![int(&p["id"]), int(&p["count"]), int(&p["asset"]), Sql::Real(p["rect"][0].as_f64().unwrap())]).collect();
+            assert!(got.len() >= 4);
+            assert_eq!(got, want);
+
+            let hide = if pairs { format!(" AND NOT (b.raw=0 AND ({}) IS NOT NULL)", twin("album_assets y ON y.asset=r.id AND y.album=x.album")) } else { String::new() };
+            let want = plain(&format!("SELECT id,(SELECT count(*) FROM album_assets x JOIN assets b ON b.id=x.asset WHERE x.album=albums.id AND b.trashed=0{hide}) FROM albums ORDER BY name COLLATE NOCASE"));
+            let got = c.call(&json!({"op":"albums","pairs":pairs}).to_string()).unwrap();
+            assert_eq!(got.as_array().unwrap().iter().map(|a| vec![int(&a["id"]), int(&a["count"])]).collect::<Vec<_>>(), want);
+            for a in &want {
+                let (Sql::Integer(id), Sql::Integer(n)) = (&a[0], &a[1]) else { panic!() };
+                assert_eq!(ids(c, Filter { id: *id, pairs, ..f("album") }).len() as i64, *n, "侧栏张数与打开后一致");
+            }
+        }
+        let want = plain("SELECT tag,count(*) n FROM tags t JOIN assets a ON a.id=t.asset WHERE a.trashed=0 GROUP BY tag ORDER BY n DESC,tag");
+        for limit in [3, 100] {
+            let got = c.call(&json!({"op":"tags","limit":limit}).to_string()).unwrap();
+            assert_eq!(got.as_array().unwrap().iter().map(|t| vec![Sql::Text(t["tag"].as_str().unwrap().into()), int(&t["count"])]).collect::<Vec<_>>(), want[..want.len().min(limit)]);
+        }
+        for (word, tags) in [("sky", vec![]), ("SKY", vec![]), ("e_s", vec![]), ("%", vec![]), ("海", vec!["ocean", "没有这个", "%"]), ("乙", vec![]), ("无", vec![])] {
+            let like = format!("'%{}%' ESCAPE '\\'", word.replace('%', "\\%").replace('_', "\\_"));
+            let list = tags.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(",");
+            let want = plain(&format!("SELECT id FROM assets a WHERE trashed=0 AND (name LIKE {like} OR id IN (SELECT asset FROM tags WHERE tag LIKE {like} OR tag IN ({list})) OR id IN (SELECT asset FROM faces f JOIN people p ON p.id=f.person WHERE p.name LIKE {like})) ORDER BY taken DESC,id DESC"));
+            let got = ids(c, serde_json::from_value(json!({"scope":"all","text":word,"tag_words":{word:tags}})).unwrap());
+            assert_eq!(got.into_iter().map(|i| vec![Sql::Integer(i)]).collect::<Vec<_>>(), want, "{word}");
+        }
+    }
+    /// 侧栏统计正在算时, 网格与单张照片照样能查
+    #[test]
+    fn sidebar_does_not_block_photos() {
+        let t = open("side"); let c = &t.0;
+        fill(c, 3);
+        let busy = c.side.lock().unwrap();
+        assert_eq!(ids(c, f("all")).len(), 3);
+        assert_eq!(c.call(r#"{"op":"detail","id":2}"#).unwrap()["id"], 2);
+        drop(busy);
+        // 写入后两个连接都立即看到新数据
+        c.call(r#"{"op":"mark","ids":[1],"trashed":true}"#).unwrap();
+        assert_eq!(c.call(r#"{"op":"counts"}"#).unwrap()["all"], 2);
     }
 
     // ---- 以下对应 2026-12-29 审查中复现的问题 ----

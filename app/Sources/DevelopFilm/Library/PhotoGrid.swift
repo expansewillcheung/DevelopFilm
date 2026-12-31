@@ -58,6 +58,7 @@ struct PhotoGrid: NSViewRepresentable {
         var newAlbum: () -> Void = {}
         private var cells: [AssetCell] = []
         private var revision = -1
+        private var arrangement = -1
         private var selection: Set<Int64> = []
         private var focused: Int64?
         private var prefetches: [Int64: Task<Void, Never>] = [:]
@@ -72,9 +73,8 @@ struct PhotoGrid: NSViewRepresentable {
             if revision != self.revision {
                 let first = self.revision < 0
                 self.revision = revision
-                let new = store.cells
-                let same = new.count == cells.count && zip(new, cells).allSatisfy { $0.id == $1.id }
-                cells = new
+                let same = store.arrangement == arrangement
+                (cells, arrangement) = (store.cells, store.arrangement)
                 if same {
                     for case let item as PhotoItem in view.visibleItems() {
                         if let p = view.indexPath(for: item), cells.indices.contains(p.item) { item.show(cells[p.item], pixel: pixel) }

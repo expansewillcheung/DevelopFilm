@@ -26,6 +26,8 @@ final class LibraryStore {
     /// cells 每次变化 +1, 网格据此判断是否需要更新, 避免比较十万个元素
     private(set) var revision = 0
     @ObservationIgnored private var indexOf: [Int64: Int] = [:]
+    /// 照片的增减或顺序每次变化 +1; 只改评分等内容时不变, 网格据此只更新看得见的几张
+    @ObservationIgnored private(set) var arrangement = 0
 
     var selection: Set<Int64> = []
     var focused: Int64?
@@ -100,6 +102,9 @@ final class LibraryStore {
     @ObservationIgnored private var writeGeneration = 0
     @ObservationIgnored private var reloadSequence = 0
     @ObservationIgnored private var appliedSequence = 0
+    /// 侧栏现有内容是在哪个状态下统计的
+    private struct SideState: Equatable { var stamp: Catalog.Stamp, pairs: Bool }
+    @ObservationIgnored private var side: SideState?
 
     private init() {
         observer = NotificationCenter.default.addObserver(forName: Catalog.didChange, object: nil, queue: .main) { _ in
@@ -133,18 +138,26 @@ final class LibraryStore {
         let generation = writeGeneration
         reloadSequence += 1
         let sequence = reloadSequence
+        // 照片列表每次都查; 侧栏只重新统计可能变了的部分
+        let now = SideState(stamp: Catalog.shared.stamp, pairs: AssetFilter.mergesPairs)
+        let old = side?.pairs == now.pairs ? side?.stamp : nil
         do {
             async let c = Catalog.shared.cells(f)
-            async let n = Catalog.shared.counts()
-            async let p = Catalog.shared.people()
-            async let a = Catalog.shared.albums()
-            async let t = Catalog.shared.tags(limit: 40)
+            async let n = old?.counts == now.stamp.counts ? nil : Catalog.shared.counts()
+            async let p = old?.people == now.stamp.people ? nil : Catalog.shared.people()
+            async let a = old?.albums == now.stamp.albums ? nil : Catalog.shared.albums()
+            async let t = old?.tags == now.stamp.tags ? nil : Catalog.shared.tags(limit: 40)
             let (cells, counts, people, albums, tags) = try await (c, n, p, a, t)
+            let update = await CellUpdate.make(from: self.cells, revision, to: cells)
             guard f == filter, !Task.isCancelled, sequence > appliedSequence else { return }
             guard pendingWrites == 0, generation == writeGeneration else { return catalogChanged() }
             appliedSequence = sequence
-            setCells(cells)
-            (self.counts, self.people, self.albums, self.tags) = (counts, people, albums, tags)
+            setCells(cells, update)
+            if let counts { self.counts = counts }
+            if let people, people != self.people { self.people = people }
+            if let albums, albums != self.albums { self.albums = albums }
+            if let tags, tags != self.tags { self.tags = tags }
+            side = now
             hasLoaded = true
         } catch is CancellationError {
         } catch {
@@ -158,11 +171,32 @@ final class LibraryStore {
     private var place: Place { Place(sidebar: sidebar, filter: filter, open: openAsset, isEditing: isEditing, focused: focused, selection: selection) }
     @ObservationIgnored private var comeback: (id: Int64, from: Place)?
 
-    private func setCells(_ new: [AssetCell]) {
+    /// 新旧列表的比较与索引。十万张时要好几毫秒, 在后台算
+    private struct CellUpdate: Sendable {
+        /// 以哪一版 cells 为准
+        let revision: Int
+        let changed: Bool
+        /// 照片或顺序变了才有
+        let indexOf: [Int64: Int]?
+
+        init(from old: [AssetCell], _ revision: Int, to new: [AssetCell]) {
+            self.revision = revision
+            changed = new != old
+            let moved = changed && !(new.count == old.count && zip(new, old).allSatisfy { $0.id == $1.id })
+            indexOf = moved ? Dictionary(uniqueKeysWithValues: new.enumerated().map { ($1.id, $0) }) : nil
+        }
+        nonisolated static func make(from old: [AssetCell], _ revision: Int, to new: [AssetCell]) async -> CellUpdate {
+            CellUpdate(from: old, revision, to: new)
+        }
+    }
+
+    private func setCells(_ new: [AssetCell], _ prepared: CellUpdate) {
         let oldIndex = focused.flatMap { indexOf[$0] }
-        if new != cells {
+        // 比较期间 cells 又变过: 以现在的重新比较
+        let update = prepared.revision == revision ? prepared : CellUpdate(from: cells, revision, to: new)
+        if update.changed {
             cells = new
-            indexOf = Dictionary(uniqueKeysWithValues: new.enumerated().map { ($1.id, $0) })
+            if let i = update.indexOf { indexOf = i; arrangement += 1 }
             revision += 1
         }
         // 有未落库的标记时查询结果不会用到这里, 所以第一次刷新就能定下来
@@ -188,6 +222,7 @@ final class LibraryStore {
     var targets: [Int64] {
         if let openAsset { return [openAsset] }
         if isCulling { return focused.map { [$0] } ?? [] }
+        if selection.count < 1000 { return selection.compactMap { indexOf[$0] }.sorted().map { cells[$0].id } }
         return cells.lazy.map(\.id).filter(selection.contains)
     }
 
@@ -316,7 +351,9 @@ final class LibraryStore {
     }
 
     private func updateLocally(_ ids: [Int64], _ change: (inout AssetCell) -> Void) {
-        for id in ids { if let i = indexOf[id] { change(&cells[i]) } }
+        var new = cells // 逐张改 cells 时每次都要通知观察者, 全选时很慢
+        for id in ids { if let i = indexOf[id] { change(&new[i]) } }
+        cells = new
         revision += 1
     }
 
