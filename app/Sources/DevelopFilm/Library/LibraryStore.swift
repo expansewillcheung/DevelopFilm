@@ -153,12 +153,22 @@ final class LibraryStore {
         }
     }
 
+    /// 撤销标记后要回到的照片当时不在列表里 (例如在「待选」里撤销淘汰): 等它重新出现。期间换过位置或照片就不再跳回
+    private struct Place: Equatable { let sidebar: SidebarItem?, filter: AssetFilter, open: Int64?, isEditing: Bool, focused: Int64?, selection: Set<Int64> }
+    private var place: Place { Place(sidebar: sidebar, filter: filter, open: openAsset, isEditing: isEditing, focused: focused, selection: selection) }
+    @ObservationIgnored private var comeback: (id: Int64, from: Place)?
+
     private func setCells(_ new: [AssetCell]) {
         let oldIndex = focused.flatMap { indexOf[$0] }
         if new != cells {
             cells = new
             indexOf = Dictionary(uniqueKeysWithValues: new.enumerated().map { ($1.id, $0) })
             revision += 1
+        }
+        // 有未落库的标记时查询结果不会用到这里, 所以第一次刷新就能定下来
+        if let c = comeback {
+            comeback = nil
+            if indexOf[c.id] != nil, c.from == place { focus(c.id) }
         }
         let kept = selection.filter { indexOf[$0] != nil }
         if kept != selection { selection = kept }
@@ -167,6 +177,8 @@ final class LibraryStore {
             focused = cells.isEmpty ? nil : cells[min(oldIndex ?? 0, cells.count - 1)].id
             if let f = focused { selection = [f] }
         }
+        // 选片时换到别的列表: 从第一张没标记的开始, 不留空白画面
+        if isCulling, openAsset == nil, focused == nil, let c = cells.first(where: { $0.flag == .none }) ?? cells.first { focus(c.id) }
     }
 
     func cell(_ id: Int64?) -> AssetCell? { id.flatMap { indexOf[$0] }.map { cells[$0] } }
@@ -184,9 +196,14 @@ final class LibraryStore {
         var f = filter
         f.tag = ""
         switch sidebar {
-        case .scope(let s): f.scope = s
+        case .scope(let s):
+            f.scope = s
+            if s == .trash { isCulling = false }
         case .tag(let t): f.scope = .all; f.tag = t
-        case .people, nil: isCulling = false; return
+        case .people, nil:
+            // 网格不在画面上, 不留看不见的选区给快捷键
+            (isCulling, selection, focused) = (false, [], nil)
+            return
         }
         if f != filter {
             selection = []
@@ -260,7 +277,8 @@ final class LibraryStore {
         guard !ids.isEmpty else { NSSound.beep(); return }
         let next = advance && autoAdvance && ids.count == 1 ? index(ids[0]).flatMap { cells.indices.contains($0 + 1) ? cells[$0 + 1].id : nil } : nil
         let old = ids.compactMap { id in cell(id).map { (id, Marks(rating: $0.rating, flag: $0.flag, favorite: $0.isFavorite)) } }
-        registerUndo(flag != nil ? "标记" : rating != nil ? "评分" : "收藏", restoring: old)
+        let new = old.map { id, m in (id, Marks(rating: rating ?? m.rating, flag: flag ?? m.flag, favorite: favorite ?? m.favorite)) }
+        registerUndo(flag != nil ? "标记" : rating != nil ? "评分" : "收藏", restoring: old, from: new)
         updateLocally(ids) {
             if let rating { $0.rating = rating }
             if let flag { $0.flag = flag }
@@ -275,14 +293,14 @@ final class LibraryStore {
         mark(ids, favorite: !ids.allSatisfy { cell($0)?.isFavorite == true })
     }
 
-    private func registerUndo(_ name: String, restoring old: [(Int64, Marks)]) {
+    /// 改动前后的标记都在操作时记下: 撤销时照片可能已不在当前列表里, 读不到
+    private func registerUndo(_ name: String, restoring old: [(Int64, Marks)], from new: [(Int64, Marks)]) {
         guard !old.isEmpty else { return }
-        undoStep(name) { $0.restore(old, name: name) }
+        undoStep(name) { $0.restore(old, from: new, name: name) }
     }
 
-    private func restore(_ marks: [(Int64, Marks)], name: String) {
-        let current = marks.map { id, m in (id, cell(id).map { Marks(rating: $0.rating, flag: $0.flag, favorite: $0.isFavorite) } ?? m) }
-        registerUndo(name, restoring: current)
+    private func restore(_ marks: [(Int64, Marks)], from current: [(Int64, Marks)], name: String) {
+        registerUndo(name, restoring: current, from: marks)
         // 按相同取值合并, 撤销大批量标记时只写几次库
         var groups: [String: (Marks, [Int64])] = [:]
         for (id, m) in marks { groups["\(m.rating)|\(m.flag.rawValue)|\(m.favorite)", default: (m, [])].1.append(id) }
@@ -292,7 +310,9 @@ final class LibraryStore {
         write {
             for (m, ids) in groups.values { try await Catalog.shared.mark(ids, rating: m.rating, flag: m.flag, favorite: m.favorite) }
         }
-        if marks.count == 1, !cells.isEmpty, index(marks[0].0) != nil { focus(marks[0].0) }
+        guard marks.count == 1, sidebar != .people, sidebar != nil else { return }
+        let id = marks[0].0
+        if index(id) != nil { focus(id) } else { comeback = (id, place) }
     }
 
     private func updateLocally(_ ids: [Int64], _ change: (inout AssetCell) -> Void) {
@@ -336,7 +356,8 @@ final class LibraryStore {
         let scope = ids.map { $0.compactMap { cell($0) } } ?? cells
         let hit = scope.filter { $0.flag == .none && $0.suggestion != .none }
         guard !hit.isEmpty else { return }
-        registerUndo("接受 AI 建议", restoring: hit.map { ($0.id, Marks(rating: $0.rating, flag: $0.flag, favorite: $0.isFavorite)) })
+        registerUndo("接受 AI 建议", restoring: hit.map { ($0.id, Marks(rating: $0.rating, flag: $0.flag, favorite: $0.isFavorite)) },
+                     from: hit.map { ($0.id, Marks(rating: $0.rating, flag: $0.suggestion, favorite: $0.isFavorite)) })
         let ids = hit.map(\.id)
         updateLocally(ids) { $0.flag = $0.suggestion }
         write { try await Catalog.shared.acceptSuggestions(ids) }
@@ -383,7 +404,7 @@ final class LibraryStore {
         mark(rest, flag: .reject)
         mark([f], flag: .pick)
         undoManager.endUndoGrouping()
-        undoManager.setActionName("保留最佳")
+        undoManager.setActionName("只留这张")
         if autoAdvance { stepGroup(1) }
     }
 
@@ -400,14 +421,51 @@ final class LibraryStore {
             if !ids.isEmpty { try await Catalog.shared.add(ids, toAlbum: id) }
         }
     }
-    func add(_ ids: [Int64], toAlbum id: Int64) {
-        guard !ids.isEmpty else { return }
-        change { try await Catalog.shared.add(ids, toAlbum: id) }
-    }
+    func add(_ ids: [Int64], toAlbum id: Int64) { changeAlbum("添加到相簿", id, ids, adding: true) }
     func removeFromAlbum() {
         guard case .album(let id) = filter.scope else { return }
-        let ids = targets
-        change { try await Catalog.shared.remove(ids, fromAlbum: id) }
+        changeAlbum("从相簿移除", id, targets, adding: false)
+    }
+
+    func deleteAlbum(_ id: Int64) {
+        if sidebar == .scope(.album(id)) { sidebar = .scope(.all) }
+        change {
+            try await Catalog.shared.deleteAlbum(id)
+            self.albumLives[id, default: 0] += 1
+        }
+    }
+    /// 各编号的相簿删除过几次。编号会重复使用, 撤销时据此认出已不是原来那个
+    @ObservationIgnored private var albumLives: [Int64: Int] = [:]
+
+    /// 只登记真正加入或移出的照片: 撤销添加时, 原本就在相簿里的不会被移走
+    private func changeAlbum(_ name: String, _ album: Int64, _ ids: [Int64], adding: Bool) {
+        guard !ids.isEmpty else { return }
+        change {
+            let life = self.albumLives[album, default: 0]
+            let before = try await self.members(of: album)
+            if adding { try await Catalog.shared.add(ids, toAlbum: album) } else { try await Catalog.shared.remove(ids, fromAlbum: album) }
+            let hit = Array(before.symmetricDifference(try await self.members(of: album)))
+            if !hit.isEmpty { self.undoStep(name) { $0.revertAlbum(name, album, life, hit, adding: !adding) } }
+        }
+    }
+    private func revertAlbum(_ name: String, _ album: Int64, _ life: Int, _ ids: [Int64], adding: Bool) {
+        undoStep(name) { $0.revertAlbum(name, album, life, ids, adding: !adding) }
+        change {
+            // 相簿已删除: 编号可能已给了新相簿, 不能只看还在不在
+            guard life == self.albumLives[album, default: 0], try await Catalog.shared.albums().contains(where: { $0.id == album }) else { return }
+            if adding { return try await Catalog.shared.add(ids, toAlbum: album) }
+            let before = try await self.members(of: album)
+            try await Catalog.shared.remove(ids, fromAlbum: album)
+            // 移出 RAW 会带走同名 JPEG, 原本就在相簿里的放回去
+            let extra = before.subtracting(try await self.members(of: album)).subtracting(ids)
+            if !extra.isEmpty { try await Catalog.shared.add(Array(extra), toAlbum: album) }
+        }
+    }
+    /// 相簿里的全部照片, 含合并显示时隐藏的同名 JPEG
+    private func members(of album: Int64) async throws -> Set<Int64> {
+        var f = AssetFilter()
+        (f.scope, f.pairs) = (.album(album), false)
+        return Set(try await Catalog.shared.cells(f).map(\.id))
     }
 
     /// 「更正人脸」正在处理的照片
@@ -447,7 +505,7 @@ final class LibraryStore {
     func pasteEdit() {
         if openAsset != nil, let s = EditSession.current { return s.pasteEdit() }
         guard let look = copiedEdit else { return }
-        runBatch("同步编辑", ids: targets) { _, old in old.applyingLook(of: look) }
+        runBatch("粘贴编辑", ids: targets) { _, old in old.applyingLook(of: look) }
     }
 
     func resetEdits() {
@@ -597,7 +655,7 @@ final class LibraryStore {
               window.identifier?.rawValue.contains("Settings") != true, window.identifier?.rawValue.contains("shortcuts") != true,
               !(window.firstResponder is NSText),
               e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
-        if case .people = sidebar { return false }
+        if sidebar == .people || sidebar == nil { return false }
         let single = openAsset != nil || isCulling
         switch e.keyCode {
         case 123 where single: step(-1)
@@ -615,9 +673,9 @@ final class LibraryStore {
             case "p": mark(flag: .pick, advance: true)
             case "x": mark(flag: .reject, advance: true)
             case "u": mark(flag: Flag.none, advance: true)
-            case "k" where isCulling: keepOnlyFocused()
-            case "g" where isCulling: isComparing.toggle()
-            case "z" where isCulling: isZoomedToFace.toggle()
+            case "k" where isCulling && openAsset == nil: keepOnlyFocused()
+            case "g" where isCulling && openAsset == nil: isComparing.toggle()
+            case "z" where isCulling && openAsset == nil: isZoomedToFace.toggle()
             case "f", ".": toggleFavorite()
             case let c? where c.count == 1 && "012345".contains(c): mark(rating: Int(c), advance: true)
             default: return false

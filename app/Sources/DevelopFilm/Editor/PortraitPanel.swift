@@ -22,6 +22,7 @@ struct PortraitPanel: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
+        .disabled(session.busy != nil || !session.hasSource)
         .help("轻: 只处理皮肤, 不动脸型")
         .onChange(of: level) { if !session.edit.beauty.isNeutral { session.autoBeauty() } }
         if session.isPeopleReady, !session.hasPeople {

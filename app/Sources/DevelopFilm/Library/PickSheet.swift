@@ -18,10 +18,13 @@ struct PickSheet: View {
     @AppStorage("pick.perBurst") private var perBurst = 1
     @AppStorage("pick.people") private var people = true
     @State private var flawed = false
+    /// 正在输入的数字, 没改过时为 nil。空或 0 时不能应用
+    @State private var typed: String?
 
     @State private var preview: PickPreview?
+    /// 预览对应的条件; 与当前条件不同就是过期的, 不能应用
+    @State private var previewed: Query?
     @State private var failure: String?
-    @State private var computing = false
     /// 手动增减, 改条件后仍然有效
     @State private var added: Set<Int64> = []
     @State private var removed: Set<Int64> = []
@@ -31,6 +34,7 @@ struct PickSheet: View {
     @State private var album: String
     @State private var rejectsRest = false
     @State private var applying = false
+    @State private var applyFailure: String?
 
     init() {
         let s = LibraryStore.shared
@@ -45,6 +49,18 @@ struct PickSheet: View {
     private struct Query: Hashable { let options: PickOptions, usesSelection: Bool }
     private var query: Query {
         Query(options: PickOptions(count: byPercent ? nil : max(1, count), percent: Double(min(100, max(1, percent))), perBurst: perBurst, people: people, flawed: flawed), usesSelection: usesSelection)
+    }
+    private var isNumberValid: Bool { typed.map { (Int($0) ?? 0) > 0 } ?? true }
+    private var isOutdated: Bool { !isNumberValid || previewed != query }
+    /// 每次击键都生效, 不等回车
+    private var number: Binding<String> {
+        Binding { typed ?? String(byPercent ? min(100, max(1, percent)) : max(1, count)) } set: { text in
+            let digits = text.compactMap(\.wholeNumberValue).filter { $0 < 10 }.prefix(6).map(String.init).joined()
+            guard let n = Int(digits), n > 0 else { typed = digits; return }
+            let value = byPercent ? min(100, n) : n
+            typed = String(value)
+            if byPercent { percent = value } else { count = value }
+        }
     }
     private var scope: [Int64] { shown.lazy.map(\.id).filter { !usesSelection || selected.contains($0) } }
 
@@ -74,13 +90,16 @@ struct PickSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("应用") { apply(final) }
-                        .disabled(final.isEmpty || computing || applying || (toAlbum ? albumName == nil : !flags && !rejectsRest))
+                        .disabled(final.isEmpty || isOutdated || failure != nil || applying || (toAlbum ? albumName == nil : !flags && !rejectsRest))
                 }
             }
         }
         .frame(minWidth: 860, idealWidth: 980, minHeight: 620, idealHeight: 760)
         .interactiveDismissDisabled(applying)
         .task(id: query) { await compute() }
+        .alert("没有应用成功", isPresented: present($applyFailure), presenting: applyFailure) { _ in
+            Button("好") {}
+        } message: { Text($0) }
     }
 
     // MARK: 条件
@@ -99,7 +118,7 @@ struct PickSheet: View {
                 }
                 HStack {
                     Text("选出")
-                    TextField("数量", value: byPercent ? $percent : $count, format: .number.grouping(.never))
+                    TextField("数量", text: number)
                         .frame(width: 64)
                         .multilineTextAlignment(.trailing)
                         .accessibilityLabel(byPercent ? "选出的百分比" : "选出的张数")
@@ -109,7 +128,9 @@ struct PickSheet: View {
                     }
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
                     .accessibilityLabel("数量单位")
+                    .onChange(of: byPercent) { typed = nil }
                 }
+                if !isNumberValid { Text("请输入大于 0 的数字").font(.caption).foregroundStyle(.secondary) }
             }
             VStack(alignment: .leading, spacing: 8) {
                 Stepper("每组连拍最多 \(perBurst) 张", value: $perBurst, in: 1...10)
@@ -156,7 +177,7 @@ struct PickSheet: View {
                 }
                 .padding(16)
             }
-            .opacity(computing ? 0.5 : 1)
+            .opacity(isOutdated ? 0.5 : 1)
         } else {
             ProgressView("正在挑选…").frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -233,21 +254,20 @@ struct PickSheet: View {
     }
 
     private func compute() async {
-        computing = true
+        let asked = query
         // 连续改数字时只算最后一次
         if preview != nil { try? await Task.sleep(for: .seconds(0.25)) }
         guard !Task.isCancelled else { return }
         do {
-            let p = try await Catalog.shared.choosePicks(from: scope, query.options)
-            guard !Task.isCancelled else { return }
+            let p = try await Catalog.shared.choosePicks(from: scope, asked.options)
+            guard !Task.isCancelled, asked == query else { return }
             // 换到更小的范围后, 范围外手动加入的不再算数
             added.formIntersection(scope)
-            (preview, failure) = (p, nil)
+            (preview, previewed, failure) = (p, asked, nil)
         } catch {
             guard !Task.isCancelled else { return }
             failure = error.localizedDescription
         }
-        computing = false
     }
 
     private func apply(_ final: [Int64]) {
@@ -257,7 +277,7 @@ struct PickSheet: View {
             do {
                 try await store.applyPicks(plan)
                 dismiss()
-            } catch { failure = error.localizedDescription }
+            } catch { applyFailure = error.localizedDescription }
             applying = false
         }
     }

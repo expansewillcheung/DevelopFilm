@@ -29,7 +29,7 @@ struct AdjustPanel: View {
     var body: some View {
         HistogramView(session: session)
         Button { session.autoAdjust() } label: {
-            Label("自动增强", systemImage: "wand.and.stars").frame(maxWidth: .infinity)
+            Label("自动调整", systemImage: "wand.and.stars").frame(maxWidth: .infinity)
         }
         .controlSize(.large)
         .disabled(session.busy != nil || !session.hasSource)
@@ -146,9 +146,12 @@ private struct GradeEditor: View {
             .frame(width: 168, height: 168)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
-        session.row("色相", path.appending(path: \.hue), 0...360)
-        session.row("强度", path.appending(path: \.amount), 0...100)
-        session.row("明度", path.appending(path: \.lum))
+        Group {
+            session.row("色相", path.appending(path: \.hue), 0...360)
+            session.row("强度", path.appending(path: \.amount), 0...100)
+            session.row("明度", path.appending(path: \.lum))
+        }
+        .id(zone) // 各区标题相同, 数值也相同时滑块会跳过更新, 仍改着上一个区
     }
 }
 
@@ -238,6 +241,10 @@ private struct MaskEditor: View {
             let m = session.edit.masks[i]
             if !m.kind.needsAnalysis {
                 Text("在照片上拖动手柄调整范围").font(.caption).foregroundStyle(.secondary)
+            }
+            if session.isLightingFlat, !m.inverted, [.subject, .person, .skin].contains(m.kind) {
+                Text("没有识别到人物或主体, 这个蒙版不起作用。可改用线性或径向渐变。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Toggle("反选", isOn: field(m.id, \.inverted)).toggleStyle(.switch).controlSize(.small).padding(.horizontal, 6)
             if m.kind != .linear { row(m.id, "羽化", \.feather, 0...100, neutral: 50) }

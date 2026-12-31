@@ -14,12 +14,12 @@ struct PeopleView: View {
     var body: some View {
         Group {
             if store.people.isEmpty {
-                ContentUnavailableView("还没有人物", systemImage: "person.crop.circle.dashed", description: Text("AI 分析完成后, 同一个人的照片会自动归在一起。"))
+                ContentUnavailableView("还没有人物", systemImage: "person.crop.circle.dashed", description: Text(emptyText))
             } else if people.isEmpty {
                 ContentUnavailableView.search(text: search)
             } else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 130, maximum: 170), spacing: 20)], spacing: 24) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 130, maximum: 170), spacing: 20, alignment: .top)], spacing: 24) {
                         ForEach(people) { p in card(p) }
                     }
                     .padding(24)
@@ -40,7 +40,7 @@ struct PeopleView: View {
         .alert("人物姓名", isPresented: present($renaming), presenting: renaming) { p in
             TextField("姓名", text: $name)
             Button("取消", role: .cancel) {}
-            Button("保存") { rename(p) }
+            Button("保存") { rename(p) }.disabled(isBlank(name))
         } message: { p in
             let same = store.people.contains { $0.id != p.id && $0.name == name.trimmingCharacters(in: .whitespacesAndNewlines) }
             Text(same ? "已有同名人物, 保存后会合并, 可以撤销。" : "命名后可在搜索框中按姓名查找。")
@@ -48,20 +48,33 @@ struct PeopleView: View {
         .sheet(item: $merging) { p in MergeSheet(source: p.source, target: p.target) }
     }
 
+    private var emptyText: String {
+        if let c = store.counts, c.all > 0, c.pending == 0 { return "没有找到出现两次以上的人物。只出现一次的人不会列出。" }
+        return "AI 分析完成后, 同一个人的照片会自动归在一起。"
+    }
+
+    private func startRenaming(_ p: Person) { name = p.name ?? ""; renaming = p }
+
     private func card(_ p: Person) -> some View {
-        Button { store.sidebar = .scope(.person(p.id)) } label: {
-            VStack(spacing: 8) {
-                FaceCover(person: p).frame(width: 120, height: 120)
-                Text(p.name ?? "未命名").font(.headline).foregroundStyle(p.name == nil ? .secondary : .primary).lineLimit(1)
-                Text("\(p.count) 张").font(.caption).foregroundStyle(.secondary)
+        VStack(spacing: 8) {
+            Button { store.sidebar = .scope(.person(p.id)) } label: {
+                VStack(spacing: 8) {
+                    FaceCover(person: p).frame(width: 120, height: 120)
+                    if let name = p.name { Text(name).font(.headline).lineLimit(1) }
+                    Text("\(p.count) 张").font(.caption).foregroundStyle(.secondary)
+                }
+                .contentShape(.rect)
             }
-            .contentShape(.rect)
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(p.name ?? "未命名"), \(p.count) 张")
+            .accessibilityHint("查看此人的全部照片")
+            if p.name == nil {
+                Button("命名…") { startRenaming(p) }.font(.headline).buttonStyle(.borderless).help("给这个人物命名")
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("查看此人的全部照片")
         .contextMenu {
-            Button(p.name == nil ? "命名…" : "重命名…", systemImage: "pencil") { name = p.name ?? ""; renaming = p }
+            Button(p.name == nil ? "命名…" : "重命名…", systemImage: "pencil") { startRenaming(p) }
             Button("合并到…", systemImage: "person.2") { merging = Merge(source: p, target: nil) }.disabled(store.people.count < 2)
         }
         // 拖到另一个人物上即合并
@@ -80,6 +93,8 @@ struct PeopleView: View {
         store.changePeople(p.name == nil ? "命名人物" : "重命名人物") { try await Catalog.shared.renamePerson(p.id, to: n) } // 同名时由核心合并
     }
 }
+
+private func isBlank(_ name: String) -> Bool { name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
 /// 人脸模型载入失败或换过模型时的说明, 平时不占位置
 struct FaceModelNotice: View {
@@ -140,20 +155,22 @@ private struct MergeSheet: View {
 
     var body: some View {
         NavigationStack {
-            List(store.people.filter { $0.id != source.id }, selection: $target) { p in
-                HStack(spacing: 12) {
-                    FaceCover(person: p).frame(width: 40, height: 40)
-                    Text(p.name ?? "未命名")
-                    Spacer()
-                    Text("\(p.count) 张").foregroundStyle(.secondary)
+            ScrollViewReader { proxy in
+                List(store.people.filter { $0.id != source.id }, selection: $target) { p in
+                    HStack(spacing: 12) {
+                        FaceCover(person: p).frame(width: 40, height: 40)
+                        Text(p.name ?? "未命名")
+                        Spacer()
+                        Text("\(p.count) 张").foregroundStyle(.secondary)
+                    }
+                    .tag(p.id)
                 }
-                .tag(p.id)
+                .scrollContentBackground(.hidden)
+                // 拖放时已选好对象, 让它露出来
+                .task { if let target { proxy.scrollTo(target, anchor: .center) } }
             }
-            .scrollContentBackground(.hidden)
             .safeAreaInset(edge: .bottom) {
-                if let a = source.name, let b = store.people.first(where: { $0.id == target })?.name {
-                    Text("合并后使用「\(b)」, 不再保留「\(a)」。可以撤销。").font(.callout).foregroundStyle(.secondary).padding(8)
-                }
+                if let into = store.people.first(where: { $0.id == target }) { note(into) }
             }
             .navigationTitle("将「\(source.name ?? "未命名")」合并到")
             .toolbar {
@@ -169,6 +186,23 @@ private struct MergeSheet: View {
             }
         }
         .frame(width: 420, height: 480)
+    }
+
+    private func note(_ into: Person) -> some View {
+        HStack(spacing: 8) {
+            FaceCover(person: source).frame(width: 32, height: 32)
+            Image(systemName: "arrow.right").foregroundStyle(.secondary).accessibilityHidden(true)
+            FaceCover(person: into).frame(width: 32, height: 32).id(into.id)
+            Group {
+                if let a = source.name, let b = into.name {
+                    Text("合并后使用「\(b)」, 不再保留「\(a)」。可以撤销。")
+                } else {
+                    Text("两组照片会归为同一个人。可以撤销。")
+                }
+            }
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        .padding(8)
     }
 }
 
@@ -187,7 +221,7 @@ struct FacesSheet: View {
                 if let faces, !faces.isEmpty {
                     List(faces) { f in row(f) }.scrollContentBackground(.hidden)
                 } else if faces != nil {
-                    ContentUnavailableView("没有识别到人脸", systemImage: "person.crop.circle.dashed", description: Text("AI 分析完成后, 识别到的人脸会列在这里。"))
+                    ContentUnavailableView("没有识别到人脸", systemImage: "person.crop.circle.dashed", description: Text(store.cell(assetID)?.isAnalyzed == true ? "这张照片已分析过, 没有可以更正的人脸。" : "AI 分析完成后, 识别到的人脸会列在这里。"))
                 } else {
                     ProgressView()
                 }
@@ -205,6 +239,7 @@ struct FacesSheet: View {
                 let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !n.isEmpty { assign(f, name: n) }
             }
+            .disabled(isBlank(name))
         } message: { _ in Text("已有同名人物时会归到此人。") }
     }
 

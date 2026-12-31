@@ -12,6 +12,7 @@ struct ExportSheet: View {
     @State private var failures: [ExportFailure]?
     @State private var cancelled = false
     @State private var reduced = 0
+    @State private var canWrite = true
     @State private var task: Task<Void, Never>?
 
     init(ids: [Int64]) {
@@ -22,6 +23,8 @@ struct ExportSheet: View {
     }
 
     private var folder: URL { URL(filePath: folderPath, directoryHint: .isDirectory) }
+    /// 导出开始后以当时的张数为准, 不随选区变化
+    private var count: Int { progress?.total ?? ids.count }
     private var isOriginal: Bool { options.format == .original }
 
     var body: some View {
@@ -30,21 +33,24 @@ struct ExportSheet: View {
                 if let failures { finished(failures) } else if let progress { running(progress) } else { form }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle("导出 \(ids.count) 张照片")
+            .navigationTitle("导出 \(count) 张照片")
             .toolbar {
                 if failures == nil {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("取消") { if let task { cancelled = true; task.cancel() } else { dismiss() } }
                     }
-                    ToolbarItem(placement: .confirmationAction) { Button("导出", action: start).disabled(ids.isEmpty || task != nil) }
+                    ToolbarItem(placement: .confirmationAction) { Button("导出", action: start).disabled(ids.isEmpty || task != nil || !canWrite) }
                 } else {
-                    ToolbarItem(placement: .cancellationAction) { Button("在访达中显示") { NSWorkspace.shared.open(folder) } }
                     ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
                 }
             }
         }
         .frame(width: 500, height: 560)
         .interactiveDismissDisabled(task != nil && failures == nil)
+        .onChange(of: folderPath, initial: true) { checkFolder() }
+        // 接上硬盘, 或在访达里建好文件夹再回来
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in checkFolder() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in checkFolder() }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder], allowsMultipleSelection: false) { r in
             if case .success(let u) = r, let f = u.first { folderPath = f.path }
         }
@@ -97,6 +103,7 @@ struct ExportSheet: View {
                         Button("选择…") { picking = true }
                     }
                 }
+                if !canWrite { Text("找不到这个文件夹, 或没有写入权限。请重新选择。").font(.callout).foregroundStyle(.red) }
                 TextField("文件名后缀", text: $options.suffix, prompt: Text("例如 -web"))
                 Text("同名文件会自动加序号, 不会覆盖已有文件。").font(.callout).foregroundStyle(.secondary)
             }
@@ -127,18 +134,42 @@ struct ExportSheet: View {
         VStack(spacing: 14) {
             Image(systemName: failures.isEmpty && !cancelled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 44)).foregroundStyle(failures.isEmpty && !cancelled ? .green : .orange).accessibilityHidden(true)
-            Text(cancelled ? "已停止导出, 完成的照片已保留" : failures.isEmpty ? "已导出 \(ids.count) 张照片" : "\(failures.count) 项导出失败").font(.title2.bold())
+            Text(summary(failures)).font(.title2.bold())
             if reduced > 0 { Text("其中 \(reduced) 张超过 \(String(ImageSupport.maxEdge)) 像素, 已缩小到长边 \(String(ImageSupport.maxEdge)) 像素导出。").foregroundStyle(.secondary).multilineTextAlignment(.center) }
             if !failures.isEmpty {
                 List(failures, id: \.self) { f in
                     VStack(alignment: .leading) { Text(f.name).bold(); Text(f.reason).font(.callout).foregroundStyle(.secondary) }.textSelection(.enabled)
                 }
             }
+            if cancelled || failures.count < count {
+                Button("在访达中显示") { NSWorkspace.shared.open(folder) }.disabled(!canWrite)
+            } else {
+                // 只在一张都没导出时提供, 否则再导一次会多出重复的文件
+                Button("返回修改", action: back)
+            }
         }
         .padding(30)
+        // 回车由「完成」处理, Esc 也关闭
+        .background { Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).opacity(0).accessibilityHidden(true) }
     }
 
+    private func summary(_ failures: [ExportFailure]) -> String {
+        if cancelled { return "已停止导出, 完成的照片已保留" + (failures.isEmpty ? "" : ", \(failures.count) 张失败") }
+        return failures.isEmpty ? "已导出 \(count) 张照片" : "已导出 \(count - failures.count) 张, \(failures.count) 张失败"
+    }
+
+    private func back() {
+        (failures, progress) = (nil, nil)
+        (cancelled, reduced) = (false, 0)
+        checkFolder()
+    }
+
+    private func checkFolder() { canWrite = FileManager.default.isWritableFile(atPath: folder.path(percentEncoded: false)) }
+
     private func start() {
+        // 数值框在失去焦点时才写回, 先让它提交刚输入的长边
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        if limitsSize, !isOriginal, edge < 64 { return NSSound.beep() }
         var o = options
         o.longEdge = limitsSize && !isOriginal ? max(64, edge) : nil
         if !o.keepMetadata { o.keepLocation = false }
@@ -147,10 +178,13 @@ struct ExportSheet: View {
         progress = (0, ids.count)
         task = Task {
             await EditSession.current?.flush()?.value // 先落库未保存的编辑
+            checkFolder()
+            guard canWrite else { (progress, task, cancelled) = (nil, nil, false); return } // 回到表单, 那里有说明
             let f = await Exporter.shared.export(ids, options: o, to: folder) { done, total in
                 if !cancelled { progress = (done, total) }
             }
             reduced = await Exporter.oversized(ids, o)
+            checkFolder()
             failures = f
             task = nil
         }

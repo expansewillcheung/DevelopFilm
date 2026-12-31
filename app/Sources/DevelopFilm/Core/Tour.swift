@@ -223,6 +223,7 @@ import Vision
 
         try await trouble()
         try await regressions()
+        await menus()
 
         await panel("16-设置", key: ",")
         await panel("17-快捷键", key: "/")
@@ -264,6 +265,73 @@ import Vision
         }
     }
 
+    /// 应用不在最前时, SwiftUI 只在打开菜单时更新它: 按打开一次处理
+    private static func refresh(_ menu: NSMenu) {
+        menu.delegate?.menuNeedsUpdate?(menu)
+        menu.delegate?.menuWillOpen?(menu)
+        menu.update()
+        menu.delegate?.menuDidClose?(menu)
+    }
+
+    /// 菜单只在该生效的地方可用, 对比原图的两种按法各按各的规则
+    private static func menus() async {
+        print("\n菜单与快捷键")
+        let store = LibraryStore.shared
+        func item(_ title: String) -> NSMenuItem? {
+            for menu in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] {
+                refresh(menu)
+                if let i = menu.items.first(where: { $0.title == title }) { return i }
+            }
+            return nil
+        }
+        func expect(_ title: String, _ on: Bool, _ place: String) async {
+            await wait("\(place)\(on ? "可用" : "不可用"): \(title)", 3) { item(title)?.isEnabled == on }
+        }
+        func press(_ up: Bool, _ flags: NSEvent.ModifierFlags = []) async {
+            guard let w = mainWindow, let e = NSEvent.keyEvent(with: up ? .keyUp : .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, characters: "\\", charactersIgnoringModifiers: "\\", isARepeat: false, keyCode: 42) else { return }
+            NSApp.postEvent(e, atStart: false)
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        store.sidebar = .scope(.all)
+        store.openAsset = nil
+        NSApp.activate()
+        mainWindow?.makeKeyAndOrderFront(nil)
+        try? await Task.sleep(for: .seconds(1))
+        await store.reload()
+        // 前面的步骤会留下提示框与原文件已删除的照片
+        if let m = store.errorMessage { print("    关闭提示: \(m)"); store.errorMessage = nil }
+        var found: AssetCell?
+        for c in store.cells where !c.isRaw { if let d = try? await Catalog.shared.detail(c.id), FileManager.default.fileExists(atPath: d.path) { found = c; break } }
+        guard let c = found else { return check(false, "没有可用照片") }
+        store.focus(c.id)
+        await expect("移到废纸篓", true, "网格里选中照片时")
+        await expect("自动调整", true, "网格里选中照片时")
+        store.sidebar = .people
+        await expect("移到废纸篓", false, "人物页")
+        check(store.selection.isEmpty, "人物页不留看不见的选区")
+        store.sidebar = .scope(.all)
+        store.focus(c.id)
+        store.isCulling = true
+        store.openAsset = c.id
+        await wait("从选片打开单张", 20) { EditSession.current?.assetID == c.id && EditSession.current?.hasSource == true }
+        store.isCulling = false
+        // 按键只送给最前面的窗口; 锁屏时应用到不了最前
+        if !NSApp.isActive || mainWindow?.isKeyWindow != true {
+            print("  - 窗口不在最前, 跳过 \\ 与 ⌘\\ 的按键检查")
+        } else if let s = EditSession.current {
+            await press(false, .command); await press(true, .command)
+            check(s.isComparing, "⌘\\ 松开后仍在对比")
+            await press(false, .command); await press(true, .command)
+            check(!s.isComparing, "再按 ⌘\\ 退出对比")
+            await press(false)
+            check(s.isComparing, "按住 \\ 对比")
+            await press(true)
+            check(!s.isComparing, "松开 \\ 还原")
+        }
+        store.openAsset = nil
+        await expect("自动调整", true, "返回网格后")
+    }
+
     /// 用菜单快捷键打开辅助窗口, 截图后关闭
     private static func panel(_ name: String, key: String) async {
         let before = Set(NSApp.windows.filter(\.isVisible).map(\.windowNumber))
@@ -275,6 +343,11 @@ import Vision
         await wait("打开窗口 \(name)", 5) { w = NSApp.windows.first { $0.isVisible && !before.contains($0.windowNumber) && $0.frame.width > 200 }; return w != nil }
         try? await Task.sleep(for: .seconds(1))
         guard let w else { return }
+        if w.isKeyWindow, let photo = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "照片" }) {
+            refresh(photo)
+            try? await Task.sleep(for: .milliseconds(300))
+            check(photo.items.first { $0.title == "移到废纸篓" }?.isEnabled == false, "\(name) 在前时不能改动图库")
+        }
         guard takesShots else { return w.close() }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
