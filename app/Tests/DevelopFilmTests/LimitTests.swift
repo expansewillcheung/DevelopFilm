@@ -66,7 +66,9 @@ final class LimitTests: LibraryTestCase {
         let ids = try await library([try gray()])
         var e = Edit.neutral
         e.film = .init(film: "kodak_ektar_100", grain: 0, amount: 60)
-        (e.film?.output, e.film?.push) = (.scan, 1) // 点选后会沿用的成片方式与冲洗
+        // 点选后会沿用的成片方式与冲洗
+        e.film?.output = .scan
+        e.film?.push = 1
         try await save(e, ids[0])
         let s = await open(ids[0], editing: true)
         s.tab = .film
