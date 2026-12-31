@@ -15,6 +15,7 @@ final class ThumbnailService: @unchecked Sendable {
     private let io = DispatchQueue(label: "DevelopFilm.thumbs.write", qos: .utility)
     private var writes = 0
     static let backlog = 256 << 20
+    static func accepts(_ bytes: Int, pending: Int, isEdited: Bool) -> Bool { isEdited || pending + bytes <= backlog }
     private let pending = OSAllocatedUnfairLock(initialState: 0)
     /// 等待写盘的字节数
     var pendingBytes: Int { pending.withLock { $0 } }
@@ -93,7 +94,7 @@ final class ThumbnailService: @unchecked Sendable {
     private func save(_ im: CGImage, _ url: URL, isEdited: Bool) {
         let bytes = im.bytesPerRow * im.height
         guard pending.withLock({ p in
-            guard isEdited || p + bytes <= Self.backlog else { return false }
+            guard Self.accepts(bytes, pending: p, isEdited: isEdited) else { return false }
             p += bytes
             return true
         }) else { return }

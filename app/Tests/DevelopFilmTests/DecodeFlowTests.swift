@@ -10,16 +10,41 @@ final class DecodeFlowTests: TestCase {
         let u = try TestData.photo("photos/iss042e297200.NEF")
         let done = expectation(description: "最后一张解码完")
         let work = Task {
-            // 编号不同就不共用缓存, 等于翻过 16 张不同的照片
-            for i in 0..<16 {
+            // 编号不同就不共用缓存, 等于翻过 32 张不同的照片
+            for i in 0..<32 {
                 let t = Task { for try await _ in RawDecoder.shared.sources(id: Int64(-500 - i), path: u.path, edit: .neutral, maxPixel: 3840) {} }
-                try await Task.sleep(for: .milliseconds(100))
-                if i < 15 { t.cancel() } else { try await t.value; done.fulfill() }
+                try await Task.sleep(for: .milliseconds(30))
+                if i < 31 { t.cancel() } else { try await t.value; done.fulfill() }
             }
         }
         await fulfillment(of: [done], timeout: 60)
         work.cancel()
         RawDecoder.shared.trimCaches()
+    }
+
+    /// RAW 解码途中, 预览上传与画面渲染不排在它后面
+    func testRenderingDoesNotWaitForRawDecode() async throws {
+        let u = try TestData.photo("photos/iss042e297200.NEF")
+        _ = try await RawDecoder.shared.source(id: -650, path: u.path, edit: .neutral, maxPixel: nil) // 模型先载入
+        var decoded = false
+        let raw = Task { _ = try await RawDecoder.shared.source(id: -651, path: u.path, edit: .neutral, maxPixel: nil); decoded = true }
+        try await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<3 {
+            let t = try await ImageSupport.texture(from: CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 600, height: 400)))
+            let s = RenderSource(texture: t, fullSize: CGSize(width: 600, height: 400), isRaw: false, faces: [], masks: nil)
+            _ = try await Renderer.shared.render(s, edit: .neutral, viewport: fullFrame, size: CGSize(width: 600, height: 400), showFrame: false, histogram: false)
+        }
+        XCTAssertFalse(decoded, "渲染等到了 RAW 解码之后")
+        try await raw.value
+        RawDecoder.shared.trimCaches()
+    }
+
+    /// 写盘积压到上限就不再接收, 编辑过的例外
+    func testThumbnailBacklogIsBounded() {
+        let limit = ThumbnailService.backlog
+        XCTAssertTrue(ThumbnailService.accepts(1000, pending: limit - 1000, isEdited: false))
+        XCTAssertFalse(ThumbnailService.accepts(1000, pending: limit - 999, isEdited: false))
+        XCTAssertTrue(ThumbnailService.accepts(1000, pending: limit, isEdited: true))
     }
 
     /// 还没轮到的解码, 取消后立即返回, 不等前面那张

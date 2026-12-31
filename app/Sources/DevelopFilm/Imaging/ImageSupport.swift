@@ -98,13 +98,14 @@ enum ImageSupport {
         private var users = 0
         private var generation = 0
         private let queue: DispatchQueue
-        init(_ name: String) { queue = DispatchQueue(label: "DevelopFilm.decode." + name) }
+        private let commands: MTLCommandQueue
+        init(_ name: String, _ commands: MTLCommandQueue) { queue = DispatchQueue(label: "DevelopFilm.decode." + name); self.commands = commands }
 
         /// 在自己的线程上编码, 不占 Swift 并发的线程: RAW 9 编码要一秒多, 途中还要等系统在并发线程上完成的工作;
         /// 几个线程都堵在同一个上下文的锁上时, 那份工作排不上, 整个程序会永久卡死。
         /// 同一上下文本来就只能逐个编码, 排队不会变慢; 还没轮到的可以随时取消。
         /// 成功返回后, 调用方等 GPU 完成再 release()。
-        func encode(_ body: @escaping (CIContext) throws -> MTLCommandBuffer) async throws -> MTLCommandBuffer {
+        func encode(_ body: @escaping (CIContext, MTLCommandBuffer) -> Void) async throws -> MTLCommandBuffer {
             let state = OSAllocatedUnfairLock<CheckedContinuation<MTLCommandBuffer, Error>?>(uncheckedState: nil)
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { c in
@@ -114,7 +115,11 @@ enum ImageSupport {
                     queue.async { [self] in
                         guard let c = state.withLockUnchecked({ let c = $0; $0 = nil; return c }) else { return }
                         let context = acquire()
-                        let r = Result { try autoreleasepool { try body(context) } }
+                        let r = Result {
+                            guard let cb = commands.makeCommandBuffer() else { throw CatalogError(message: "Metal 命令缓冲不可用") }
+                            autoreleasepool { body(context, cb) }
+                            return cb
+                        }
                         if case .failure = r { release() }
                         c.resume(with: r)
                     }
@@ -129,7 +134,7 @@ enum ImageSupport {
                 users += 1
                 generation += 1
                 if let context { return context }
-                let c = CIContext(mtlCommandQueue: Renderer.shared.queue, options: [
+                let c = CIContext(mtlCommandQueue: commands, options: [
                     .workingColorSpace: extendedLinear2020, .workingFormat: CIFormat.RGBAh.rawValue, .cacheIntermediates: false, .name: "decode",
                 ])
                 context = c
@@ -144,9 +149,10 @@ enum ImageSupport {
         }
         func drop() { lock.withLock { if users == 0 { context = nil } } }
     }
-    private static let rawDecoding = DecodeContext("raw")
+    /// RAW 用单独的命令队列: 同一队列按提交顺序执行, 解码要等神经网络, 会把画面渲染一起堵住半秒以上
+    private static let rawDecoding = DecodeContext("raw", Renderer.shared.device.makeCommandQueue() ?? Renderer.shared.queue)
     /// 内嵌预览与普通图片另用一个上下文, 不必排在 RAW 后面等
-    private static let imageDecoding = DecodeContext("image")
+    private static let imageDecoding = DecodeContext("image", Renderer.shared.queue)
     static func dropDecodeContext() { rawDecoding.drop(); imageDecoding.drop() }
 
     /// 渲染成线性 Rec.2020 的私有纹理, 首行 = 图像顶部。
@@ -159,12 +165,10 @@ enum ImageSupport {
         d.usage = [.shaderRead, .shaderWrite, .renderTarget]
         guard let t = r.device.makeTexture(descriptor: d) else { throw CatalogError(message: "显存不足") }
         let decoding = raw ? rawDecoding : imageDecoding
-        let cb = try await decoding.encode { context in
+        let cb = try await decoding.encode { context, cb in
             var im = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
             if !topDown { im = im.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: e.height)) }
-            guard let cb = r.queue.makeCommandBuffer() else { throw CatalogError(message: "Metal 命令缓冲不可用") }
             context.render(im, to: t, commandBuffer: cb, bounds: CGRect(origin: .zero, size: e.size), colorSpace: extendedLinear2020)
-            return cb
         }
         defer { decoding.release() }
         try await finish(cb)

@@ -140,7 +140,9 @@ final class ImagingBench: XCTestCase {
     func test30Flip() async throws {
         let items = try await imported(try files("cr3", 24))
         for (i, _) in items { _ = await ThumbnailService.shared.image(id: i, version: 0, isEdited: false, pixel: 512) }
-        for gap in [100, 250, 400] {
+        // 旧版间隔短时会卡死, 对照时只测较长的间隔
+        let gaps = ProcessInfo.processInfo.environment["DEVELOPFILM_BENCH_GAPS"]?.split(separator: ",").compactMap { Int($0) } ?? [100, 250, 400]
+        for gap in gaps {
             var first: [Double] = [], done: [Double] = []
             var seen = 0
             for r in 0..<3 {
