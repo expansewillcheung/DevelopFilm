@@ -49,6 +49,80 @@ final class CatalogTests: TestCase {
         XCTAssertTrue(left.isEmpty)
     }
 
+    // MARK: 永久删除
+
+    /// 确认框按下前就要说清连带的文件; 等待确认期间新配上的文件不在其中, 不能一起删掉
+    func testRemovalCountsPairsAndStaysFixed() async throws {
+        let c = try open()
+        _ = try await c.importItems([item("/a/X.NEF", raw: true), item("/a/X.JPG"), item("/a/Y.NEF", raw: true), item("/a/Y.JPG"), item("/a/Z.JPG"), item("/a/别的.JPG")])
+        let shown = try await c.cells(pairs(true)), ask = shown.filter { $0.hasTwin }.map(\.id)
+        XCTAssertEqual(ask.count, 2)
+        let r = try await c.removal(of: ask)
+        XCTAssertEqual([r.photos, r.paired, r.ids.count], [2, 2, 4])
+        XCTAssertTrue(r.explanation.contains("2 个成对") && r.explanation.contains("共 4 个文件"), r.explanation)
+
+        _ = try await c.importItems([item("/a/X.HEIC")])
+        try await c.remove(r, moveFilesToTrash: false)
+        var left: [String] = []
+        for i in try await c.cells(pairs(false)) { if let d = try await c.detail(i.id) { left.append(d.name) } }
+        XCTAssertEqual(left.sorted(), ["X.HEIC", "Z.JPG", "别的.JPG"])
+
+        // 分开显示时不连带
+        prefer("mergePairs", false)
+        _ = try await c.importItems([item("/a/W.NEF", raw: true), item("/a/W.JPG")])
+        let raw = try await c.cells(pairs(false)).filter { $0.isRaw }.map(\.id)
+        let one = try await c.removal(of: raw)
+        XCTAssertEqual([one.photos, one.paired], [1, 0])
+        XCTAssertFalse(one.explanation.contains("成对"), one.explanation)
+    }
+
+    /// 推出后留下的空文件夹不算接着硬盘
+    func testStaleMountFolderIsOffline() throws {
+        let volumes = dir.path(percentEncoded: false) + "Volumes"
+        try FileManager.default.createDirectory(atPath: volumes + "/CARD", withIntermediateDirectories: true)
+        XCTAssertEqual(Catalog.original(at: volumes + "/CARD/1.jpg", volumes: volumes), .offline(volume: "CARD"))
+        XCTAssertEqual(Catalog.original(at: volumes + "/没有/1.jpg", volumes: volumes), .offline(volume: "没有"))
+        XCTAssertEqual(Catalog.original(at: dir.appending(path: "1.jpg").path), .gone)
+    }
+
+    /// 回归: 硬盘没接时曾静默删掉记录, 文件仍留在硬盘上
+    func testOfflineVolumeKeepsRecord() async throws {
+        let c = try open(), volume = "/Volumes/df-\(UUID().uuidString)"
+        _ = try await c.importItems([item(volume + "/DCIM/离线.NEF", raw: true), item(volume + "/DCIM/离线.JPG"), item(dir.path + "/真的没了.jpg")])
+        let all = try await c.cells(pairs(true)).map(\.id)
+        XCTAssertEqual(all.count, 2)
+        do {
+            try await c.remove(all, moveFilesToTrash: true)
+            XCTFail("应说明有照片没删除")
+        } catch let e as CatalogError {
+            XCTAssertTrue(e.message.contains("离线.NEF") && e.message.contains("离线.JPG") && e.message.contains("2 个"), e.message)
+            XCTAssertFalse(e.message.contains("真的没了"), e.message)
+        }
+        let left = try await c.cells(pairs(false)).count
+        XCTAssertEqual(left, 2, "离线的一对保留, 确实没有文件的那张移除")
+        try await c.remove(all, moveFilesToTrash: false)
+        let none = try await c.cells(pairs(false)).count
+        XCTAssertEqual(none, 0, "仍可只从图库移除")
+    }
+
+    /// 文件夹没有权限时同样看不到文件, 但它还在
+    func testUnreadableFolderKeepsRecord() async throws {
+        let c = try open(), folder = dir.appending(path: "locked", directoryHint: .isDirectory), fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let u = folder.appending(path: "1.jpg")
+        try Data([1]).write(to: u)
+        _ = try await c.importItems([item(u.path)])
+        let id = try await c.cells(pairs(true)).map(\.id)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        do {
+            try await c.remove(id, moveFilesToTrash: true)
+            XCTFail("应说明有照片没删除")
+        } catch let e as CatalogError { XCTAssertTrue(e.message.contains("1.jpg"), e.message) }
+        let left = try await c.cells(pairs(true)).count
+        XCTAssertEqual(left, 1)
+    }
+
     /// 回归: 读不到的照片 (例如外置盘没插) 曾得 0 分并被建议淘汰
     func testUnreadablePhotoGetsNoSuggestion() async throws {
         let c = try open()
@@ -60,6 +134,22 @@ final class CatalogTests: TestCase {
         XCTAssertEqual(cell.suggestion, .none)
         let pending = try await c.pending(limit: 5)
         XCTAssertTrue(pending.isEmpty, "不会无限重试")
+    }
+
+    func testStatusMentionsPhotosWithoutResult() {
+        func status(_ pending: Int, _ unreachable: Int, _ damaged: Int, live: Int? = nil, paused: Bool = false) -> AnalysisStatus {
+            var c = LibraryCounts()
+            (c.pending, c.unreachable, c.damaged) = (pending, unreachable, damaged)
+            return AnalysisStatus(c, live: live, paused: paused)
+        }
+        XCTAssertEqual(status(0, 0, 0).text, "全部照片已分析")
+        XCTAssertEqual(status(0, 0, 0).notes, [])
+        let s = status(0, 3, 2)
+        XCTAssertFalse(s.text.contains("全部"), s.text)
+        XCTAssertEqual(s.notes.map { $0.components(separatedBy: ":")[0] }, ["3 张读不到", "2 张无法分析"])
+        XCTAssertEqual(status(9, 0, 0, live: 5).text, "分析中, 剩余 5 张")
+        // 回归: 暂停期间导入的照片队列不知道, 曾显示「全部照片已分析」
+        XCTAssertEqual(status(4, 0, 0, paused: true).text, "已暂停, 剩余 4 张")
     }
 
     func testRelocateFindsMovedFile() async throws {

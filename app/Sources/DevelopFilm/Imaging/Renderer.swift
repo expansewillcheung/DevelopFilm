@@ -751,6 +751,10 @@ final class Renderer: @unchecked Sendable {
             shared.luts[name] = nil
             // 同名重新导入时, 正打开的照片要换上新的
             Task { @MainActor in EditSession.current?.lutChanged(name) }
+            // 排在换掉旧表之后, 重新生成的缩略图才是新效果
+            Task {
+                do { try await Catalog.shared.lutReplaced(name) } catch { log.error("LUT \(name, privacy: .public) 的缩略图未能更新: \(error.localizedDescription, privacy: .public)") }
+            }
         }
         return name
     }

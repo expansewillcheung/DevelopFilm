@@ -76,13 +76,13 @@ const VERSION: i64 = 3;
 /// 编号永不复用: 撤销记录里留着人物编号, 复用会把脸归给后来的另一个人
 const NEW_PERSON: &str = "INSERT INTO people(name,id) VALUES(?,1+max(coalesce((SELECT max(id) FROM people),0),(SELECT v FROM meta WHERE k='last_person')))";
 
-/// 图库里是否已有同一个文件, 只是路径大小写不同 (macOS 磁盘通常不分大小写)
-fn known_by_other_case(c: &Connection, path: &str) -> R<bool> {
+/// 图库里已有的同一个文件, 只是路径大小写不同 (macOS 磁盘通常不分大小写)
+fn known_by_other_case(c: &Connection, path: &str) -> R<Option<i64>> {
     use std::os::unix::fs::MetadataExt;
     let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
     let lower = path.to_lowercase();
-    let near: Vec<String> = c.prepare_cached("SELECT path FROM assets WHERE stem=?1 AND path<>?2")?.query_map([stem(path).as_str(), path], |r| r.get(0))?.collect::<R<_>>()?;
-    Ok(near.iter().any(|p| p.to_lowercase() == lower && id(p).is_some() && id(p) == id(path)))
+    let near: Vec<(i64, String)> = c.prepare_cached("SELECT id,path FROM assets WHERE stem=?1 AND path<>?2")?.query_map([stem(path).as_str(), path], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<R<_>>()?;
+    Ok(near.into_iter().find(|(_, p)| p.to_lowercase() == lower && id(p).is_some() && id(p) == id(path)).map(|n| n.0))
 }
 
 /// 同目录同名、却明显不是同一次拍摄的 JPEG 与 RAW (旧版复制导入会把不同相机的 DSC_0001 凑到一起) 不算一对:
@@ -438,6 +438,8 @@ enum Op {
     Detail { id: i64 },
     Mark { ids: Vec<i64>, rating: Option<u8>, flag: Option<i8>, favorite: Option<bool>, trashed: Option<bool>, #[serde(default)] pairs: bool },
     SaveEdit { ids: Vec<i64>, edit: Option<String> },
+    /// 用到这个 LUT 的照片版本号加一, 编辑不变
+    LutReplaced { name: String },
     Edit { id: i64 },
     Pending { limit: u32 },
     SaveAnalysis { id: i64, metrics: Metrics, faces: Vec<FaceInfo>, tags: Vec<(String, f32)>, print: String, #[serde(default)] model: i64 },
@@ -551,7 +553,7 @@ fn backup(from: &Path, to: &str) -> R<()> {
     let _ = std::fs::remove_file(&part);
     let run = || -> R<()> {
         // 用独立连接, 备份期间不挡住界面查询与写入
-        connect(from)?.execute("VACUUM INTO ?", [&part])?;
+        reconnect(from)?.execute("VACUUM INTO ?", [&part])?;
         let m: String = Connection::open(&part)?.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
         if m != "ok" {
             return Err(refuse(&format!("备份写出后检查没有通过, 已放弃这一份: {m}")));
@@ -672,7 +674,12 @@ fn value(r: &rusqlite::Row, i: usize) -> R<Sql> {
         Null => Sql::Null,
         Integer(v) => Sql::Integer(v),
         Real(v) => Sql::Real(v),
-        Text(t) => std::str::from_utf8(t).map_or(Sql::Null, |t| Sql::Text(t.into())),
+        Text(t) => match std::str::from_utf8(t) {
+            Ok(t) => Sql::Text(t.into()),
+            // 编辑内容不能直接记为空, 否则分不清是坏了还是没编辑过: 留个空文字, 由 salvage 计数后清掉
+            Err(_) if r.as_ref().column_name(i)? == "edit" => Sql::Text(String::new()),
+            Err(_) => Sql::Null,
+        },
         Blob(b) => Sql::Blob(b.into()),
     })
 }
@@ -728,8 +735,18 @@ fn copy_ends(src: &Connection, dst: &Connection, into: &str, n: usize, queries: 
     ends(src, queries, |r| ins.execute(params_from_iter((0..n).map(|i| value(r, i)).collect::<R<Vec<_>>>()?)).map(|_| ()))
 }
 
+/// 给已打开的图库再开一条连接。文件不见了 (被移走、删除) 时必须报错:
+/// 默认会在原处新建一个空图库, 备份随之变成空的, 下次打开也看不出图库丢了
+fn reconnect(path: &Path) -> R<Connection> {
+    if !path.exists() {
+        return Err(refuse("找不到图库数据库文件, 它可能被移动或删除了"));
+    }
+    setup(Connection::open_with_flags(path, rusqlite::OpenFlags::default() - rusqlite::OpenFlags::SQLITE_OPEN_CREATE)?)
+}
 fn connect(path: &Path) -> R<Connection> {
-    let c = Connection::open(path)?;
+    setup(Connection::open(path)?)
+}
+fn setup(c: Connection) -> R<Connection> {
     c.busy_timeout(std::time::Duration::from_secs(10))?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=1073741824; PRAGMA cache_size=-32768;")?;
     c.set_prepared_statement_cache_capacity(64);
@@ -914,10 +931,10 @@ fn read(c: &Connection, op: Op) -> R<Value> {
         Op::StaleFaces { model } => json!(c.prepare_cached("SELECT count(DISTINCT f.asset) FROM faces f JOIN assets a ON a.id=f.asset WHERE f.model<>? AND a.trashed=0")?.query_row([model], |r| r.get::<_, i64>(0))?),
         Op::Twins { ids } => json!(with_twins(c, ids, true)?),
         Op::Counts { pairs } => c
-            .prepare_cached(&format!("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0 AND NOT {HIDDEN_TWIN}),max(batch) FROM assets a{}", if pairs { format!(" WHERE NOT {HIDDEN_TWIN}") } else { String::new() }))?
+            .prepare_cached(&format!("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0 AND NOT {HIDDEN_TWIN}),max(batch),total(trashed=0 AND analyzed={UNREACHABLE} AND NOT {HIDDEN_TWIN}),total(trashed=0 AND analyzed={SKIPPED} AND NOT {HIDDEN_TWIN}) FROM assets a{}", if pairs { format!(" WHERE NOT {HIDDEN_TWIN}") } else { String::new() }))?
             .query_row([], |r| {
                 let g = |i| -> R<i64> { Ok(r.get::<_, f64>(i)? as i64) };
-                Ok(json!({"all":g(0)?,"favorites":g(1)?,"picks":g(2)?,"rejects":g(3)?,"unreviewed":g(4)?,"edited":g(5)?,"trash":g(6)?,"pending":g(7)?,"last_batch":r.get::<_,Option<i64>>(8)?.unwrap_or(0)}))
+                Ok(json!({"all":g(0)?,"favorites":g(1)?,"picks":g(2)?,"rejects":g(3)?,"unreviewed":g(4)?,"edited":g(5)?,"trash":g(6)?,"pending":g(7)?,"last_batch":r.get::<_,Option<i64>>(8)?.unwrap_or(0),"unreachable":g(9)?,"damaged":g(10)?}))
             })?,
         _ => unreachable!("写操作不走读连接"),
     })
@@ -931,17 +948,25 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             let mut ins = c.prepare_cached("INSERT INTO assets(path,name,size,mtime,taken,width,height,camera,lens,iso,aperture,shutter,focal,raw,batch,stem,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING")?;
             // 编号永不复用: 缩略图缓存以编号命名, 复用会让新照片显示旧照片的图
             let mut id: i64 = c.query_row("SELECT max(coalesce((SELECT max(id) FROM assets),0),(SELECT v FROM meta WHERE k='last_id'))", [], |r| r.get(0))?;
+            let mut known = c.prepare_cached("SELECT id FROM assets WHERE path=?")?;
             let mut n = 0;
+            let mut skipped = vec![];
             for i in &items {
-                if known_by_other_case(c, &i.path)? {
+                if let Some(old) = known_by_other_case(c, &i.path)? {
+                    skipped.push(old);
                     continue;
                 }
                 let k = ins.execute(params![i.path, i.name, i.size, i.mtime, i.taken, i.width, i.height, i.camera, i.lens, i.iso, i.aperture, i.shutter, i.focal, i.raw, batch, stem(&i.path), id + 1])?;
                 id += k as i64;
                 n += k;
+                if k == 0 {
+                    skipped.push(known.query_row([&i.path], |r| r.get(0))?);
+                }
             }
             split_strangers(c)?;
-            json!({"added": n, "skipped": items.len() - n, "batch": batch})
+            // 跳过的照片里仍在废纸篓的: 图库里看不到它们, 要让用户知道
+            let trashed: Vec<i64> = c.prepare_cached(&format!("SELECT id FROM assets WHERE trashed=1 AND id {IN_IDS} ORDER BY id"))?.query_map([ids_json(&skipped)], |r| r.get(0))?.collect::<R<_>>()?;
+            json!({"added": n, "skipped": items.len() - n, "batch": batch, "trashed": trashed})
         }
         Op::Mark { ids, rating, flag, favorite, trashed, pairs } => {
             let ids = with_twins(c, ids, pairs)?;
@@ -952,6 +977,8 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             json!(n)
         }
         Op::SaveEdit { ids, edit } => json!(exec(&format!("UPDATE assets SET edit=?2,version=version+1 WHERE id {IN_IDS}"), &[&ids_json(&ids), &edit])?),
+        // 损坏的 JSON 会让 json_extract 报错并中断整条语句, 先判断
+        Op::LutReplaced { name } => json!(exec("UPDATE assets SET version=version+1 WHERE CASE WHEN json_valid(edit) THEN json_extract(edit,'$.lut.name') END=?1", &[&name])?),
         Op::SaveAnalysis { id, metrics, faces, tags, print, model } => {
             let (score, issues) = cull::evaluate(&metrics, &faces);
             let n = exec("UPDATE assets SET analyzed=1,score=?2,issues=?3,metrics=?4 WHERE id=?1", &[&id, &score, &issues, &serde_json::to_string(&metrics).unwrap()])?;
@@ -1075,6 +1102,10 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             let mut up = c.prepare_cached("UPDATE OR IGNORE assets SET path=?,name=?,stem=?,analyzed=CASE analyzed WHEN 3 THEN 0 ELSE analyzed END WHERE id=?")?;
             let mut n = 0;
             for i in &items {
+                // 那个文件已是图库里的另一张, 只是大小写不同: 两条记录指向同一个文件的话, 删一张会带走另一张
+                if known_by_other_case(c, &i.path)?.is_some() {
+                    continue;
+                }
                 n += up.execute(params![i.path, i.name, stem(&i.path), i.id])?;
             }
             split_strangers(c)?;
@@ -1215,6 +1246,19 @@ mod tests {
         assert!(cell.version == 1 && cell.bits & 2 != 0);
         c.call(r#"{"op":"save_edit","ids":[1],"edit":null}"#).unwrap();
         assert!(ids(c, f("edited")).is_empty());
+    }
+    #[test]
+    fn replaced_lut_bumps_only_its_photos() {
+        let t = open("lut"); let c = &t.0;
+        fill(c, 4);
+        for (id, edit) in [(1, r#"{"lut":{"name":"夜 '景","amount":50}}"#), (2, r#"{"lut":{"name":"别的"}}"#), (3, "坏的 {")] {
+            c.call(&json!({"op":"save_edit","ids":[id],"edit":edit}).to_string()).unwrap();
+        }
+        assert_eq!(c.call(&json!({"op":"lut_replaced","name":"夜 '景"}).to_string()).unwrap(), json!(1));
+        let mut v: Vec<_> = c.query(&f("all")).unwrap().iter().map(|x| (x.id, x.version)).collect();
+        v.sort();
+        assert_eq!(v, [(1, 2), (2, 1), (3, 1), (4, 0)]);
+        assert_eq!(c.call(r#"{"op":"edit","id":1}"#).unwrap(), json!(r#"{"lut":{"name":"夜 '景","amount":50}}"#));
     }
     #[test]
     fn analysis_people_and_names_survive_recluster() {

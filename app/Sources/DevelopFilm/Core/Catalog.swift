@@ -233,8 +233,10 @@ struct Album: Decodable, Identifiable, Hashable, Sendable { let id: Int64; let n
 struct TagCount: Decodable, Identifiable, Hashable, Sendable { let tag: String; let count: Int; var id: String { tag } }
 struct LibraryCounts: Decodable, Hashable, Sendable {
     var all = 0, favorites = 0, picks = 0, rejects = 0, unreviewed = 0, edited = 0, trash = 0, pending = 0
+    /// 没有分析结果的: 原文件读不到, 以及文件无法分析
+    var unreachable = 0, damaged = 0
     var lastBatch: Int64 = 0
-    enum CodingKeys: String, CodingKey { case all, favorites, picks, rejects, unreviewed, edited, trash, pending, lastBatch = "last_batch" }
+    enum CodingKeys: String, CodingKey { case all, favorites, picks, rejects, unreviewed, edited, trash, pending, unreachable, damaged, lastBatch = "last_batch" }
 }
 
 extension CGRect {
@@ -328,6 +330,14 @@ final class Catalog: @unchecked Sendable {
     }
 
     func detail(_ id: Int64) async throws -> AssetDetail? { try await call(["op": "detail", "id": id]) }
+    /// 合并显示时被 RAW 隐藏的同名 JPEG/HEIF
+    func hiddenTwins(of id: Int64) async throws -> [AssetDetail] {
+        guard AssetFilter.mergesPairs else { return [] }
+        let ids: [Int64] = try await call(["op": "twins", "ids": [id]])
+        var out: [AssetDetail] = []
+        for t in ids where t != id { if let d = try await detail(t) { out.append(d) } }
+        return out
+    }
     func counts() async throws -> LibraryCounts { try await call(["op": "counts", "pairs": AssetFilter.mergesPairs]) }
     func people() async throws -> [Person] { try await call(["op": "people", "pairs": AssetFilter.mergesPairs]) }
     func albums() async throws -> [Album] { try await call(["op": "albums", "pairs": AssetFilter.mergesPairs]) }
@@ -345,6 +355,9 @@ final class Catalog: @unchecked Sendable {
         let json: Any = e.flatMap { $0.isNeutral ? nil : $0.json } ?? NSNull()
         try await run(["op": "save_edit", "ids": ids, "edit": json])
     }
+
+    /// LUT 文件换了内容: 用到它的照片版本号加一, 内存与磁盘上的旧缩略图随之失效
+    func lutReplaced(_ name: String) async throws { try await run(["op": "lut_replaced", "name": name]) }
 
     func mark(_ ids: [Int64], rating: Int? = nil, flag: Flag? = nil, favorite: Bool? = nil, trashed: Bool? = nil) async throws {
         var r: [String: Any] = ["op": "mark", "ids": ids, "pairs": AssetFilter.mergesPairs]
@@ -469,29 +482,70 @@ final class Catalog: @unchecked Sendable {
     }
     func compact() async throws { try await run(["op": "compact"], quiet: true) }
 
+    /// 将要永久删除的一批。确认框显示的与真正删除的是同一份, 等待确认期间选区或配对变了也不受影响
+    struct Removal: Sendable, Equatable {
+        /// 界面上看到的照片张数
+        let photos: Int
+        /// 连同成对的 JPEG/HEIF, 每个编号对应一个文件
+        let ids: [Int64]
+        var paired: Int { ids.count - photos }
+    }
+    func removal(of ids: [Int64]) async throws -> Removal {
+        Removal(photos: Set(ids).count, ids: AssetFilter.mergesPairs ? try await call(["op": "twins", "ids": ids]) : ids)
+    }
+
+    enum Original: Equatable { case present, gone, offline(volume: String), unreadable(String) }
+    /// 原文件此刻的状况。只有确知不在了才算 gone: 硬盘没接、没有权限时同样看不到文件, 但它还在
+    static func original(at path: String, volumes: String = "/Volumes") -> Original {
+        var s = stat()
+        if lstat(path, &s) == 0 { return .present }
+        let e = errno
+        guard e == ENOENT || e == ENOTDIR else { return .unreadable(String(cString: strerror(e))) }
+        if path.hasPrefix(volumes + "/"), let name = path.dropFirst(volumes.count + 1).split(separator: "/").first {
+            // 推出后可能留下同名的空文件夹, 所以要看它是不是另一个卷
+            var (root, volume) = (stat(), stat())
+            if stat(volumes, &root) != 0 || stat("\(volumes)/\(name)", &volume) != 0 || root.st_dev == volume.st_dev { return .offline(volume: String(name)) }
+        }
+        return .gone
+    }
+
     /// 从图库移除记录。只有 moveFilesToTrash 为 true 时才把原文件移到废纸篓 (可从废纸篓恢复)。
-    func remove(_ ids: [Int64], moveFilesToTrash: Bool) async throws {
-        var ids = AssetFilter.mergesPairs ? try await call(["op": "twins", "ids": ids]) : ids
-        var failed: [String] = []
+    func remove(_ ids: [Int64], moveFilesToTrash: Bool) async throws { try await remove(removal(of: ids), moveFilesToTrash: moveFilesToTrash) }
+    func remove(_ removal: Removal, moveFilesToTrash: Bool) async throws {
+        var ids = removal.ids
+        var (failed, offline, volumes) = ([String](), [String](), Set<String>())
         if moveFilesToTrash {
             // 先移文件再删记录: 移动失败的照片仍留在图库里, 不会变成找不到的孤儿文件
             var done: [Int64] = []
             for id in ids {
                 guard let d = try await detail(id) else { continue }
-                do {
-                    if FileManager.default.fileExists(atPath: d.path) { try FileManager.default.trashItem(at: d.url, resultingItemURL: nil) }
-                    done.append(id)
-                } catch { failed.append("\(d.name): \(error.localizedDescription)") }
+                switch Self.original(at: d.path) {
+                case .gone: done.append(id)
+                case .offline(let v): offline.append(d.name); volumes.insert(v)
+                case .unreadable(let why): failed.append("\(d.name): \(why)")
+                case .present:
+                    do {
+                        try FileManager.default.trashItem(at: d.url, resultingItemURL: nil)
+                        done.append(id)
+                    } catch { failed.append("\(d.name): \(error.localizedDescription)") }
+                }
             }
             ids = done
         }
         try await run(["op": "remove", "ids": ids])
-        if !failed.isEmpty { throw CatalogError(message: "以下文件未能移到废纸篓, 已保留在图库中:\n" + failed.prefix(10).joined(separator: "\n")) }
+        func list(_ names: [String]) -> String { names.prefix(10).joined(separator: "\n") + (names.count > 10 ? "\n以及另外 \(names.count - 10) 个" : "") }
+        var notes: [String] = []
+        if !offline.isEmpty {
+            notes.append("\(offline.count) 个文件所在的硬盘「\(volumes.sorted().joined(separator: "」「"))」没有连接, 已保留在图库中。请接上后再删除, 或选择「仅从图库移除」:\n" + list(offline))
+        }
+        if !failed.isEmpty { notes.append("\(failed.count) 个文件未能移到废纸篓, 已保留在图库中:\n" + list(failed)) }
+        if !notes.isEmpty { throw CatalogError(message: notes.joined(separator: "\n\n")) }
     }
 
     // MARK: 导入与分析 (内部)
 
-    struct ImportReply: Decodable, Sendable { let added: Int; let skipped: Int; let batch: Int64 }
+    /// trashed: 跳过的照片里仍在应用废纸篓的
+    struct ImportReply: Decodable, Sendable { let added: Int; let skipped: Int; let batch: Int64; let trashed: [Int64] }
     func importItems(_ items: [[String: Any]]) async throws -> ImportReply {
         let r: ImportReply = try await call(["op": "import", "items": items])
         notify()

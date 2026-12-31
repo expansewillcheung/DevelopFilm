@@ -14,7 +14,7 @@ final class RawDecoder: @unchecked Sendable {
     struct Info: Sendable { var decoder: String; var kelvin: Float?; var tint: Float? }
     enum ResourceStatus: Sendable, Equatable { case ready, downloading, unavailable(String), unknown }
 
-    private struct Key: Hashable { let id: Int64; let path: String; let pixel: Int; let noise: Float; let color: Float }
+    private struct Key: Hashable { let id: Int64; let path: String; let pixel: Int; let denoise: Edit.Denoise; var noise: Float { denoise.noise }; var color: Float { denoise.color } }
     private struct Entry { let source: RenderSource; let decoder: CIRAWDecoderVersion?; let bytes: Int; var used: UInt64 }
 
     private let lock = NSLock()
@@ -108,7 +108,7 @@ final class RawDecoder: @unchecked Sendable {
 
     private func key(_ id: Int64, _ path: String, _ e: Edit, _ maxPixel: CGFloat?) -> Key {
         // 尺寸按 512 分档, 窗口微调不会触发重新解码
-        Key(id: id, path: path, pixel: maxPixel.map { Int(($0 / 512).rounded(.up)) * 512 } ?? 0, noise: e.noise, color: e.colorNoise)
+        Key(id: id, path: path, pixel: maxPixel.map { Int(($0 / 512).rounded(.up)) * 512 } ?? 0, denoise: e.denoise)
     }
 
     private func lookup(_ k: Key) -> RenderSource? {
@@ -116,7 +116,7 @@ final class RawDecoder: @unchecked Sendable {
             clock += 1
             // 已有更大的解码可以直接复用, 但不拿全尺寸图来画小预览
             let hit = cache.first { c, _ in
-                c.id == k.id && c.path == k.path && c.noise == k.noise && c.color == k.color && (c.pixel == k.pixel || (k.pixel > 0 && c.pixel > k.pixel && c.pixel <= k.pixel * 2))
+                c.id == k.id && c.path == k.path && c.denoise == k.denoise && (c.pixel == k.pixel || (k.pixel > 0 && c.pixel > k.pixel && c.pixel <= k.pixel * 2))
             }
             guard let hit else { return nil }
             cache[hit.key]?.used = clock
@@ -191,8 +191,8 @@ final class RawDecoder: @unchecked Sendable {
                 if f.isLocalToneMapSupported { f.localToneMapAmount = 0 }
                 if f.isLensCorrectionSupported { f.isLensCorrectionEnabled = true }
                 if f.isHighlightRecoverySupported { f.isHighlightRecoveryEnabled = true }
-                if k.noise > 0, f.isLuminanceNoiseReductionSupported { f.luminanceNoiseReductionAmount = k.noise / 100 }
-                if k.color > 0, f.isColorNoiseReductionSupported { f.colorNoiseReductionAmount = k.color / 100 }
+                if k.noise > 0, f.isLuminanceNoiseReductionSupported { f.luminanceNoiseReductionAmount = Self.strength(k.noise, k.denoise.noiseScale, from: f.luminanceNoiseReductionAmount) }
+                if k.color > 0, f.isColorNoiseReductionSupported { f.colorNoiseReductionAmount = Self.strength(k.color, k.denoise.colorScale, from: f.colorNoiseReductionAmount) }
                 guard var image = f.outputImage, !image.extent.isInfinite, !image.extent.isEmpty else { throw last }
                 if k.noise > 0, !f.isLuminanceNoiseReductionSupported { image = Self.denoise(image, k.noise) }
                 if k.color > 0, !f.isColorNoiseReductionSupported { image = Self.denoiseColor(image, k.color) }
@@ -244,6 +244,11 @@ final class RawDecoder: @unchecked Sendable {
               let w = p[kCGImagePropertyPixelWidth] as? Double, let h = p[kCGImagePropertyPixelHeight] as? Double, w > 0, h > 0 else { return nil }
         let o = p[kCGImagePropertyOrientation] as? Int ?? 1
         return o >= 5 ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+    }
+
+    /// 滑块为 0 时用的是解码器按感光度给出的默认强度 (ISO 6400 约 0.15), 所以要从它往上加
+    static func strength(_ amount: Float, _ scale: Int, from standard: Float) -> Float {
+        scale < 2 ? amount / 100 : standard + (1 - standard) * amount / 100
     }
 
     private static func denoise(_ im: CIImage, _ amount: Float) -> CIImage {

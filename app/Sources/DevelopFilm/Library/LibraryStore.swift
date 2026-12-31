@@ -342,13 +342,37 @@ final class LibraryStore {
 
     private func setTrashed(_ ids: [Int64], _ value: Bool) {
         undoStep(value ? "移到废纸篓" : "恢复") { $0.setTrashed(ids, !value) }
-        change { try await Catalog.shared.mark(ids, trashed: value) }
+        change {
+            try await Catalog.shared.mark(ids, trashed: value)
+            if !value { AnalysisQueue.shared.start() } // 在废纸篓里时不分析, 恢复后补上
+        }
     }
 
-    func deletePermanently(_ ids: [Int64], moveFiles: Bool) {
-        selection.subtract(ids)
+    /// 恢复导入时发现仍在废纸篓里的照片。落库后才返回, 导入面板据此显示结果
+    func restoreImported(_ ids: [Int64]) async throws {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            change {
+                do {
+                    try await Catalog.shared.mark(ids, trashed: false)
+                    self.undoStep("恢复") { $0.setTrashed(ids, true) }
+                    AnalysisQueue.shared.start()
+                    done.resume()
+                } catch { done.resume(throwing: error) }
+            }
+        }
+    }
+
+    /// 等待确认的永久删除
+    var pendingRemoval: Catalog.Removal?
+    func askToDelete() {
+        let ids = targets
+        guard !ids.isEmpty else { return }
+        change { self.pendingRemoval = try await Catalog.shared.removal(of: ids) }
+    }
+    func deletePermanently(_ r: Catalog.Removal, moveFiles: Bool) {
+        selection.subtract(r.ids)
         undoManager.removeAllActions(withTarget: self) // 记录已删除, 之前的标记无从撤销
-        change { try await Catalog.shared.remove(ids, moveFilesToTrash: moveFiles) }
+        change { try await Catalog.shared.remove(r, moveFilesToTrash: moveFiles) }
     }
 
     /// 接受 AI 建议: 只作用于尚未人工标记的照片。
@@ -497,9 +521,12 @@ final class LibraryStore {
     // MARK: 编辑同步与批处理
 
     func copyEdit() {
-        if isEditing, let s = EditSession.current { return s.copyEdit() }
+        if let s = EditSession.current, s.assetID == openAsset, s.isLoaded { return s.copyEdit() }
         guard let id = focused ?? targets.first else { return }
-        change { self.copiedEdit = try await Catalog.shared.edit(for: id) }
+        change {
+            await EditSession.waitForSaves() // 刚离开的照片可能还没写完
+            self.copiedEdit = try await Catalog.shared.edit(for: id)
+        }
     }
 
     func pasteEdit() {
@@ -541,12 +568,7 @@ final class LibraryStore {
             for (n, id) in ids.enumerated() {
                 if Task.isCancelled { break }
                 do {
-                    let before = try await Catalog.shared.edit(for: id)
-                    let after = try await transform(id, before)
-                    if after != before {
-                        try await Catalog.shared.saveEdit(after.isNeutral ? nil : after, for: [id])
-                        old.append((id, before))
-                    }
+                    if let r = try await EditSession.rewrite(id, { try await transform(id, $0) }) { old.append((id, r.before)) }
                 } catch is CancellationError { break } catch { failed += 1 }
                 batch = (n + 1, ids.count, title)
             }
@@ -571,6 +593,7 @@ final class LibraryStore {
         undoStep(name) { $0.restoreEdits(name, box) }
         change {
             await EditSession.waitForSaves()
+            var failed: [Error] = []
             for (id, e) in from.edits {
                 // 正打开的照片由会话改, 画面立即更新, 也不会被会话里的旧编辑覆盖回来
                 if let s = EditSession.current, s.assetID == id, s.isLoaded {
@@ -578,10 +601,13 @@ final class LibraryStore {
                     s.replace(e)
                     continue
                 }
-                let now = try await Catalog.shared.edit(for: id)
-                box.edits.append((id, now))
-                try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
+                do {
+                    let now = try await Catalog.shared.edit(for: id)
+                    box.edits.append((id, now))
+                    try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
+                } catch { failed.append(error) }
             }
+            if let e = CatalogError(failed) { throw e }
         }
     }
 
@@ -616,13 +642,22 @@ final class LibraryStore {
     /// 修改图库的操作按发起顺序逐个执行: 否则连按撤销与重做时, 后一步会读到前一步写了一半的结果
     func change(_ work: @escaping @MainActor () async throws -> Void) {
         let previous = changes
+        unfinished += 1
         changes = Task {
+            defer { unfinished -= 1 }
             await previous?.value
             do { try await work() } catch is CancellationError {} catch {
                 present(error)
                 await reload()
             }
         }
+    }
+
+    @ObservationIgnored private var unfinished = 0
+    /// 退出前等排队的标记、撤销等写完。它们要用主线程, 所以边等边转运行循环; 超时兜底防止退不出去
+    func finishChanges(within seconds: Double) {
+        let end = Date.now.addingTimeInterval(seconds)
+        while unfinished > 0, Date.now < end { RunLoop.current.run(mode: .default, before: min(end, Date.now.addingTimeInterval(0.02))) }
     }
 
     func present(_ error: Error) {
@@ -685,42 +720,10 @@ final class LibraryStore {
     }
 }
 
-/// Vision 分类标签是英文标识符, 常见的给出中文。
-enum TagNames {
-    private static let map: [String: String] = [
-        "people": "人物", "adult": "成人", "child": "儿童", "baby": "婴儿", "crowd": "人群", "portrait": "人像", "clothing": "服饰",
-        "outdoor": "户外", "indoor": "室内", "sky": "天空", "blue_sky": "蓝天", "cloudy": "多云", "sunset_sunrise": "日出日落", "night_sky": "夜空", "moon": "月亮",
-        "land": "陆地", "mountain": "山", "hill": "丘陵", "forest": "森林", "tree": "树木", "plant": "植物", "flower": "花", "grass": "草地", "foliage": "枝叶",
-        "water": "水", "water_body": "水域", "ocean": "海", "beach": "海滩", "sand": "沙", "river": "河流", "lake": "湖", "waterfall": "瀑布", "snow": "雪", "ice": "冰",
-        "animal": "动物", "mammal": "哺乳动物", "dog": "狗", "cat": "猫", "bird": "鸟", "fish": "鱼", "insect": "昆虫", "horse": "马",
-        "food": "美食", "dessert": "甜点", "fruit": "水果", "drink": "饮品", "coffee": "咖啡", "tableware": "餐具",
-        "structure": "建筑结构", "building": "建筑", "bridge": "桥", "street": "街道", "road": "道路", "cityscape": "城市", "skyscraper": "高楼", "house": "房屋",
-        "vehicle": "交通工具", "car": "汽车", "bicycle": "自行车", "train": "火车", "airplane": "飞机", "boat": "船", "motorcycle": "摩托车",
-        "furniture": "家具", "document": "文档", "screenshot": "截图", "art": "艺术", "sport": "运动", "concert": "演出", "wedding": "婚礼", "celebration": "庆祝",
-        "necktie": "领带", "suit": "西装", "flag": "旗帜", "decoration": "装饰", "utensil": "器具", "spoon": "勺子", "plate": "盘子", "cup": "杯子", "rocket": "火箭",
-        "wood": "木材", "jewelry": "首饰", "hat": "帽子", "eyeglasses": "眼镜", "sunglasses": "太阳镜", "footwear": "鞋", "dress": "连衣裙", "uniform": "制服", "costume": "戏服",
-        "bottle": "瓶子", "bowl": "碗", "fork": "叉子", "knife": "刀", "tool": "工具", "container": "容器", "toy": "玩具", "book": "书", "sign": "标牌", "light": "灯光", "lamp": "灯具",
-        "musical_instrument": "乐器", "guitar": "吉他", "piano": "钢琴", "stage": "舞台", "fireworks": "烟花", "flame": "火焰", "candle": "蜡烛", "balloon": "气球",
-        "chair": "椅子", "table": "桌子", "bed": "床", "sofa": "沙发", "window": "窗", "door": "门", "stairs": "楼梯", "interior_room": "室内空间", "kitchen_room": "厨房", "bathroom_room": "浴室",
-        "computer": "电脑", "phone": "手机", "camera": "相机", "printed_page": "印刷品", "handwriting": "手写", "map": "地图", "poster": "海报", "sculpture": "雕塑", "statue": "雕像",
-        "tower": "塔", "church": "教堂", "temple": "寺庙", "castle": "城堡", "ruins": "遗迹", "monument": "纪念碑", "arch": "拱门", "tunnel": "隧道", "railroad": "铁路", "path": "小径", "trail": "步道",
-        "park": "公园", "garden": "花园", "desert": "沙漠", "cliff": "悬崖", "rocks": "岩石", "cave": "洞穴", "island": "岛屿", "harbour": "港口", "pool": "泳池", "fountain": "喷泉",
-        "rainbow": "彩虹", "fog": "雾", "storm": "风暴", "lightning": "闪电", "aurora": "极光", "sun": "太阳", "underwater": "水下", "shore": "岸边", "field": "田野", "agriculture": "农田",
-        "adult_cat": "猫", "feline": "猫科", "canine": "犬科", "butterfly": "蝴蝶", "reptile": "爬行动物", "elephant": "大象", "cow": "牛", "sheep": "羊", "rabbit": "兔子", "zoo": "动物园",
-        "meal": "正餐", "bread": "面包", "cake": "蛋糕", "vegetable": "蔬菜", "meat": "肉类", "seafood": "海鲜", "pizza": "披萨", "noodles": "面条", "rice": "米饭", "ice_cream": "冰淇淋",
-        "tea_drink": "茶", "beer": "啤酒", "wine": "葡萄酒", "alcohol": "酒", "restaurant": "餐厅", "bar": "酒吧", "market": "市场", "store": "商店", "office": "办公室", "classroom": "教室",
-        "soccer": "足球", "basketball": "篮球", "tennis": "网球", "swimming": "游泳", "skiing": "滑雪", "cycling": "骑行", "running": "跑步", "dancing": "舞蹈", "surfing": "冲浪",
-        "bus": "公交车", "truck": "卡车", "aircraft": "航空器", "helicopter": "直升机", "watercraft": "船只", "sailboat": "帆船", "wheel": "车轮", "parade": "游行", "ceremony": "典礼", "graduation": "毕业",
-        "bride": "新娘", "groom": "新郎", "bouquet": "花束", "christmas_tree": "圣诞树", "gift": "礼物", "textile": "织物", "material": "材质", "wood_processed": "木制品", "conveyance": "运载工具", "machine": "机械", "consumer_electronics": "电子产品",
-    ]
-    /// 搜索词 → 中文名里含有它的标识符。库里只存英文, 译名在查询时才换算, 改译名不必动数据库
-    static func matches(in text: String) -> [String: [String]] {
-        var out: [String: [String]] = [:]
-        for w in text.split(whereSeparator: \.isWhitespace).map(String.init) {
-            let tags = map.filter { $0.value.localizedStandardContains(w) }.keys.sorted()
-            if !tags.isEmpty { out[w] = tags }
-        }
-        return out
+extension CatalogError {
+    /// 逐张写入时个别失败: 说明有几张、为什么。没有失败时为 nil
+    init?(_ failed: [Error]) {
+        guard let e = failed.last else { return nil }
+        self.init(message: "\(failed.count) 张照片没能写入, 其余已完成。\n\n\(e.localizedDescription)")
     }
-    static func localized(_ tag: String) -> String { map[tag] ?? tag.replacingOccurrences(of: "_", with: " ") }
 }

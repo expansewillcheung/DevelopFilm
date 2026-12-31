@@ -29,6 +29,10 @@ struct PortraitPanel: View {
             Label("没有检测到人脸, 美颜不会生效; 液化与祛瑕仍可使用。", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
         }
 
+        if session.isPeopleReady, session.hasMoreFaces {
+            Label("画面里的人脸较多, 美颜只处理最大的 \(EditSession.maxFaces) 张。", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+        }
+
         PanelSection("皮肤", open: true, isModified: session.isModified(Self.skin)) { session.reset(Self.skin) } content: {
             session.row("中性灰磨皮", \.beauty.smooth, 0...100)
             session.row("保留毛孔", \.beauty.pores, 0...100, neutral: 80)

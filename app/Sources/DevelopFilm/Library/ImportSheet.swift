@@ -12,6 +12,7 @@ struct ImportSheet: View {
     @State private var targeted = false
     @State private var progress: ImportProgress?
     @State private var result: ImportResult?
+    @State private var restored = false
     @State private var task: Task<Void, Never>?
     @State private var isCancelling = false
     @State private var isCancelled = false
@@ -150,7 +151,11 @@ struct ImportSheet: View {
                 .font(.system(size: 44)).foregroundStyle(r.failed.isEmpty ? .green : .orange).accessibilityHidden(true)
             Text(r.added > 0 ? "已导入 \(r.added) 个文件" : "没有新照片").font(.title2.bold())
             if r.added > 1, store.filter.pairs { Text("RAW 与同名 JPEG 合并成一张显示").foregroundStyle(.secondary) }
-            if r.skipped > 0 { Text("跳过 \(r.skipped) 张已在图库中的照片").foregroundStyle(.secondary) }
+            if r.skipped > r.trashed.count { Text("跳过 \(r.skipped - r.trashed.count) 张已在图库中的照片").foregroundStyle(.secondary) }
+            if !r.trashed.isEmpty {
+                Text(restored ? "已从应用的废纸篓恢复 \(r.trashed.count) 张照片" : "另有 \(r.trashed.count) 张在应用的废纸篓里, 没有重新导入").foregroundStyle(.secondary)
+                if !restored { Button("恢复这些照片") { restore(r.trashed) } }
+            }
             if !r.failed.isEmpty {
                 Text("\(r.failed.count) 个文件未能导入:")
                 List(r.failed, id: \.self) { Text($0).font(.callout).textSelection(.enabled) }.frame(maxHeight: 180)
@@ -167,7 +172,7 @@ struct ImportSheet: View {
     /// 面板打开后又从访达或 Dock 送来的文件
     private func takePending() {
         guard !store.pendingImport.isEmpty else { return }
-        if isDone { (result, isCancelled, urls) = (nil, false, []) }
+        if isDone { (result, restored, isCancelled, urls) = (nil, false, false, []) }
         add(store.pendingImport)
         store.pendingImport = []
     }
@@ -205,6 +210,18 @@ struct ImportSheet: View {
             }
             (task, isCancelling) = (nil, false)
             await store.reload()
+        }
+    }
+
+    private func restore(_ ids: [Int64]) {
+        Task {
+            do {
+                try await store.restoreImported(ids)
+                restored = true
+            } catch {
+                dismiss()
+                store.present(error)
+            }
         }
     }
 

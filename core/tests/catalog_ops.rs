@@ -338,3 +338,39 @@ fn deleting_leaves_the_rest_of_trash() {
     l.call(json!({"op":"remove","ids":[1]}));
     assert_eq!((l.call(json!({"op":"detail","id":1})), l.scope("all", 0)), (Value::Null, vec![3]));
 }
+
+/// 重新导入仍在废纸篓里的照片: 不能只算「已跳过」, 要给出编号供恢复
+#[test]
+fn importing_trashed_photos_reports_them() {
+    let l = Lib::pair();
+    l.trash(&[1], true);
+    let item = |p: &str| json!({"path":format!("/a/{p}"),"name":p,"raw":p.ends_with("CR3")});
+    let again = |names: &[&str]| l.call(json!({"op":"import","items":names.iter().map(|n| item(n)).collect::<Vec<_>>()}));
+    // 同一文件选了两次只报一次; 新照片照常入库
+    let r = again(&["X.CR3", "X.JPG", "Y.JPG", "X.JPG", "N.JPG"]);
+    assert_eq!((&r["added"], &r["skipped"], &r["trashed"]), (&json!(1), &json!(4), &json!([1, 2])));
+    assert_eq!(l.scope("trash", 0), [1], "不自动恢复");
+    // 只选了 RAW: 恢复时同名 JPEG 一起回来
+    assert_eq!(again(&["X.CR3"])["trashed"], json!([1]));
+    l.trash(&[1], false);
+    assert_eq!((l.split("trash", 0), l.split("all", 0)), (vec![], vec![1, 2, 3, 4]));
+    assert_eq!(again(&["X.CR3", "X.JPG"])["trashed"], json!([]));
+}
+
+/// 「全部已分析」之外还要说清有多少张读不到、多少张无法分析。成对的只算一张, 废纸篓里的不算
+#[test]
+fn counts_tell_unreachable_from_damaged() {
+    let l = Lib::with(6);
+    for i in [1, 2, 3] { l.call(json!({"op":"skip_analysis","id":i,"missing":true})); }
+    l.call(json!({"op":"skip_analysis","id":4}));
+    let n = || { let c = l.counts(); ["unreachable", "damaged", "pending"].map(|k| c[k].as_i64()) };
+    assert_eq!(n(), [Some(3), Some(1), Some(2)]);
+    l.trash(&[1, 4], true);
+    assert_eq!(n(), [Some(2), Some(0), Some(2)]);
+    l.call(json!({"op":"requeue","ids":[2]}));
+    assert_eq!(n(), [Some(1), Some(0), Some(3)]);
+
+    let p = Lib::pair();
+    for i in [1, 2] { p.call(json!({"op":"skip_analysis","id":i,"missing":true})); }
+    for pairs in [true, false] { assert_eq!(p.call(json!({"op":"counts","pairs":pairs}))["unreachable"], 1); }
+}

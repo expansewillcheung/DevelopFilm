@@ -19,6 +19,15 @@ enum LibraryBackup {
         return f.filter { $0.pathExtension == "db" }.sorted { (date(of: $0) ?? .distantPast, $0.lastPathComponent) > (date(of: $1) ?? .distantPast, $1.lastPathComponent) }
     }
 
+    /// 打开图库时用: 备份文件夹在, 却读不出来 (没有权限, 或指向没接的磁盘) 时抛出错误, 不能当成没有备份
+    private static func readable(in support: URL) throws -> [URL] {
+        let fm = FileManager.default, f = folder(in: support)
+        do { _ = try fm.contentsOfDirectory(atPath: f.path) } catch {
+            if (try? fm.attributesOfItem(atPath: f.path)) != nil { throw CatalogError(message: "备份文件夹暂时读不出来: \(reason(error))") }
+        }
+        return list(in: support)
+    }
+
     static func date(of u: URL) -> Date? { stamp.date(from: String(u.deletingPathExtension().lastPathComponent.suffix(15))) }
 
     @discardableResult
@@ -27,8 +36,9 @@ enum LibraryBackup {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let to = dir.appending(path: "Library-\(stamp.string(from: .now)).db")
         try await c.backup(to: to)
-        // 新备份成功之后才清理旧的
-        for old in surplus(list(in: support).map { ($0, (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }) { try? fm.removeItem(at: old) }
+        // 新备份成功之后才清理旧的。已选好、等下次启动恢复的那份要留着
+        let chosen = try? String(contentsOf: support.appending(path: marker), encoding: .utf8)
+        for old in surplus(list(in: support).map { ($0, (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }) where old.lastPathComponent != chosen { try? fm.removeItem(at: old) }
         // 备份途中退出会留下半份文件; 一天以上的肯定没人在写
         for u in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] where u.lastPathComponent.hasPrefix("Library-") && u.pathExtension == "part" {
             if let d = try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, Date.now.timeIntervalSince(d) > 86400 { try? fm.removeItem(at: u) }
@@ -65,7 +75,9 @@ enum LibraryBackup {
 
     /// 每天一份; 空图库不备份, 以免挤掉有用的旧备份
     static func daily() async throws {
-        guard isDue(in: Catalog.supportDirectory), try await Catalog.shared.counts().all > 0 else { return }
+        guard isDue(in: Catalog.supportDirectory) else { return }
+        let n = try await Catalog.shared.counts()
+        guard n.all + n.trash > 0 else { return }
         try await make()
     }
 
@@ -128,7 +140,7 @@ enum LibraryBackup {
         // 文件不见或为空时 SQLite 会不声不响地新建一个空图库, 并删掉残留的日志
         let gone = !fm.fileExists(atPath: db.path), missing = gone || size(db) == 0
         if missing {
-            if gone, list(in: support).isEmpty, size(URL(fileURLWithPath: db.path + "-wal")) == 0 { return (try Catalog(url: db), nil) } // 第一次使用
+            if gone, (try? readable(in: support))?.isEmpty == true, size(URL(fileURLWithPath: db.path + "-wal")) == 0 { return (try Catalog(url: db), nil) } // 第一次使用
             var none: Catalog?
             return try recover(gone ? "找不到图库数据库文件" : "图库数据库变成了空文件", &none, in: support, cache, readable: false)
         }
@@ -151,14 +163,15 @@ enum LibraryBackup {
     /// 依次尝试: 最近的完好备份 → 抢救还能读的内容 → 继续用损坏的图库 → 空图库。
     /// 只要有一步是因为磁盘、权限等暂时的问题没做成, 就不往更差的一步走。
     private static func recover(_ what: String, _ partial: inout Catalog?, in support: URL, _ cache: URL, readable: Bool) throws -> (Catalog, String?) {
-        let db = support.appending(path: "Library.db"), backups = list(in: support)
+        let db = support.appending(path: "Library.db")
+        var trouble: String?, backups: [URL] = []
+        do { backups = try Self.readable(in: support) } catch { trouble = reason(error) }
         func swap(_ partial: inout Catalog?, _ note: (String) -> String) throws -> (Catalog, String?) {
             partial = nil // 先关闭再替换, 否则它关闭时会删掉新图库的日志
             try prepare("损坏", in: support) { old in note(old.map { "原来的文件保留为「\($0)」。" } ?? "") }
             let text = try finishSwap(in: support, cache)
             return (try Catalog(url: db), text)
         }
-        var trouble: String?
         for b in backups {
             do {
                 guard try intactCopy(of: b, in: support) == false else { continue }
@@ -271,6 +284,7 @@ enum LibraryBackup {
             onStep?()
         }
         clear(cache) // 在删掉 record 之前: 中断后重做时会再清一次
+        try? fm.removeItem(at: support.appending(path: "analyzing.json")) // 按照片编号记的崩溃次数, 换了图库就对不上了
         let mark = support.appending(path: marker)
         if fm.fileExists(atPath: mark.path) { try fm.removeItem(at: mark); onStep?() }
         try fm.removeItem(at: r)

@@ -217,6 +217,12 @@ private struct MaskEditor: View {
             }
         }
         .controlSize(.large)
+        .disabled(session.edit.masks.count >= EditSession.maxMasks)
+        if session.edit.masks.count >= EditSession.maxMasks {
+            let n = session.edit.masks.count, most = EditSession.maxMasks
+            Label(n > most ? "共 \(n) 个蒙版, 只有前 \(most) 个生效。" : "已到 \(most) 个蒙版的上限, 删掉不用的才能再添加。", systemImage: "info.circle")
+                .font(.caption).foregroundStyle(.secondary)
+        }
         ForEach(session.edit.masks) { m in
             let selected = session.selectedMask == m.id
             HStack {

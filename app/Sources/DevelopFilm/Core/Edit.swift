@@ -23,8 +23,12 @@ struct Edit: Codable, Hashable, Sendable {
     var clarity: Float = 0
     var dehaze: Float = 0
     var sharpen: Float = 0 // 0...100
-    var noise: Float = 0 // 0...100, 亮度降噪 (解码阶段)
-    var colorNoise: Float = 0 // 0...100
+    var noise: Float = 0 { didSet { if noise != oldValue { noiseScale = 2 } } } // 0...100, 亮度降噪 (解码阶段)
+    var colorNoise: Float = 0 { didSet { if colorNoise != oldValue { colorNoiseScale = 2 } } } // 0...100
+    /// 两个降噪滑块的刻度。1 = 直接当作强度, 小于解码器默认强度时反而比 0 更花; 2 = 从默认强度往上加。
+    /// 旧照片保持 1, 重新拖动那个滑块后换成新的。
+    var noiseScale = 2
+    var colorNoiseScale = 2
     var vignette: Float = 0
     var glow: Float = 0 // 0...100, 柔光镜
     var curve: [CurvePoint] = []
@@ -46,6 +50,10 @@ struct Edit: Codable, Hashable, Sendable {
     var masks: [LocalMask] = []
     var lighting = Lighting()
     var crop = Crop()
+
+    /// 解码结果取决于这些值, 任何一项变了都要重新解码
+    struct Denoise: Hashable, Sendable { var noise, color: Float; var noiseScale, colorScale: Int }
+    var denoise: Denoise { Denoise(noise: noise, color: colorNoise, noiseScale: noiseScale, colorScale: colorNoiseScale) }
 
     static let neutral = Edit()
     var isNeutral: Bool { self == .neutral }
@@ -180,6 +188,9 @@ extension Edit {
         guard let json, let saved = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return }
         merge(saved)
         upgrade(from: (saved["model"] as? NSNumber)?.intValue ?? 1)
+        // 按有没有这一项判断, 不看 model。值为 0 时两种刻度相同, 不留标记, 照片才不会显示为已编辑
+        if saved["noiseScale"] == nil, noise != 0 { noiseScale = 1 }
+        if saved["colorNoiseScale"] == nil, colorNoise != 0 { colorNoiseScale = 1 }
     }
 
     /// 旧编辑换算成现在的数值, 画面不变。

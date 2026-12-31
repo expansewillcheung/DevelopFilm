@@ -45,7 +45,9 @@ struct FilmPanel: View {
             session.chooseFilm(f, pick: p)
         } label: {
             HStack(spacing: 10) {
-                preview(p.film).frame(width: 64, height: 48).clipShape(.rect(cornerRadius: 6))
+                Rectangle().fill(.quaternary)
+                    .overlay { if let i = session.pickPreviews[p.film] { Image(decorative: i, scale: 1).resizable().scaledToFill() } }
+                    .frame(width: 64, height: 48).clipShape(.rect(cornerRadius: 6))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(FilmCatalog.name(p.film)).fontWeight(.medium).lineLimit(1)
                     Text(p.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
