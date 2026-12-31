@@ -672,7 +672,12 @@ fn value(r: &rusqlite::Row, i: usize) -> R<Sql> {
         Null => Sql::Null,
         Integer(v) => Sql::Integer(v),
         Real(v) => Sql::Real(v),
-        Text(t) => std::str::from_utf8(t).map_or(Sql::Null, |t| Sql::Text(t.into())),
+        Text(t) => match std::str::from_utf8(t) {
+            Ok(t) => Sql::Text(t.into()),
+            // 编辑内容不能直接记为空, 否则分不清是坏了还是没编辑过: 留个空文字, 由 salvage 计数后清掉
+            Err(_) if r.as_ref().column_name(i)? == "edit" => Sql::Text(String::new()),
+            Err(_) => Sql::Null,
+        },
         Blob(b) => Sql::Blob(b.into()),
     })
 }
