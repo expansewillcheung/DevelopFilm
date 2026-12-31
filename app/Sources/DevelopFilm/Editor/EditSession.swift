@@ -162,7 +162,12 @@ final class EditSession {
             isDecoding = true
             defer { isDecoding = false }
             if placeholder == nil {
-                placeholder = await ThumbnailService.shared.image(id: assetID, version: d.version, isEdited: !e.isNeutral, pixel: 512)
+                // 与解码同时进行; 编辑过的 RAW 只取现成的, 现做要先解一遍 RAW, 比内嵌预览慢得多
+                let ready = !e.isNeutral && ImageSupport.isRaw(d.url)
+                Task { [weak self, id = assetID] in
+                    let p = await ThumbnailService.shared.image(id: id, version: d.version, isEdited: !e.isNeutral, pixel: 512, onlyReady: ready)
+                    if let self, !self.closed, !self.hasFrame { self.placeholder = p }
+                }
             }
             for try await s in RawDecoder.shared.sources(id: assetID, path: d.path, edit: e, maxPixel: proxyPixels) {
                 guard !Task.isCancelled else { return }

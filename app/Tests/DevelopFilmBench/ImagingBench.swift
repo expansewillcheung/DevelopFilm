@@ -1,5 +1,6 @@
 @testable import DevelopFilm
 import CoreImage
+import CryptoKit
 import ImageIO
 import Metal
 import TestHarness
@@ -74,6 +75,33 @@ final class ImagingBench: XCTestCase {
                 for (k, u) in us.enumerated() { trim(); v.append(try await ms { _ = try await RawDecoder.shared.source(id: Int64(-k - 1), path: u.path, edit: .neutral, maxPixel: px) }) }
                 show("\(tag) 解码 \(px.map { "\(Int($0))" } ?? "全尺寸")", v)
             }
+        }
+    }
+
+    func test11Parallel() async throws {
+        let raws = try files("cr3", 6)
+        func one(_ u: URL, _ c: CIContext) async throws {
+            let f = CIRAWFilter(imageURL: u)!
+            f.decoderVersion = .version9
+            let im = f.outputImage!
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: Int(im.extent.width), height: Int(im.extent.height), mipmapped: false)
+            d.storageMode = .private; d.usage = [.shaderRead, .shaderWrite, .renderTarget]
+            let t = Renderer.shared.device.makeTexture(descriptor: d)!, cb = Renderer.shared.queue.makeCommandBuffer()!
+            await withCheckedContinuation { k in DispatchQueue.global(qos: .userInitiated).async {
+                let a = CACurrentMediaTime()
+                c.render(im, to: t, commandBuffer: cb, bounds: im.extent, colorSpace: ImageSupport.extendedLinear2020)
+                let b = CACurrentMediaTime()
+                cb.addCompletedHandler { cb in print("    提交 \(Int((b - a) * 1000)) ms, GPU \(Int((cb.gpuEndTime - cb.gpuStartTime) * 1000)) ms"); k.resume() }
+                cb.commit()
+            } }
+        }
+        func ctx() -> CIContext { CIContext(mtlCommandQueue: Renderer.shared.queue, options: [.workingColorSpace: ImageSupport.extendedLinear2020, .workingFormat: CIFormat.RGBAh.rawValue, .cacheIntermediates: false]) }
+        let (a, b) = (ctx(), ctx())
+        try await one(raws[0], a); try await one(raws[0], b)
+        for _ in 0..<2 {
+            show("逐张 4", [try await ms { for u in raws[1...4] { try await one(u, a) } }])
+            show("同时 2, 同一上下文", [try await ms { for k in [1, 3] { async let x: Void = one(raws[k], a); async let y: Void = one(raws[k + 1], a); _ = try await (x, y) } }])
+            show("同时 2, 两个上下文", [try await ms { for k in [1, 3] { async let x: Void = one(raws[k], a); async let y: Void = one(raws[k + 1], b); _ = try await (x, y) } }])
         }
     }
 
@@ -155,6 +183,44 @@ final class ImagingBench: XCTestCase {
                 }
                 show("\(ext) 48 张 \(px) 生成", a); show("\(ext) 48 张 \(px) 写盘排空", w); show("\(ext) 48 张 \(px) 从磁盘", b)
             }
+        }
+    }
+
+    /// 打印解码、缩略图与导出像素的哈希; 改动前后各跑一次, 输出应逐行相同
+    func test60Hash() async throws {
+        func hash(_ t: MTLTexture) async throws -> String {
+            let r = Renderer.shared, row = t.width * 8
+            let b = try XCTUnwrap(r.device.makeBuffer(length: row * t.height, options: .storageModeShared)), cb = try XCTUnwrap(r.queue.makeCommandBuffer()), blit = try XCTUnwrap(cb.makeBlitCommandEncoder())
+            blit.copy(from: t, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: MTLSize(width: t.width, height: t.height, depth: 1), to: b, destinationOffset: 0, destinationBytesPerRow: row, destinationBytesPerImage: row * t.height)
+            blit.endEncoding()
+            try await ImageSupport.finish(cb)
+            return "\(t.width)x\(t.height) " + digest(Data(bytesNoCopy: b.contents(), count: b.length, deallocator: .none))
+        }
+        func digest(_ d: Data) -> String { SHA256.hash(data: d).prefix(8).map { String(format: "%02x", $0) }.joined() }
+        let photos = Harness.root.appending(path: "build/testdata/photos")
+        let us = try files("cr3", 100).enumerated().filter { $0.offset % 20 == 3 }.map(\.element) + files("jpg", 2)
+            + ["iss030e122639.NEF", "iss042e297200.NEF", "beach-daylight.jpg", "coffee-heic.heic"].map { photos.appending(path: $0) }
+        var noisy = Edit.neutral; (noisy.noise, noisy.colorNoise) = (30, 40)
+        let dir = URL.temporaryDirectory.appending(path: "df-hash-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for (id, u) in try await imported(us) {
+            for px in [1024, 2560, 3840, nil] as [CGFloat?] {
+                for (n, e) in [("", Edit.neutral), (" 降噪", noisy)] where n.isEmpty || px == 2560 {
+                    trim()
+                    let s = try await RawDecoder.shared.source(id: id, path: u.path, edit: e, maxPixel: px)
+                    print("  哈希 \(u.lastPathComponent) 解码\(n) \(px.map { "\(Int($0))" } ?? "全"): \(try await hash(s.texture)) \(s.fullSize) \(await RawDecoder.shared.info(path: u.path))")
+                }
+            }
+            for px in [256, 512, 2048] {
+                let im = await ThumbnailService.shared.image(id: id, version: 0, isEdited: false, pixel: px)
+                print("  哈希 \(u.lastPathComponent) 缩略图 \(px): \(im.map { "\($0.width)x\($0.height) " + digest($0.dataProvider!.data! as Data) } ?? "无")")
+            }
+            let bad = await Exporter.shared.export([id], options: .init(), to: dir) { _, _ in }
+            XCTAssertEqual(bad, [])
+            let out = dir.appending(path: u.deletingPathExtension().lastPathComponent + ".jpg")
+            print("  哈希 \(u.lastPathComponent) 导出: \(digest(try Data(contentsOf: out)))")
+            try FileManager.default.removeItem(at: out)
         }
     }
 
