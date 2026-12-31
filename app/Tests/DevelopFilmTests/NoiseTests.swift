@@ -71,9 +71,10 @@ final class NoiseTests: TestCase {
 
     func testNoiseReductionOnRAW() async throws {
         let u = try TestData.photo("photos/iss042e297200.NEF") // 高感光夜景
-        func shot(_ n: Float, _ c: Float) async throws -> (p: [SIMD4<Float>], w: Int, h: Int) {
+        func shot(_ n: Float, _ c: Float, old: Bool = false) async throws -> (p: [SIMD4<Float>], w: Int, h: Int) {
             var e = Edit.neutral
             (e.noise, e.colorNoise) = (n, c)
+            if old { e = Edit(json: "{\"model\":3,\"noise\":\(n)}") }
             let s = try await RawDecoder.shared.source(id: -21, path: u.path, edit: e, maxPixel: nil)
             let k = CGRect(x: 0.4, y: 0.1, width: 0.2, height: 0.2)
             let o = try await Renderer.shared.render(s, edit: e, viewport: k, size: CGSize(width: s.fullSize.width * k.width, height: s.fullSize.height * k.height), showFrame: false, histogram: false)
@@ -91,5 +92,17 @@ final class NoiseTests: TestCase {
         XCTAssertLessThan(a.luma, base.luma * 0.95)
         XCTAssertLessThan(b.chroma, base.chroma * 0.95)
         XCTAssertGreaterThan(a.luma, 0)
+        // 解码器默认已有约 0.15 的降噪: 滑块曾直接当作强度, 1 到 15 都比 0 更花
+        var last = base.luma
+        for n in [Float(1), 5, 15, 25, 50] {
+            let now = rough(try await shot(n, 0)).luma
+            print("  RAW 降噪 \(n): \(now)")
+            XCTAssertLessThan(now, last, "降噪 \(n) 应比更小的值更干净")
+            last = now
+        }
+        XCTAssertLessThan(a.luma, last)
+        let old = rough(try await shot(5, 0, old: true)).luma
+        print("  旧照片的降噪 5: \(old)")
+        XCTAssertGreaterThan(old, base.luma * 1.01, "旧照片保持原来的画面")
     }
 }

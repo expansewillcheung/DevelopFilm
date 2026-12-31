@@ -55,6 +55,27 @@ final class EditTests: TestCase {
         XCTAssertEqual(n.gradeShadows.hue, 60)
     }
 
+    /// 旧照片的非零降噪保持原来的强度, 新编辑与重新拖动过的用新刻度
+    func testOldNoiseKeepsItsScale() {
+        let old = Edit(json: #"{"model":3,"noise":5,"colorNoise":20}"#)
+        XCTAssertEqual([old.noiseScale, old.colorNoiseScale], [1, 1])
+        XCTAssertEqual(Edit(json: old.json), old)
+        XCTAssertEqual(Edit.neutral.applyingLook(of: old).denoise, old.denoise, "粘贴到别的照片也是同一个效果")
+        XCTAssertTrue(Edit(json: #"{"model":3,"noise":0}"#).isNeutral, "没降噪的旧照片不能显示为已编辑")
+        var e = old
+        e.noise = 5
+        XCTAssertEqual(e, old, "值没变就不换刻度")
+        e.noise = 6
+        XCTAssertEqual([e.noiseScale, e.colorNoiseScale], [2, 1], "只换拖动的那一个")
+        (e.noise, e.colorNoise) = (0, 0)
+        XCTAssertTrue(e.isNeutral)
+        e.noise = 5
+        XCTAssertEqual(Edit(json: e.json).noiseScale, 2)
+        XCTAssertEqual(RawDecoder.strength(5, 1, from: 0.15), 0.05)
+        XCTAssertEqual(RawDecoder.strength(0, 2, from: 0.15), 0.15)
+        XCTAssertEqual(RawDecoder.strength(100, 2, from: 0.15), 1)
+    }
+
     func testPastedLookKeepsCropAndRetouch() {
         var a = Edit.neutral, b = Edit.neutral
         (a.exposure, a.crop.w) = (1, 0.3)

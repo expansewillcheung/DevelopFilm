@@ -225,7 +225,7 @@ final class EditSession {
         if let m = selectedMask, !e.masks.contains(where: { $0.id == m }) { selectedMask = nil }
         if let s = selectedSpot, s >= e.spots.count { selectedSpot = nil }
         if let l = selectedLight, !e.lighting.lights.contains(where: { $0.id == l }) { selectedLight = nil }
-        if (e.noise, e.colorNoise) != (old.noise, old.colorNoise) { redecode() }
+        if e.denoise != old.denoise { redecode() }
         if needsPeople { ensureRetouch() }
         requestRender()
         scheduleSave()
@@ -455,7 +455,7 @@ final class EditSession {
         fullTask = Task {
             defer { isDecoding = false; fullTask = nil }
             guard let s = try? await RawDecoder.shared.source(id: assetID, path: path, edit: e, maxPixel: nil), !Task.isCancelled else { return }
-            guard (e.noise, e.colorNoise) == (edit.noise, edit.colorNoise) else { return requestRender() }
+            guard e.denoise == edit.denoise else { return requestRender() }
             s.faces = source?.faces ?? s.faces
             s.masks = source?.masks ?? s.masks
             s.relief = source?.relief ?? s.relief
