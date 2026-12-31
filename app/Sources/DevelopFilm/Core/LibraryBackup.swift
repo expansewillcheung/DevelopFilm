@@ -282,7 +282,7 @@ enum LibraryBackup {
     private static func size(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.resolvingSymlinksInPath().path))?[.size] as? Int) ?? 0 }
 
     /// 把整个文件顺序读进系统缓存。逐页检查会跳着读遍全部页, 不在缓存里时比顺序读慢十倍以上 (600 MB 的图库约 5 秒对 0.5 秒)。
-    /// 只读且不管读错: 好坏仍由随后的检查判断。必须在打开数据库之前调用: 同一进程里关闭这个文件的任何描述符, 都会丢掉 SQLite 持有的锁。
+    /// 只读且不管读错: 好坏仍由随后的检查判断。在打开数据库之前调用: 按 POSIX 规则, 同一进程关闭这个文件的描述符会放掉 SQLite 在它上面的锁。
     /// 超过内存四分之一的部分不读, 以免把刚读进来的又挤出去
     static func preload(_ db: URL) {
         let f = Darwin.open(db.path, O_RDONLY)

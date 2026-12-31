@@ -167,17 +167,31 @@ final class StartupBench: XCTestCase {
             say("第 \(i + 1) 张: 首帧, 解码完, 占用, GPU", [first, (CACurrentMediaTime() - t) * 1000, footprint(), gpu()], "")
             s.close()
         }
+        // 重新打开最后一张: 解码结果还在时, 清掉渲染缓存要多花多少
+        for (name, trim) in [("都在", {}), ("清渲染缓存", { Renderer.shared.trimCaches() }), ("都在", {}), ("清渲染缓存", { Renderer.shared.trimCaches() })] as [(String, () -> Void)] {
+            trim()
+            let s = EditSession(assetID: ids[ids.count - 1])
+            s.resize(CGSize(width: 1440, height: 960), scale: 2)
+            s.isEditing = true
+            let t = CACurrentMediaTime()
+            s.open()
+            try await until("首帧") { s.hasFrame }
+            say("重新打开 (\(name)) 到首帧", [(CACurrentMediaTime() - t) * 1000])
+            try await until("解码") { s.isLoaded && !s.isDecoding }
+            s.close()
+        }
+        // 与应用里相同的计时与条件
+        let idle = IdleTrim()
+        LibraryStore.shared.openAsset = ids[0]
+        idle.watch()
+        LibraryStore.shared.openAsset = nil
         let start = CACurrentMediaTime()
-        for wait in [0.0, 2, 6, 10, 20, 40] {
+        for wait in [0.0, 6, 9, 14, 60, 118, 125] {
             let left = wait - (CACurrentMediaTime() - start)
             if left > 0 { try await Task.sleep(for: .seconds(left)) }
             say("关闭后 \(Int(wait)) 秒: 占用, GPU", [footprint(), gpu()], "MB")
         }
-        for (name, trim) in [("解码缓存", { RawDecoder.shared.trimCaches() }), ("渲染缓存", { Renderer.shared.trimCaches() }), ("缩略图", { ThumbnailService.shared.trimMemory() })] as [(String, () -> Void)] {
-            trim()
-            try await Task.sleep(for: .seconds(1))
-            say("再清\(name): 占用, GPU", [footprint(), gpu()], "MB")
-        }
+        withExtendedLifetime(idle) {}
         say("峰值", [peak()], "MB")
     }
 
