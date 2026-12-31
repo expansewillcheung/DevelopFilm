@@ -349,14 +349,17 @@ final class EditSession {
         saveTask?.cancel()
         saveTask = nil
         guard isLoaded, edit != savedEdit else { return Self.saveChain }
-        let (id, e, previous) = (assetID, edit, Self.saveChain)
+        let (id, e, last, previous) = (assetID, edit, savedEdit, Self.saveChain)
         savedEdit = e
         let t = Task.detached(priority: .userInitiated) {
             await previous?.value
             do {
                 try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
             } catch {
-                await MainActor.run { LibraryStore.shared.present(error) }
+                await MainActor.run {
+                    if self.savedEdit == e { self.savedEdit = last } // 没写进去: 下次保存、切走或退出时再试
+                    LibraryStore.shared.present(error)
+                }
             }
         }
         Self.saveChain = t

@@ -107,6 +107,20 @@ final class LostEditTests: LibraryTestCase {
 
     // MARK: 写不进去
 
+    func testFailedSaveIsTriedAgain() async throws {
+        let ids = try await photos(1)
+        let s = await open(ids[0], editing: false)
+        try breakWrites(ids)
+        s.update("exposure") { $0.exposure = 1 }
+        await s.flush()?.value
+        await eventually("告诉用户") { store.errorMessage != nil }
+        try repair()
+        s.close()
+        await EditSession.waitForSaves()
+        let after = try await edits(ids)
+        XCTAssertEqual(after[0].exposure, 1, "离开前要再存一次")
+    }
+
     /// 标记先改界面后写库; 写不进去时界面要退回真实状态
     func testFailedMarkFallsBackToTheLibrary() async throws {
         let ids = try await photos(2)
