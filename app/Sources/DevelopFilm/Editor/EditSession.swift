@@ -760,6 +760,7 @@ final class EditSession {
         var l = Self.defaultLook(f)
         if let old = edit.film {
             (l.grain, l.halation, l.format, l.couplers, l.amount) = (old.grain, old.halation, old.format, old.couplers, old.amount)
+            (l.output, l.scanner, l.push) = (old.output, old.scanner, f.clampedPush(old.push))
             if old.emulsion < l.emulsion, abs(old.grain - 2.24) < 0.001 { l.grain = 1 }
         }
         (l.paper, l.filmEV) = (p.paper, Float(p.filmEV))
