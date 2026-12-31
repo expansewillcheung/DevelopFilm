@@ -1,7 +1,7 @@
 //! 自动选图的数据库部分: 取数、给出理由、应用与撤销。挑选算法在 crate::pick。
 //!
 //! 成对的 RAW 与 JPEG 是一张照片: 用 RAW 的分析结果, 标记两者一起动。
-use super::{IN_IDS, R, SKIPPED, UNREACHABLE, connect, ids_json, unblob, with_twins};
+use super::{IN_IDS, R, SKIPPED, UNREACHABLE, ids_json, reconnect, unblob, with_twins};
 use crate::cull::{FaceInfo, Metrics, issue, main_faces};
 use crate::pick::{Burst, Options, Photo, choose};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -46,7 +46,7 @@ pub struct Applied {
 
 /// 只读。用独立连接, 不挡住界面查询
 pub fn preview(path: &Path, r: &Request) -> R<Value> {
-    let mut c = connect(path)?;
+    let mut c = reconnect(path)?;
     c.execute_batch("PRAGMA query_only=ON;")?;
     let tx = c.transaction()?; // 几次查询看到同一时刻的图库
     let mut photos: Vec<Photo> = vec![];
