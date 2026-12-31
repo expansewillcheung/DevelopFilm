@@ -12,31 +12,53 @@ struct FilmProfile: Decodable, Identifiable, Hashable, Sendable {
     let targetPrint: String?
     let reference: String
     let viewing: String
+    /// 可推冲 / 减冲的档数 [下限, 上限]; 没有或 [0, 0] 表示不提供
+    let pushLimits: [Float]?
+    let pushNote: String?
+
+    var pushRange: ClosedRange<Float> {
+        guard let r = pushLimits, r.count == 2, r[0] <= r[1] else { return 0...0 }
+        return r[0]...r[1]
+    }
+    func clampedPush(_ v: Float) -> Float { min(max(v, pushRange.lowerBound), pushRange.upperBound) }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, positive, paper, antihalation, reference, viewing
         case usage = "use"
         case targetPrint = "target_print"
+        case pushLimits = "push_range"
+        case pushNote = "push_note"
     }
 }
 
-/// Rust 核心内置的胶片与相纸目录。
+/// 扫描仪。序号即 DFFilmParams.scanner
+struct FilmScanner: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let note: String
+}
+
+/// Rust 核心内置的胶片、相纸与扫描仪目录。
 enum FilmCatalog {
-    static let all: [FilmProfile] = {
-        guard let raw = df_film_profiles() else { return [] }
+    static let all: [FilmProfile] = decode(df_film_profiles())
+    static let scanners: [FilmScanner] = decode(df_film_scanners())
+    private static func decode<T: Decodable>(_ raw: UnsafeMutablePointer<CChar>?) -> [T] {
+        guard let raw else { return [] }
         defer { df_string_free(raw) }
         do {
-            return try JSONDecoder().decode([FilmProfile].self, from: Data(String(cString: raw).utf8))
+            return try JSONDecoder().decode([T].self, from: Data(String(cString: raw).utf8))
         } catch {
             assertionFailure("胶片目录解析失败: \(error)")
             return []
         }
-    }()
+    }
     static let films = all.filter { !$0.paper }
     static let papers = all.filter(\.paper)
     private static let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
     static func profile(_ id: String) -> FilmProfile? { byID[id] }
     static func name(_ id: String) -> String { byID[id]?.name ?? id }
+    /// 不认识的扫描仪用第一种
+    static func scannerIndex(_ id: String) -> Int { scanners.firstIndex { $0.id == id } ?? 0 }
 }
 
 /// 一组胶片 + 相纸参数对应的 GPU 查找表。光谱积分全部由 Rust 预先算好。
@@ -44,16 +66,22 @@ final class FilmTables {
     struct Key: Hashable {
         var film: String
         var paper: String?
-        var magenta, yellow, contrast, couplers: Float
+        var magenta, yellow, contrast, couplers, push: Float
+        var output: Edit.FilmLook.Output
+        var scanner: Int
 
         init(_ look: Edit.FilmLook) {
             film = look.film
             let profile = FilmCatalog.profile(look.film)
-            if profile?.positive == true {
-                // 反转片直接观看, 相纸参数不起作用, 归一以命中缓存
+            output = look.output
+            scanner = look.output == .scan ? FilmCatalog.scannerIndex(look.scanner) : 0
+            push = profile?.clampedPush(look.push) ?? 0
+            // 不起作用的参数归一以命中缓存
+            if profile?.positive == true || look.output == .lightbox {
+                // 直接看胶片, 没有印相或反相这一步
                 (paper, magenta, yellow, contrast) = (nil, 0, 0, 1)
             } else {
-                paper = look.paper ?? profile?.targetPrint
+                paper = look.output == .print ? look.paper ?? profile?.targetPrint : nil
                 (magenta, yellow, contrast) = (look.magenta, look.yellow, look.contrast)
             }
             couplers = look.couplers
@@ -63,10 +91,12 @@ final class FilmTables {
     let handle: OpaquePointer
     let exposureMap, curves, lut1, lut2: MTLTexture
     let sigmaHalation: Float
+    private let sigmaScan: SIMD2<Float>
     private let base: DFFilmUniforms
 
     init(_ key: Key, device: MTLDevice) throws {
-        let params = DFFilmParams(m_shift: key.magenta, y_shift: key.yellow, paper_gamma: key.contrast, couplers: key.couplers)
+        let params = DFFilmParams(m_shift: key.magenta, y_shift: key.yellow, paper_gamma: key.contrast, couplers: key.couplers,
+                                  push: key.push, output: UInt32(key.output.rawValue), scanner: UInt32(key.scanner))
         guard let h = df_film_build(key.film, key.paper, params) else { throw RendererError.film(key.film) }
         handle = h
         let v = df_film_view(h)
@@ -90,6 +120,7 @@ final class FilmTables {
         u.tailWeight = 0.06
         base = u
         sigmaHalation = v.halation_sigma_um
+        sigmaScan = SIMD2(v.scan_sigma_um.0, v.scan_sigma_um.1)
 
         do {
             let paper = v.has_paper != 0
@@ -108,6 +139,9 @@ final class FilmTables {
     }
 
     deinit { df_film_free(handle) }
+
+    /// 扫描仪光学模糊的 σ (底片上的 µm), 不扫描时为 0
+    func scanSigma(format: Float) -> Float { format == 36 ? sigmaScan[0] : sigmaScan[1] }
 
     /// micronsPerPixel: 当前输出像素对应的底片尺寸, 光晕与颗粒都按物理尺度计算。
     func uniforms(_ look: Edit.FilmLook, micronsPerPixel: Float) -> DFFilmUniforms {

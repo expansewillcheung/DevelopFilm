@@ -48,7 +48,7 @@ fn every_pair_is_finite_at_extremes() {
     for f in d.profiles().iter().filter(|p| !p.paper) {
         for p in if f.positive { vec![None] } else { papers.iter().map(|p| Some(p.id.as_str())).collect() } {
             for c in [0.0f32, 2.0] {
-                let t = FilmTables::build(&f.id, p, FilmParams { couplers: c, paper_gamma: 1.4, m_shift: 30.0, y_shift: -30.0 }).unwrap();
+                let t = FilmTables::build(&f.id, p, FilmParams { couplers: c, paper_gamma: 1.4, m_shift: 30.0, y_shift: -30.0, ..Default::default() }).unwrap();
                 assert!(t.grain.iter().all(|v| v.is_finite()));
                 for i in [[0.0; 3], [50.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] {
                     assert!(t.eval(i, 3.0, -2.0).iter().all(|v| v.is_finite()), "{} {p:?}", f.id);

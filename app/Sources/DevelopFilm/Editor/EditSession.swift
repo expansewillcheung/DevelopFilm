@@ -706,6 +706,7 @@ final class EditSession {
             var l = Self.defaultLook(f)
             if let old = e.film { // 保留与片种无关的质感设置
                 (l.grain, l.halation, l.format, l.couplers, l.amount) = (old.grain, old.halation, old.format, old.couplers, old.amount)
+                (l.output, l.scanner, l.push) = (old.output, old.scanner, f.clampedPush(old.push))
                 // 旧版默认颗粒换算后是 2.24, 不是用户调的, 换新胶片时回到默认
                 if old.emulsion < l.emulsion, abs(old.grain - 2.24) < 0.001 { l.grain = 1 }
             }

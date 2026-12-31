@@ -9,3 +9,5 @@ pub mod ffi;
 pub mod film;
 pub mod lut;
 pub mod pick;
+pub mod process;
+pub mod scan;
