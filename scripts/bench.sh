@@ -36,7 +36,9 @@ for ref in "$@"; do
     tar -xf "$OUT/src.tar" -C "$dir"; rm "$OUT/src.tar"
     # 用当前版本的基准代码, 各版本跑的内容才完全一样
     rm -rf "$dir/app/Tests"; mkdir -p "$dir/app/Tests"
-    cp -R app/Tests/TestHarness app/Tests/DevelopFilmBench "$dir/app/Tests/"
+    cp -R app/Tests/TestHarness "$dir/app/Tests/"
+    # 分项基准 (启动、图库、看图) 用到新版本才有的接口, 不能叠加到旧版本
+    mkdir -p "$dir/app/Tests/DevelopFilmBench"; cp app/Tests/DevelopFilmBench/BenchTests.swift "$dir/app/Tests/DevelopFilmBench/"
     python3 scripts/bench-report.py --patch "$dir/app/Package.swift"
     (
         cd "$dir"

@@ -30,6 +30,21 @@ scripts/bench.sh main .        # 第一个是基准，. 表示当前工作区
 
 各版本交替跑多轮，并等机器空闲后才测量，结果写到 `build/bench/<时间>/report.md`。请接电源，关掉其他占用 CPU 或 GPU 的程序。
 
+启动、大图库、打开与翻页另有分项基准，只打印数字，`scripts/bench.sh` 不会运行它们。先跑一次 `scripts/test.sh` 完成编译，再把 `T` 换成要测的一项：
+
+```bash
+T=ImagingBench/test20Open; H=$(mktemp -d); mkdir -p "$H/Pictures" "$H/Library"
+DEVELOPFILM_HOME=$H CFFIXED_USER_HOME=$H MACOSX_DEPLOYMENT_TARGET=27.0 \
+DEVELOPFILM_BENCH_CR3=<CR3 文件夹，只读> \
+swift test --package-path app -c release --skip-build -Xswiftc -enable-testing --filter "$T"
+```
+
+| 用例 | 需要的变量 |
+|---|---|
+| `ImagingBench` | `DEVELOPFILM_BENCH_CR3`。`test60Hash` 打印解码、缩略图与导出的哈希，用来核对两个版本的画面是否一致 |
+| `LibraryBenchTests` | `DEVELOPFILM_BENCH_LIBRARY=<数据库文件>`，不存在时先造一份十万条的，约 3 分钟 |
+| `StartupBench/testLaunch` | `DEVELOPFILM_BENCH_STARTUP=1`、`DEVELOPFILM_BENCH_PHOTOS=50000`、`DEVELOPFILM_BENCH_LIBRARY`，图库文件不要与上一项共用 |
+
 ## 识别准确率
 
 准确率目前**没有测过**，缺的是带标注的照片。工具已经备好：

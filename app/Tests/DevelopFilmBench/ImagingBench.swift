@@ -18,7 +18,8 @@ final class ImagingBench: XCTestCase {
     private func ms(_ body: () async throws -> Void) async rethrows -> Double {
         let t = ContinuousClock.now
         try await body()
-        return Double((ContinuousClock.now - t).components.attoseconds) / 1e15 + Double((ContinuousClock.now - t).components.seconds) * 1e3
+        let d = (ContinuousClock.now - t).components // 只读一次时钟, 否则跨秒时会差出一秒
+        return Double(d.attoseconds) / 1e15 + Double(d.seconds) * 1e3
     }
     private func show(_ name: String, _ v: [Double]) {
         let s = v.sorted()
