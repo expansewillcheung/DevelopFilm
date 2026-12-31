@@ -22,6 +22,11 @@ final class DataSafetyTests: FileTestCase {
             return fcntl(fd, F_GETPATH, &path) == 0 ? String(cString: path) : nil
         }
     }
+    private func fakeBackup(_ time: String, in support: URL) throws {
+        let f = LibraryBackup.folder(in: support)
+        try fm.createDirectory(at: f, withIntermediateDirectories: true)
+        try Data("旧备份".utf8).write(to: f.appending(path: "Library-\(time).db"))
+    }
 
     /// 应用开着时图库文件被移走: 不能存下一份空的「最新备份」, 也不能在原处留下空图库, 否则下次打开就悄悄变空
     func testBackupFailsWhenLibraryFileIsGone() async throws {
@@ -39,5 +44,16 @@ final class DataSafetyTests: FileTestCase {
         let r = try open(), n = try await r.catalog.counts().all
         XCTAssertEqual(n, 1)
         XCTAssertTrue(r.note?.contains("找不到图库数据库文件") == true, r.note ?? "没有提示")
+    }
+
+    /// 选好了要恢复的备份、应用还没退出时又备份了一次: 所选的那份不能被当成旧备份清理掉
+    func testChosenBackupIsNotCleanedUp() async throws {
+        let c = try open().catalog
+        for d in 1...7 { try fakeBackup("2024010\(d)-120000", in: lib) }
+        let chosen = LibraryBackup.folder(in: lib).appending(path: "Library-20240102-120000.db")
+        try LibraryBackup.scheduleRestore(chosen, in: lib)
+        try await LibraryBackup.make(c, in: lib)
+        XCTAssertTrue(fm.fileExists(atPath: chosen.path))
+        XCTAssertFalse(fm.fileExists(atPath: chosen.path.replacingOccurrences(of: "0102-", with: "0101-")), "其余的照常清理")
     }
 }

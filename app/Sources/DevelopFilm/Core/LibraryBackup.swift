@@ -27,8 +27,9 @@ enum LibraryBackup {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let to = dir.appending(path: "Library-\(stamp.string(from: .now)).db")
         try await c.backup(to: to)
-        // 新备份成功之后才清理旧的
-        for old in surplus(list(in: support).map { ($0, (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }) { try? fm.removeItem(at: old) }
+        // 新备份成功之后才清理旧的。已选好、等下次启动恢复的那份要留着
+        let chosen = try? String(contentsOf: support.appending(path: marker), encoding: .utf8)
+        for old in surplus(list(in: support).map { ($0, (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }) where old.lastPathComponent != chosen { try? fm.removeItem(at: old) }
         // 备份途中退出会留下半份文件; 一天以上的肯定没人在写
         for u in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] where u.lastPathComponent.hasPrefix("Library-") && u.pathExtension == "part" {
             if let d = try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, Date.now.timeIntervalSince(d) > 86400 { try? fm.removeItem(at: u) }
