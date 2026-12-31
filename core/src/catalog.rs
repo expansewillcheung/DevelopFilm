@@ -551,7 +551,7 @@ fn backup(from: &Path, to: &str) -> R<()> {
     let _ = std::fs::remove_file(&part);
     let run = || -> R<()> {
         // 用独立连接, 备份期间不挡住界面查询与写入
-        connect(from)?.execute("VACUUM INTO ?", [&part])?;
+        reconnect(from)?.execute("VACUUM INTO ?", [&part])?;
         let m: String = Connection::open(&part)?.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
         if m != "ok" {
             return Err(refuse(&format!("备份写出后检查没有通过, 已放弃这一份: {m}")));
@@ -728,8 +728,18 @@ fn copy_ends(src: &Connection, dst: &Connection, into: &str, n: usize, queries: 
     ends(src, queries, |r| ins.execute(params_from_iter((0..n).map(|i| value(r, i)).collect::<R<Vec<_>>>()?)).map(|_| ()))
 }
 
+/// 给已打开的图库再开一条连接。文件不见了 (被移走、删除) 时必须报错:
+/// 默认会在原处新建一个空图库, 备份随之变成空的, 下次打开也看不出图库丢了
+fn reconnect(path: &Path) -> R<Connection> {
+    if !path.exists() {
+        return Err(refuse("找不到图库数据库文件, 它可能被移动或删除了"));
+    }
+    setup(Connection::open_with_flags(path, rusqlite::OpenFlags::default() - rusqlite::OpenFlags::SQLITE_OPEN_CREATE)?)
+}
 fn connect(path: &Path) -> R<Connection> {
-    let c = Connection::open(path)?;
+    setup(Connection::open(path)?)
+}
+fn setup(c: Connection) -> R<Connection> {
     c.busy_timeout(std::time::Duration::from_secs(10))?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=1073741824; PRAGMA cache_size=-32768;")?;
     c.set_prepared_statement_cache_capacity(64);
