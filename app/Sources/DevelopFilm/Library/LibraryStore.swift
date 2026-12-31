@@ -483,12 +483,7 @@ final class LibraryStore {
             for (n, id) in ids.enumerated() {
                 if Task.isCancelled { break }
                 do {
-                    let before = try await Catalog.shared.edit(for: id)
-                    let after = try await transform(id, before)
-                    if after != before {
-                        try await Catalog.shared.saveEdit(after.isNeutral ? nil : after, for: [id])
-                        old.append((id, before))
-                    }
+                    if let r = try await EditSession.rewrite(id, { try await transform(id, $0) }) { old.append((id, r.before)) }
                 } catch is CancellationError { break } catch { failed += 1 }
                 batch = (n + 1, ids.count, title)
             }
