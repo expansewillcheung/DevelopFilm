@@ -68,6 +68,36 @@ final class BackupTests: FileTestCase {
         return s
     }
 
+    // MARK: 打开
+
+    /// 预读只能在打开数据库之前进行: 之后关闭同一文件的描述符会丢掉 SQLite 的锁, 别的程序退出时就会删掉还在用的日志
+    func testOpenLibraryKeepsItsLock() async throws {
+        let c = try open().catalog
+        _ = try await c.importItems([item("/a/1.jpg")])
+        let db = lib.appending(path: "Library.db").path
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        p.arguments = [db, "SELECT count(*) FROM assets"]
+        p.standardOutput = Pipe()
+        try p.run()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+        XCTAssertTrue(fm.fileExists(atPath: db + "-wal"), "日志被别的程序删掉了")
+        let n = try await ids(in: c).count
+        XCTAssertEqual(n, 1)
+    }
+    func testPreloadIsHarmless() throws {
+        let u = dir.appending(path: "x.db")
+        LibraryBackup.preload(u)
+        XCTAssertFalse(fm.fileExists(atPath: u.path))
+        for size in [0, 1, 5 << 20 + 7] {
+            let d = Data(repeating: 0x5a, count: size)
+            try d.write(to: u)
+            LibraryBackup.preload(u)
+            XCTAssertEqual(try Data(contentsOf: u), d)
+        }
+    }
+
     // MARK: 恢复
 
     func testRestoreBringsEverythingBack() async throws {
