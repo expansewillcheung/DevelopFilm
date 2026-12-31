@@ -28,6 +28,37 @@ final class DataSafetyTests: FileTestCase {
         try Data("旧备份".utf8).write(to: f.appending(path: "Library-\(time).db"))
     }
 
+    /// 图库文件不见了或坏了, 而备份文件夹暂时读不出来 (没有权限, 或指向没接的磁盘): 不能当成没有备份, 新建空图库
+    func testUnreadableBackupFolderIsNotNoBackup() async throws {
+        let folder = LibraryBackup.folder(in: lib), db = lib.appending(path: "Library.db"), away = dir.appending(path: "away")
+        func lock(_ on: Bool) throws { try fm.setAttributes([.posixPermissions: on ? 0 : 0o755], ofItemAtPath: folder.path) }
+        func unplug(_ on: Bool) throws {
+            if on { try fm.moveItem(at: folder, to: away); try fm.createSymbolicLink(at: folder, withDestinationURL: dir.appending(path: "没接的磁盘")) }
+            else { try fm.removeItem(at: folder); try fm.moveItem(at: away, to: folder) }
+        }
+        defer { try? lock(false) }
+        for (hide, ruin) in [(lock, false), (lock, true), (unplug, false), (unplug, true)] {
+            var c: Catalog? = try open().catalog
+            _ = try await c!.importItems([item("/a/\(UUID().uuidString).jpg")])
+            let all = try await c!.counts().all
+            try await LibraryBackup.make(c!, in: lib)
+            try await quit(&c)
+            for tail in ["-wal", "-shm"] { try? fm.removeItem(atPath: db.path + tail) }
+            if ruin { try Data(repeating: 0x5a, count: 9000).write(to: db) } else { try fm.removeItem(at: db) }
+            try hide(true)
+            let before = Set(try fm.contentsOfDirectory(atPath: lib.path))
+            do {
+                let r = try open()
+                XCTFail("应说明原因并停下, 却打开了: \(r.note ?? "没有提示")")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("备份文件夹"), error.localizedDescription) }
+            XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: lib.path)), before, "没有改动任何文件")
+            try hide(false)
+            let r = try open(), n = try await r.catalog.counts().all
+            XCTAssertEqual(n, all, "备份读得到之后照常恢复")
+            XCTAssertTrue(r.note?.contains("已自动恢复") == true, r.note ?? "没有提示")
+        }
+    }
+
     /// 应用开着时图库文件被移走: 不能存下一份空的「最新备份」, 也不能在原处留下空图库, 否则下次打开就悄悄变空
     func testBackupFailsWhenLibraryFileIsGone() async throws {
         var c: Catalog? = try open().catalog

@@ -19,6 +19,15 @@ enum LibraryBackup {
         return f.filter { $0.pathExtension == "db" }.sorted { (date(of: $0) ?? .distantPast, $0.lastPathComponent) > (date(of: $1) ?? .distantPast, $1.lastPathComponent) }
     }
 
+    /// 打开图库时用: 备份文件夹在, 却读不出来 (没有权限, 或指向没接的磁盘) 时抛出错误, 不能当成没有备份
+    private static func readable(in support: URL) throws -> [URL] {
+        let fm = FileManager.default, f = folder(in: support)
+        do { _ = try fm.contentsOfDirectory(atPath: f.path) } catch {
+            if (try? fm.attributesOfItem(atPath: f.path)) != nil { throw CatalogError(message: "备份文件夹暂时读不出来: \(reason(error))") }
+        }
+        return list(in: support)
+    }
+
     static func date(of u: URL) -> Date? { stamp.date(from: String(u.deletingPathExtension().lastPathComponent.suffix(15))) }
 
     @discardableResult
@@ -129,7 +138,7 @@ enum LibraryBackup {
         // 文件不见或为空时 SQLite 会不声不响地新建一个空图库, 并删掉残留的日志
         let gone = !fm.fileExists(atPath: db.path), missing = gone || size(db) == 0
         if missing {
-            if gone, list(in: support).isEmpty, size(URL(fileURLWithPath: db.path + "-wal")) == 0 { return (try Catalog(url: db), nil) } // 第一次使用
+            if gone, (try? readable(in: support))?.isEmpty == true, size(URL(fileURLWithPath: db.path + "-wal")) == 0 { return (try Catalog(url: db), nil) } // 第一次使用
             var none: Catalog?
             return try recover(gone ? "找不到图库数据库文件" : "图库数据库变成了空文件", &none, in: support, cache, readable: false)
         }
@@ -152,14 +161,15 @@ enum LibraryBackup {
     /// 依次尝试: 最近的完好备份 → 抢救还能读的内容 → 继续用损坏的图库 → 空图库。
     /// 只要有一步是因为磁盘、权限等暂时的问题没做成, 就不往更差的一步走。
     private static func recover(_ what: String, _ partial: inout Catalog?, in support: URL, _ cache: URL, readable: Bool) throws -> (Catalog, String?) {
-        let db = support.appending(path: "Library.db"), backups = list(in: support)
+        let db = support.appending(path: "Library.db")
+        var trouble: String?, backups: [URL] = []
+        do { backups = try Self.readable(in: support) } catch { trouble = reason(error) }
         func swap(_ partial: inout Catalog?, _ note: (String) -> String) throws -> (Catalog, String?) {
             partial = nil // 先关闭再替换, 否则它关闭时会删掉新图库的日志
             try prepare("损坏", in: support) { old in note(old.map { "原来的文件保留为「\($0)」。" } ?? "") }
             let text = try finishSwap(in: support, cache)
             return (try Catalog(url: db), text)
         }
-        var trouble: String?
         for b in backups {
             do {
                 guard try intactCopy(of: b, in: support) == false else { continue }
