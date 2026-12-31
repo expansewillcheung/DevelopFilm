@@ -12,6 +12,11 @@ final class RenderSource: @unchecked Sendable {
     let fullSize: CGSize
     /// false: 显示参照 (JPEG/HEIF), 渲染器自行做逆色调映射
     let isRaw: Bool
+    /// 画面里的脸多于 faces 收下的 (DF_MAX_FACES)
+    var hasMoreFaces: Bool {
+        get { lock.withLock { _hasMoreFaces } }
+        set { lock.withLock { _hasMoreFaces = newValue } }
+    }
     /// 可后补, 改动后重新渲染即可
     var faces: [FaceGeometry] {
         get { lock.withLock { _faces } }
@@ -30,6 +35,7 @@ final class RenderSource: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _faces: [FaceGeometry]
+    private var _hasMoreFaces = false
     private var _masks: MTLTexture?
     private var _relief: MTLTexture?
 

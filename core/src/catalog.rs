@@ -438,6 +438,8 @@ enum Op {
     Detail { id: i64 },
     Mark { ids: Vec<i64>, rating: Option<u8>, flag: Option<i8>, favorite: Option<bool>, trashed: Option<bool>, #[serde(default)] pairs: bool },
     SaveEdit { ids: Vec<i64>, edit: Option<String> },
+    /// 用到这个 LUT 的照片版本号加一, 编辑不变
+    LutReplaced { name: String },
     Edit { id: i64 },
     Pending { limit: u32 },
     SaveAnalysis { id: i64, metrics: Metrics, faces: Vec<FaceInfo>, tags: Vec<(String, f32)>, print: String, #[serde(default)] model: i64 },
@@ -952,6 +954,8 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             json!(n)
         }
         Op::SaveEdit { ids, edit } => json!(exec(&format!("UPDATE assets SET edit=?2,version=version+1 WHERE id {IN_IDS}"), &[&ids_json(&ids), &edit])?),
+        // 损坏的 JSON 会让 json_extract 报错并中断整条语句, 先判断
+        Op::LutReplaced { name } => json!(exec("UPDATE assets SET version=version+1 WHERE CASE WHEN json_valid(edit) THEN json_extract(edit,'$.lut.name') END=?1", &[&name])?),
         Op::SaveAnalysis { id, metrics, faces, tags, print, model } => {
             let (score, issues) = cull::evaluate(&metrics, &faces);
             let n = exec("UPDATE assets SET analyzed=1,score=?2,issues=?3,metrics=?4 WHERE id=?1", &[&id, &score, &issues, &serde_json::to_string(&metrics).unwrap()])?;
@@ -1215,6 +1219,19 @@ mod tests {
         assert!(cell.version == 1 && cell.bits & 2 != 0);
         c.call(r#"{"op":"save_edit","ids":[1],"edit":null}"#).unwrap();
         assert!(ids(c, f("edited")).is_empty());
+    }
+    #[test]
+    fn replaced_lut_bumps_only_its_photos() {
+        let t = open("lut"); let c = &t.0;
+        fill(c, 4);
+        for (id, edit) in [(1, r#"{"lut":{"name":"夜 '景","amount":50}}"#), (2, r#"{"lut":{"name":"别的"}}"#), (3, "坏的 {")] {
+            c.call(&json!({"op":"save_edit","ids":[id],"edit":edit}).to_string()).unwrap();
+        }
+        assert_eq!(c.call(&json!({"op":"lut_replaced","name":"夜 '景"}).to_string()).unwrap(), json!(1));
+        let mut v: Vec<_> = c.query(&f("all")).unwrap().iter().map(|x| (x.id, x.version)).collect();
+        v.sort();
+        assert_eq!(v, [(1, 2), (2, 1), (3, 1), (4, 0)]);
+        assert_eq!(c.call(r#"{"op":"edit","id":1}"#).unwrap(), json!(r#"{"lut":{"name":"夜 '景","amount":50}}"#));
     }
     #[test]
     fn analysis_people_and_names_survive_recluster() {

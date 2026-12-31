@@ -1,4 +1,5 @@
 import AppKit
+import CDFCore
 import Metal
 import Observation
 import SwiftUI
@@ -86,11 +87,13 @@ final class EditSession {
     var cropAspect: CGFloat? // 输出画面宽高比, nil = 自由
 
     // 分析
-    private(set) var report: AutoAdjust.Report?
+    private(set) var report: AutoAdjust.Report? { didSet { if isEditing, tab == .film { refreshFilmPreviews() } } }
     private(set) var decoderName = ""
     private(set) var asShotKelvin: Float?
     private(set) var filmPreviews: [String: CGImage] = [:]
+    private(set) var pickPreviews: [String: CGImage] = [:]
     private(set) var hasPeople = false
+    private(set) var hasMoreFaces = false
     private(set) var hasSubject = false
 
     @ObservationIgnored var redraw: () -> Void = {}
@@ -109,6 +112,8 @@ final class EditSession {
     @ObservationIgnored private var retouchTask: Task<Void, Never>?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var previewKey: Int?
+    @ObservationIgnored private var pickTask: Task<Void, Never>?
+    @ObservationIgnored private var pickKey: Int?
     @ObservationIgnored private var renderDirty = false
     @ObservationIgnored private var inFlight = 0
     @ObservationIgnored private var submitted = 0
@@ -135,7 +140,7 @@ final class EditSession {
         handOffUndo()
         flush()
         closed = true
-        for t in [loadTask, fullTask, decodeTask, retouchTask, previewTask] { t?.cancel() }
+        for t in [loadTask, fullTask, decodeTask, retouchTask, previewTask, pickTask] { t?.cancel() }
         loadTask = nil
         if Self.current === self { Self.current = nil }
     }
@@ -181,7 +186,7 @@ final class EditSession {
 
     private func adopt(_ s: RenderSource) {
         if let old = source { // 换更清晰的源时保留已算好的人脸与蒙版 (都以 UV 存储)
-            if s.faces.isEmpty { s.faces = old.faces }
+            if s.faces.isEmpty { (s.faces, s.hasMoreFaces) = (old.faces, old.hasMoreFaces) }
             if s.masks == nil { s.masks = old.masks }
             if s.relief == nil { s.relief = old.relief }
         }
@@ -497,9 +502,10 @@ final class EditSession {
         guard !Task.isCancelled else { return }
         retouchReady = true
         hasPeople = !s.faces.isEmpty
+        hasMoreFaces = s.hasMoreFaces
         hasSubject = s.containsSubject
         for t in [source, fullSource].compactMap({ $0 }) where t !== s {
-            t.faces = s.faces
+            (t.faces, t.hasMoreFaces) = (s.faces, s.hasMoreFaces)
             t.masks = s.masks
             t.relief = s.relief
         }
@@ -666,28 +672,55 @@ final class EditSession {
         base.lighting = .neutral
         base.noise = 0
         base.colorNoise = 0
-        guard base.hashValue != previewKey else { return }
-        previewKey = base.hashValue
-        previewTask?.cancel()
-        previewTask = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, let s = try? await RawDecoder.shared.source(id: assetID, path: path, edit: base, maxPixel: 512) else {
-                if !Task.isCancelled { previewKey = nil }
-                return
-            }
-            let out = Geometry(source: s.fullSize, crop: base.crop).output
-            let k = 320 / max(out.width, out.height)
-            let size = CGSize(width: max(1, (out.width * k).rounded()), height: max(1, (out.height * k).rounded()))
-            for f in FilmCatalog.films {
-                guard !Task.isCancelled else { return }
-                var e = base
-                e.film = Self.defaultLook(f)
-                if let o = try? await Renderer.shared.render(s, edit: e, viewport: CGRect(x: 0, y: 0, width: 1, height: 1), size: size, showFrame: false, histogram: false),
-                   let image = await TexturePresenter.shared.image(o.texture), !Task.isCancelled {
-                    filmPreviews[f.id] = image
-                }
+        if base.hashValue != previewKey {
+            previewKey = base.hashValue
+            previewTask?.cancel()
+            previewTask = Task {
+                if await !renderPreviews(path, base, FilmCatalog.films.map(Self.defaultLook), { filmPreviews[$0] = $1 }) { previewKey = nil }
             }
         }
+        // 推荐条目另用推荐的相纸与曝光, 与点选后的画面一致
+        let picks = (report?.films ?? []).prefix(3).compactMap { p in FilmCatalog.profile(p.film).map { pickLook($0, p) } }
+        var h = Hasher()
+        h.combine(base)
+        h.combine(picks)
+        let key = h.finalize()
+        guard !picks.isEmpty, key != pickKey else { return }
+        pickKey = key
+        pickTask?.cancel()
+        pickTask = Task {
+            if await !renderPreviews(path, base, picks, { pickPreviews[$0] = $1 }) { pickKey = nil }
+        }
+    }
+
+    /// 返回 false = 解码失败, 下次要重试
+    private func renderPreviews(_ path: String, _ base: Edit, _ looks: [Edit.FilmLook], _ show: (String, CGImage) -> Void) async -> Bool {
+        try? await Task.sleep(for: .milliseconds(250))
+        guard !Task.isCancelled, let s = try? await RawDecoder.shared.source(id: assetID, path: path, edit: base, maxPixel: 512) else { return Task.isCancelled }
+        let out = Geometry(source: s.fullSize, crop: base.crop).output
+        let k = 320 / max(out.width, out.height)
+        let size = CGSize(width: max(1, (out.width * k).rounded()), height: max(1, (out.height * k).rounded()))
+        for look in looks {
+            guard !Task.isCancelled else { return true }
+            var e = base
+            e.film = look
+            if let o = try? await Renderer.shared.render(s, edit: e, viewport: CGRect(x: 0, y: 0, width: 1, height: 1), size: size, showFrame: false, histogram: false),
+               let image = await TexturePresenter.shared.image(o.texture), !Task.isCancelled {
+                show(look.film, image)
+            }
+        }
+        return true
+    }
+
+    /// 点选推荐后会得到的胶片设置, 须与 chooseFilm 一致 (testPickPreviewUsesRecommendedLook 对照)
+    private func pickLook(_ f: FilmProfile, _ p: AutoAdjust.FilmPick) -> Edit.FilmLook {
+        var l = Self.defaultLook(f)
+        if let old = edit.film {
+            (l.grain, l.halation, l.format, l.couplers, l.amount) = (old.grain, old.halation, old.format, old.couplers, old.amount)
+            if old.emulsion < l.emulsion, abs(old.grain - 2.24) < 0.001 { l.grain = 1 }
+        }
+        (l.paper, l.filmEV) = (p.paper, Float(p.filmEV))
+        return l
     }
 
     static func defaultLook(_ f: FilmProfile) -> Edit.FilmLook {
@@ -759,7 +792,12 @@ final class EditSession {
         return true
     }
 
+    /// 着色器一次最多处理这么多蒙版, 再多的不会生效
+    static let maxMasks = Int(DF_MAX_LOCALS)
+    static let maxFaces = Int(DF_MAX_FACES)
+
     func addMask(_ kind: Edit.LocalMask.Kind) {
+        guard edit.masks.count < Self.maxMasks else { return LibraryStore.shared.present(EditorMessage("一张照片最多 \(Self.maxMasks) 个局部蒙版。删掉不用的再添加。")) }
         var m = Edit.LocalMask()
         m.kind = kind
         switch kind {

@@ -346,6 +346,9 @@ final class Catalog: @unchecked Sendable {
         try await run(["op": "save_edit", "ids": ids, "edit": json])
     }
 
+    /// LUT 文件换了内容: 用到它的照片版本号加一, 内存与磁盘上的旧缩略图随之失效
+    func lutReplaced(_ name: String) async throws { try await run(["op": "lut_replaced", "name": name]) }
+
     func mark(_ ids: [Int64], rating: Int? = nil, flag: Flag? = nil, favorite: Bool? = nil, trashed: Bool? = nil) async throws {
         var r: [String: Any] = ["op": "mark", "ids": ids, "pairs": AssetFilter.mergesPairs]
         if let rating { r["rating"] = min(5, max(0, rating)) }
