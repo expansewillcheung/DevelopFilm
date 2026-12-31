@@ -257,12 +257,12 @@ final class EditSession {
         let previous = Self.saveChain
         Self.saveChain = Task.detached(priority: .userInitiated) {
             await previous?.value
-            do {
-                for x in s.synced {
-                    let e = side(x)
-                    try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [x.id])
-                }
-            } catch { await MainActor.run { LibraryStore.shared.present(error) } }
+            var failed: [Error] = []
+            for x in s.synced {
+                let e = side(x)
+                do { try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [x.id]) } catch { failed.append(error) }
+            }
+            if let e = CatalogError(failed) { await MainActor.run { LibraryStore.shared.present(e) } }
         }
     }
 
@@ -288,6 +288,49 @@ final class EditSession {
 
     static func waitForSaves() async { await saveChain?.value }
 
+    /// 从会话之外改一张照片 (批量、同步、迟到的自动结果)。正打开着就改会话里的, 否则写库;
+    /// `change` 计算期间用户又改过时, 按最新的编辑重算, 两边的修改都保留。没有变化时返回 nil
+    static func rewrite(_ id: Int64, _ change: (Edit) async throws -> Edit) async throws -> (before: Edit, after: Edit)? {
+        func opened() -> EditSession? { current.flatMap { $0.assetID == id && $0.isLoaded ? $0 : nil } }
+        while true {
+            try Task.checkCancellation()
+            var before = opened()?.edit
+            if before == nil {
+                await saveChain?.value
+                before = try await Catalog.shared.edit(for: id)
+            }
+            guard let before else { continue }
+            let after = try await change(before)
+            if let s = opened() {
+                guard s.edit.json == before.json else { continue } // 比较 JSON: 混进 NaN 时 == 永远不成立
+                guard after != before else { return nil }
+                s.accept(after)
+                await s.flush()?.value
+                return (before, after)
+            }
+            guard after != before else { return nil }
+            let previous = saveChain
+            let t = Task.detached(priority: .userInitiated) {
+                await previous?.value
+                guard try await Catalog.shared.edit(for: id) == before else { return false }
+                try await Catalog.shared.saveEdit(after.isNeutral ? nil : after, for: [id])
+                return true
+            }
+            saveChain = Task.detached { _ = await t.result }
+            guard try await t.value else { continue }
+            if let s = opened(), s.edit.json == before.json { s.accept(after) } // 写的同时刚好打开, 读到的是旧的
+            return (before, after)
+        }
+    }
+    private func accept(_ e: Edit) { if isEditing { update("rewrite") { $0 = e } } else { replace(e) } }
+
+    /// 自动结果算好时可能已经切走, 甚至又打开了同一张; 那时不能再用这个会话里的旧编辑去写
+    private func finish(_ key: String, _ change: @escaping (inout Edit) -> Void) async throws {
+        guard closed else { update(key, change); return endGesture() }
+        let r = try await Self.rewrite(assetID) { var e = $0; change(&e); return e }
+        if let r { LibraryStore.shared.registerEditUndo(Self.titles[key] ?? "编辑", [(assetID, r.before)]) }
+    }
+
     func resetEdit() { cropBase = nil; update("reset") { $0 = .neutral } }
 
     func binding<V>(_ path: WritableKeyPath<Edit, V>, key: String? = nil) -> Binding<V> {
@@ -311,14 +354,17 @@ final class EditSession {
         saveTask?.cancel()
         saveTask = nil
         guard isLoaded, edit != savedEdit else { return Self.saveChain }
-        let (id, e, previous) = (assetID, edit, Self.saveChain)
+        let (id, e, last, previous) = (assetID, edit, savedEdit, Self.saveChain)
         savedEdit = e
         let t = Task.detached(priority: .userInitiated) {
             await previous?.value
             do {
                 try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
             } catch {
-                await MainActor.run { LibraryStore.shared.present(error) }
+                await MainActor.run {
+                    if self.savedEdit == e { self.savedEdit = last } // 没写进去: 下次保存、切走或退出时再试
+                    LibraryStore.shared.present(error)
+                }
             }
         }
         Self.saveChain = t
@@ -328,6 +374,7 @@ final class EditSession {
     /// 退出前同步等待落盘。保存任务不依赖主线程, 所以可以阻塞; 超时兜底防止退不出去。
     /// 刚离开单张视图时会话已关闭, 但保存可能还在进行, 所以没有当前会话也要等
     static func flushBlocking() {
+        LibraryStore.shared.finishChanges(within: 3)
         guard let t = current?.flush() ?? saveChain else { return }
         let done = DispatchSemaphore(value: 0)
         Task.detached { await t.value; done.signal() }
@@ -589,8 +636,7 @@ final class EditSession {
         run("自动增强…") { [self] s in
             let r = try await AutoAdjust.analyze(s, id: assetID)
             report = r
-            update("auto") { $0.merge(r.tone) }
-            endGesture()
+            try await finish("auto") { $0.merge(r.tone) }
         }
     }
 
@@ -601,8 +647,7 @@ final class EditSession {
             let r = try await AutoAdjust.analyze(s, id: assetID)
             report = r
             guard let b = r.beauty else { return LibraryStore.shared.present(EditorMessage("没有找到清晰的人脸")) }
-            update("autoBeauty") { $0.beauty = b.scaled(BeautyLevel.current) }
-            endGesture()
+            try await finish("autoBeauty") { $0.beauty = b.scaled(BeautyLevel.current) }
         }
     }
 
@@ -614,8 +659,7 @@ final class EditSession {
             let id = -Int64(truncatingIfNeeded: url.path.hashValue & 0x7fff_ffff) - 1
             let ref = try await RawDecoder.shared.source(id: id, path: url.path, edit: .neutral, maxPixel: 1024)
             let m = try await AutoAdjust.match(s, to: ref)
-            update("match") { $0.merge(m) }
-            endGesture()
+            try await finish("match") { $0.merge(m) }
         }
     }
 
@@ -639,14 +683,13 @@ final class EditSession {
             defer { busy = nil }
             await Self.waitForSaves()
             var done: [(id: Int64, before: Edit, after: Edit)] = []
-            do {
-                for id in ids {
-                    let before = try await Catalog.shared.edit(for: id), after = before.applyingLook(of: look)
-                    guard after != before else { continue }
-                    try await Catalog.shared.saveEdit(after.isNeutral ? nil : after, for: [id])
-                    done.append((id, before, after))
-                }
-            } catch { LibraryStore.shared.present(error) }
+            var failed: [Error] = []
+            for id in ids {
+                do {
+                    if let r = try await Self.rewrite(id, { $0.applyingLook(of: look) }) { done.append((id, r.before, r.after)) }
+                } catch { failed.append(error) }
+            }
+            if let e = CatalogError(failed) { LibraryStore.shared.present(e) }
             guard !done.isEmpty else { return }
             // 中途失败时, 已改动的部分也能撤销
             guard isEditing, !closed else { return LibraryStore.shared.registerEditUndo("同步编辑", done.map { ($0.id, $0.before) }) }

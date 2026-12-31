@@ -185,6 +185,7 @@ struct ExportSheet: View {
         progress = (0, ids.count)
         task = Task {
             await EditSession.current?.flush()?.value // 先落库未保存的编辑
+            await EditSession.waitForSaves() // 刚离开的那张可能还没写完
             let f = await Exporter.shared.export(ids, options: o, to: folder) { done, total in
                 if !cancelled { progress = (done, total) }
             }

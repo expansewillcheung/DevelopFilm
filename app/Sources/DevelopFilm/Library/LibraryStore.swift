@@ -463,9 +463,12 @@ final class LibraryStore {
     // MARK: 编辑同步与批处理
 
     func copyEdit() {
-        if isEditing, let s = EditSession.current { return s.copyEdit() }
+        if let s = EditSession.current, s.assetID == openAsset, s.isLoaded { return s.copyEdit() }
         guard let id = focused ?? targets.first else { return }
-        change { self.copiedEdit = try await Catalog.shared.edit(for: id) }
+        change {
+            await EditSession.waitForSaves() // 刚离开的照片可能还没写完
+            self.copiedEdit = try await Catalog.shared.edit(for: id)
+        }
     }
 
     func pasteEdit() {
@@ -507,12 +510,7 @@ final class LibraryStore {
             for (n, id) in ids.enumerated() {
                 if Task.isCancelled { break }
                 do {
-                    let before = try await Catalog.shared.edit(for: id)
-                    let after = try await transform(id, before)
-                    if after != before {
-                        try await Catalog.shared.saveEdit(after.isNeutral ? nil : after, for: [id])
-                        old.append((id, before))
-                    }
+                    if let r = try await EditSession.rewrite(id, { try await transform(id, $0) }) { old.append((id, r.before)) }
                 } catch is CancellationError { break } catch { failed += 1 }
                 batch = (n + 1, ids.count, title)
             }
@@ -537,6 +535,7 @@ final class LibraryStore {
         undoStep(name) { $0.restoreEdits(name, box) }
         change {
             await EditSession.waitForSaves()
+            var failed: [Error] = []
             for (id, e) in from.edits {
                 // 正打开的照片由会话改, 画面立即更新, 也不会被会话里的旧编辑覆盖回来
                 if let s = EditSession.current, s.assetID == id, s.isLoaded {
@@ -544,10 +543,13 @@ final class LibraryStore {
                     s.replace(e)
                     continue
                 }
-                let now = try await Catalog.shared.edit(for: id)
-                box.edits.append((id, now))
-                try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
+                do {
+                    let now = try await Catalog.shared.edit(for: id)
+                    box.edits.append((id, now))
+                    try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
+                } catch { failed.append(error) }
             }
+            if let e = CatalogError(failed) { throw e }
         }
     }
 
@@ -582,13 +584,22 @@ final class LibraryStore {
     /// 修改图库的操作按发起顺序逐个执行: 否则连按撤销与重做时, 后一步会读到前一步写了一半的结果
     func change(_ work: @escaping @MainActor () async throws -> Void) {
         let previous = changes
+        unfinished += 1
         changes = Task {
+            defer { unfinished -= 1 }
             await previous?.value
             do { try await work() } catch is CancellationError {} catch {
                 present(error)
                 await reload()
             }
         }
+    }
+
+    @ObservationIgnored private var unfinished = 0
+    /// 退出前等排队的标记、撤销等写完。它们要用主线程, 所以边等边转运行循环; 超时兜底防止退不出去
+    func finishChanges(within seconds: Double) {
+        let end = Date.now.addingTimeInterval(seconds)
+        while unfinished > 0, Date.now < end { RunLoop.current.run(mode: .default, before: min(end, Date.now.addingTimeInterval(0.02))) }
     }
 
     func present(_ error: Error) {
@@ -648,5 +659,13 @@ final class LibraryStore {
             }
         }
         return true
+    }
+}
+
+extension CatalogError {
+    /// 逐张写入时个别失败: 说明有几张、为什么。没有失败时为 nil
+    init?(_ failed: [Error]) {
+        guard let e = failed.last else { return nil }
+        self.init(message: "\(failed.count) 张照片没能写入, 其余已完成。\n\n\(e.localizedDescription)")
     }
 }

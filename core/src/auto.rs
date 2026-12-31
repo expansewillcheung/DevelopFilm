@@ -202,17 +202,18 @@ fn diagnose(st: &Stats, t: &Tone) -> Diagnosis {
 }
 
 fn films(st: &Stats, c: &Context) -> Vec<Pick> {
-    let tag = |w: &[&str]| c.tags.iter().any(|t| w.iter().any(|w| t.contains(w))) as u8 as f32;
+    // 整个标签相等才算: 按包含匹配时 husky 会当成天空, watermelon 当成水面
+    let tag = |w: &[&str]| c.tags.iter().any(|t| w.contains(&t.as_str())) as u8 as f32;
     let faces = !c.faces.is_empty() as u8 as f32;
     let range = pct(&st.sorted, 0.99) - pct(&st.sorted, 0.01);
     let wide = ((range - 6.0) / 4.0).clamp(0.0, 1.0);
     let flat = 1.0 - wide;
-    let night = ((c.iso - 1200.0) / 3000.0).clamp(0.0, 1.0).max(tag(&["night", "neon", "concert", "stage", "candle"]));
+    let night = ((c.iso - 1200.0) / 3000.0).clamp(0.0, 1.0).max(tag(&["night_sky", "nightclub", "concert", "candle", "candlestick"]));
     let day = 1.0 - night;
     let tungsten = (-st.cast.0 * 1.2).clamp(0.0, 1.0);
-    let nature = (st.green * 2.0 + st.blue * 1.5).min(1.0).max(tag(&["mountain", "beach", "ocean", "forest", "flower", "sky", "landscape", "water"]));
-    let warm = (st.warm * 1.5).min(1.0).max(tag(&["sunset", "sunrise", "food", "autumn"]));
-    let street = tag(&["street", "vehicle", "building", "urban", "structure", "road"]);
+    let nature = (st.green * 2.0 + st.blue * 1.5).min(1.0).max(tag(&["mountain", "beach", "ocean", "forest", "flower", "sunflower", "sky", "blue_sky", "night_sky", "water", "water_body", "waterfall", "waterways", "underwater"]));
+    let warm = (st.warm * 1.5).min(1.0).max(tag(&["sunset_sunrise", "food", "seafood"]));
+    let street = tag(&["street", "street_sign", "streetcar", "vehicle", "engine_vehicle", "building", "structure", "road", "road_other", "dirt_road"]);
     let low_ev = |v: f32| if faces > 0.0 { v } else { 0.0 };
     let q: Vec<(&str, Option<&str>, f32, f32, &str)> = vec![
         ("kodak_portra_400", Some("kodak_portra_endura"), low_ev(1.0), 0.45 + 0.45 * faces + 0.15 * wide - 0.1 * nature, "肤色柔和, 宽容度大"),
@@ -388,6 +389,14 @@ mod tests {
             assert!(crate::film::FilmTables::build(&f.film, f.paper.as_deref(), Default::default()).is_some());
         }
         assert!(d.profiles().len() == 28);
+    }
+    #[test]
+    fn husky_is_not_sky() {
+        let px = ramp([1.0; 3]);
+        let score = |t: &str| run(&px, &Context { tags: vec![t.into()], ..Default::default() }).films.iter().map(|f| f.film.clone()).collect::<Vec<_>>();
+        assert_eq!(score("husky"), score("dog"));
+        assert_eq!(score("watermelon"), score("dog"));
+        assert_ne!(score("sky"), score("dog"));
     }
     #[test]
     fn dark_clothes_stay_dark() {
