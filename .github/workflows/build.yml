@@ -61,7 +61,11 @@ jobs:
           DEVELOPFILM_TOUR: ${{ runner.temp }}/photos
           DEVELOPFILM_TOUR_OUT: ${{ runner.temp }}/shots
         run: |
+          mkdir -p "$DEVELOPFILM_TOUR_OUT"
+          # 卡住时留下各线程的调用栈, 否则超时后什么线索都没有
+          ( sleep 150; sample DevelopFilm 2 -mayDie -file "$DEVELOPFILM_TOUR_OUT/hang.txt" && cat "$DEVELOPFILM_TOUR_OUT/hang.txt" ) & watch=$!
           code=0; build/DevelopFilm.app/Contents/MacOS/DevelopFilm || code=$?
+          kill $watch 2>/dev/null || true
           open -W -a "$PWD/build/DevelopFilm.app" --env DEVELOPFILM_HOME="$RUNNER_TEMP/home2" --env DEVELOPFILM_TOUR=open \
             --env DEVELOPFILM_TOUR_OUT="$DEVELOPFILM_TOUR_OUT" "$DEVELOPFILM_TOUR/astronaut.jpg" "$DEVELOPFILM_TOUR/coffee.jpg" || true
           cat "$DEVELOPFILM_TOUR_OUT/open.txt"; ! grep -q "✗" "$DEVELOPFILM_TOUR_OUT/open.txt"

@@ -17,7 +17,7 @@ enum FaceAnalyzer {
 
     static func analyze(_ image: CGImage, handler: ImageRequestHandler, limit: Int = 24) async -> [Result] {
         // Vision 的人脸模型只能在神经引擎上运行, 不可用时退回 Core Image 的经典检测器
-        guard ImageSupport.hasNeuralEngine, var boxes = try? await handler.perform(DetectFaceRectanglesRequest()) else { return classic(image, limit: limit) }
+        guard ImageSupport.hasNeuralEngine, var boxes = try? await handler.perform(DetectFaceRectanglesRequest()) else { return await classic(image, limit: limit) }
         FaceTrace.current?.note(.vision, found: boxes.count, limit: limit)
         guard !boxes.isEmpty else { return [] }
         boxes.sort { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
@@ -62,10 +62,21 @@ enum FaceAnalyzer {
 
     private static let detector = CIDetector(ofType: CIDetectorTypeFace, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh, CIDetectorMinFeatureSize: 0.05])
 
+    private static let detectorQueue = DispatchQueue(label: "DevelopFilm.faces", qos: .utility)
+    /// 检测器会同步等待系统后台任务。直接在 Swift 并发线程上调用时, 几张照片同时分析会占满全部线程, 互相等待而永久卡死
+    private static func detect(_ image: CGImage) async -> [CIFaceFeature] {
+        await withCheckedContinuation { c in
+            detectorQueue.async {
+                let found = detector?.features(in: CIImage(cgImage: image), options: [CIDetectorEyeBlink: true]) ?? []
+                c.resume(returning: found.compactMap { $0 as? CIFaceFeature })
+            }
+        }
+    }
+
     /// 只有双眼与嘴的位置, 其余五官按脸部平均比例推算
-    private static func classic(_ image: CGImage, limit: Int) -> [Result] {
+    static func classic(_ image: CGImage, limit: Int) async -> [Result] {
         let (w, h) = (CGFloat(image.width), CGFloat(image.height))
-        let found = (detector?.features(in: CIImage(cgImage: image), options: [CIDetectorEyeBlink: true]) ?? []).compactMap { $0 as? CIFaceFeature }
+        let found = await detect(image)
         FaceTrace.current?.note(.classic, found: found.count, limit: limit)
         return found.sorted { $0.bounds.width > $1.bounds.width }.prefix(limit).compactMap { f in
             guard f.hasLeftEyePosition, f.hasRightEyePosition, f.hasMouthPosition else { return nil }
