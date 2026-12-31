@@ -110,6 +110,106 @@ final class LookTests: LibraryTestCase {
         }
     }
 
+    // MARK: 冲洗与成片方式
+
+    /// 拍一块均匀的灰 (无颗粒), 返回成片中央的颜色, 显示编码 0...1
+    private func patch(_ level: Float, _ film: String, _ change: (inout Edit.FilmLook) -> Void) async throws -> SIMD3<Float> {
+        let n = 64
+        let px = (0..<n * n).flatMap { _ -> [Float] in [level, level, level, 1] }
+        let s = RenderSource(texture: try makeTable(Renderer.shared.device, px, n, n), fullSize: CGSize(width: n, height: n), isRaw: true)
+        var look = EditSession.defaultLook(try XCTUnwrap(FilmCatalog.profile(film)))
+        look.grain = 0
+        change(&look)
+        var e = Edit.neutral
+        e.film = look
+        let c = try await render(s, e, size: CGSize(width: n, height: n))[n * n / 2 + n / 2]
+        return Self.each(SIMD3(c.x, c.y, c.z), Self.encode)
+    }
+    private static let negatives = FilmCatalog.films.filter { !$0.positive }.map(\.id)
+
+    func testScannedGrayIsNeutral() async throws {
+        for film in Self.negatives {
+            for scanner in FilmCatalog.scanners {
+                let c = try await patch(0.184, film) { ($0.output, $0.scanner) = (.scan, scanner.id) }
+                print("扫描中灰 \(film) \(scanner.id): \(c)")
+                XCTAssertLessThan(c.max() - c.min(), 0.03, "\(film) \(scanner.id) 偏色")
+                XCTAssertTrue((0.3...0.65).contains(c.y), "\(film) \(scanner.id) 亮度 \(c.y)")
+            }
+        }
+    }
+
+    func testLightboxShowsTheNegative() async throws {
+        for film in Self.negatives {
+            let dark = try await patch(0.03, film) { $0.output = .lightbox }, bright = try await patch(0.7, film) { $0.output = .lightbox }
+            for c in 0..<3 { XCTAssertLessThan(bright[c], dark[c], "\(film) 通道 \(c): 场景越亮, 底片越深") }
+        }
+    }
+
+    func testPushRaisesContrast() async throws {
+        for film in Self.negatives where (FilmCatalog.profile(film)?.pushRange.upperBound ?? 0) >= 1 {
+            func gap(_ push: Float) async throws -> Float {
+                let (a, b) = (try await patch(0.12, film) { $0.push = push }, try await patch(0.28, film) { $0.push = push })
+                return b.y - a.y
+            }
+            let (normal, pushed) = (try await gap(0), try await gap(1))
+            print("推冲 \(film): 两级灰之差 \(normal) → \(pushed)")
+            XCTAssertGreaterThan(pushed, normal * 1.05, film)
+        }
+    }
+
+    func testZeroAmountScanIsTheOriginal() async throws {
+        // 有明暗边缘才能看出扫描仪的模糊是否也关掉了
+        let n = 256
+        let px = (0..<n * n).flatMap { i -> [Float] in (i % n) / 8 % 2 == 0 ? [0.05, 0.1, 0.2, 1] : [0.6, 0.5, 0.3, 1] }
+        let s = RenderSource(texture: try makeTable(Renderer.shared.device, px, n, n), fullSize: CGSize(width: n, height: n), isRaw: true)
+        let base = try await render(s, .neutral)
+        for scanner in FilmCatalog.scanners {
+            var e = Edit.neutral
+            e.film = .init(format: 0.5, amount: 0, output: .scan, scanner: scanner.id) // 约 2 µm/像素
+            let d = difference(try await render(s, e), base)
+            XCTAssertLessThan(d.max, 1.5, scanner.id)
+        }
+    }
+
+    /// 扫描仪的光学模糊: 拍正弦条纹, 与没有模糊的理论值相比, 反差应按高斯衰减
+    func testScannerBlurHasTheRightWidth() async throws {
+        let w = 3000, h = 8, um: Float = 2, frequency: Float = 0.05 // 50 线对/毫米
+        /// 细条纹相对粗条纹的反差
+        func response(_ look: Edit.FilmLook) async throws -> Float {
+            var out: [Float] = []
+            for f in [frequency, 0.0005] as [Float] {
+                let k = 2 * Float.pi * f * um
+                var px = [Float](repeating: 1, count: w * h * 4)
+                for i in 0..<w * h { for c in 0..<3 { px[i * 4 + c] = 0.184 * (1 + 0.1 * sin(k * Float(i % w))) } }
+                let s = RenderSource(texture: try makeTable(Renderer.shared.device, px, w, h), fullSize: CGSize(width: w, height: h), isRaw: true)
+                var e = Edit.neutral
+                e.film = look
+                let p = try await render(s, e, size: CGSize(width: w, height: h))
+                var (a, b, m) = (0.0, 0.0, 0.0)
+                for x in 500..<2500 {
+                    let v = Double(p[4 * w + x].y), t = Double(k) * Double(x)
+                    a += v * sin(t); b += v * cos(t); m += v
+                }
+                out.append(Float((a * a + b * b).squareRoot() / m))
+            }
+            return out[0] / out[1]
+        }
+        var tested = 0
+        for scanner in FilmCatalog.scanners {
+            var look = Edit.FilmLook()
+            (look.grain, look.format) = (0, um * Float(w) / 1000)
+            let plain = try await response(look)
+            (look.output, look.scanner) = (.scan, scanner.id)
+            let sigma = try FilmTables(.init(look), device: Renderer.shared.device).scanSigma(format: look.format)
+            guard sigma / um >= 0.3 else { continue }
+            tested += 1
+            let got = try await response(look) / plain, want = exp(-2 * pow(.pi * sigma * frequency, 2))
+            print("扫描仪模糊 \(scanner.id): σ \(sigma) µm, 应为 \(want) 实测 \(got)")
+            XCTAssertEqual(got, want, accuracy: 0.06, scanner.id)
+        }
+        if tested == 0 { throw XCTSkip("没有带光学模糊的扫描仪") }
+    }
+
     // MARK: 追色
 
     private func ramp(_ name: String, _ tint: SIMD3<Float>, _ lo: Float, _ hi: Float) throws -> URL {

@@ -66,21 +66,29 @@ enum SelfTest {
                     for b in [0.002, 0.03, 0.184, 0.7, 3] as [Float] { colors.append(SIMD4(r, g, b, 1)) }
                 }
             }
-            check(!FilmCatalog.films.isEmpty, "\(FilmCatalog.films.count) 种胶片, \(FilmCatalog.papers.count) 种相纸")
+            check(!FilmCatalog.films.isEmpty && !FilmCatalog.scanners.isEmpty, "\(FilmCatalog.films.count) 种胶片, \(FilmCatalog.papers.count) 种相纸, \(FilmCatalog.scanners.count) 种扫描仪")
             for profile in FilmCatalog.films {
                 var look = Edit.FilmLook()
                 look.film = profile.id
                 look.paper = profile.positive ? nil : profile.targetPrint
                 look.filmEV = 0.5
                 look.printEV = profile.positive ? 0 : 0.2
-                let tables = try FilmTables(FilmTables.Key(look), device: r.device)
-                let expected = colors.map { c -> SIMD4<Float> in
-                    var v = [c.x, c.y, c.z]
-                    df_film_eval(tables.handle, &v, look.filmEV, look.printEV)
-                    return SIMD4(v[0], v[1], v[2], 1)
+                let modes: [(String, (inout Edit.FilmLook) -> Void)] = [
+                    ("", { _ in }), (" 扫描", { $0.output = .scan; $0.scanner = FilmCatalog.scanners.first?.id ?? "" }),
+                    (" 观片台", { $0.output = .lightbox }), (" 推冲", { $0.push = profile.pushRange.upperBound }),
+                ]
+                for (mode, change) in modes where !(mode == " 推冲" && profile.pushRange.upperBound == 0) {
+                    var look = look
+                    change(&look)
+                    let tables = try FilmTables(FilmTables.Key(look), device: r.device)
+                    let expected = colors.map { c -> SIMD4<Float> in
+                        var v = [c.x, c.y, c.z]
+                        df_film_eval(tables.handle, &v, look.filmEV, look.printEV)
+                        return SIMD4(v[0], v[1], v[2], 1)
+                    }
+                    let d = Self.difference(try await r.evaluateFilm(colors, look: look), expected)
+                    check(d.max < 2 && d.mean < 0.4, String(format: "%@%@  最大 %.2f/255, 平均 %.3f/255", profile.name, mode, d.max, d.mean))
                 }
-                let d = Self.difference(try await r.evaluateFilm(colors, look: look), expected)
-                check(d.max < 2 && d.mean < 0.4, String(format: "%@  最大 %.2f/255, 平均 %.3f/255", profile.name, d.max, d.mean))
             }
         }
 
@@ -214,12 +222,25 @@ enum SelfTest {
                 ("胶片曝光", { $0.filmEV = 1 }), ("相纸曝光", { $0.printEV = 0.5 }), ("品红滤色", { $0.magenta = 20 }), ("黄滤色", { $0.yellow = 20 }),
                 ("相纸反差", { $0.contrast = 1.4 }), ("偶联剂", { $0.couplers = 0 }), ("颗粒", { $0.grain = 0 }), ("光晕", { $0.halation = 4 }),
                 ("画幅", { $0.format = 84 }), ("胶片强度", { $0.amount = 50 }), ("相纸", { $0.paper = "kodak_supra_endura" }),
+                ("推冲", { $0.push = 1 }), ("减冲", { $0.push = -1 }), ("观片台", { $0.output = .lightbox }), ("扫描", { $0.output = .scan }),
+                // 画幅取小, 让扫描仪的光学模糊大到会执行
+                ("扫描仪", { $0.output = .scan; $0.scanner = FilmCatalog.scanners.last?.id ?? ""; $0.format = 3 }),
             ]
             for (name, change) in looks {
                 var e = film
                 change(&e.film!)
                 let d = Self.difference(try await render(s, e), filmBase)
                 check(d.max > 2, String(format: "%@  最大 %.1f 平均 %.2f", name, d.max, d.mean))
+            }
+            var scans: [[SIMD4<Float>]] = []
+            for scanner in FilmCatalog.scanners {
+                var e = film
+                (e.film!.output, e.film!.scanner) = (.scan, scanner.id)
+                scans.append(try await render(s, e))
+            }
+            for (scanner, image) in zip(FilmCatalog.scanners, scans).dropFirst() {
+                let d = Self.difference(image, scans[0])
+                check(d.max > 2, String(format: "扫描仪 %@ 与%@不同  最大 %.1f 平均 %.2f", scanner.name, FilmCatalog.scanners[0].name, d.max, d.mean))
             }
             // 滑块只重算受影响的步骤, 结果必须与清空缓存后从头计算逐位相同
             let other = try portrait(width: 768, height: 512)

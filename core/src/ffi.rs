@@ -86,12 +86,17 @@ pub struct FilmView {
     pub paper_max: [f32; 3],
     pub halation: [f32; 3],
     pub halation_sigma_um: f32,
+    pub scan_sigma_um: [f32; 2],
     pub positive: u32,
     pub has_paper: u32,
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn df_film_profiles() -> *mut c_char {
-    guard(ptr::null_mut(), || out(json!(FilmData::get().profiles())))
+    guard(ptr::null_mut(), || out(crate::process::catalog(FilmData::get().profiles())))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn df_film_scanners() -> *mut c_char {
+    guard(ptr::null_mut(), || out(json!(crate::scan::SCANNERS)))
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn df_film_build(film: *const c_char, paper: *const c_char, p: FilmParams) -> *mut FilmTables {
@@ -104,7 +109,7 @@ pub unsafe extern "C" fn df_film_view(t: *const FilmTables) -> FilmView {
         exposure_map: t.exposure_map.as_ptr(), film_curve: t.film_curve.as_ptr(), film_curve0: t.film_curve0.as_ptr(), grain: t.grain.as_ptr(),
         lut1: t.lut1.as_ptr(), paper_curve: t.paper_curve.as_ptr(), lut2: t.lut2.as_ptr(),
         rgb_to_xyz: t.rgb_to_xyz, xyz_to_rgb: t.xyz_to_rgb, couplers: t.couplers, log_e: t.log_e, paper_log_e: t.paper_log_e,
-        density_max: t.density_max, paper_max: t.paper_max, halation: t.halation, halation_sigma_um: t.halation_sigma_um,
+        density_max: t.density_max, paper_max: t.paper_max, halation: t.halation, halation_sigma_um: t.halation_sigma_um, scan_sigma_um: t.scan_sigma_um,
         positive: t.positive as u32, has_paper: t.has_paper as u32,
     }
 }

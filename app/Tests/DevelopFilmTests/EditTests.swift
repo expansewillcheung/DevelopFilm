@@ -15,6 +15,48 @@ final class EditTests: TestCase {
         XCTAssertTrue(Edit(json: "不是 JSON").isNeutral)
     }
 
+    /// 旧编辑没有成片方式、扫描仪与推冲, 读出来必须是没有效果的默认值
+    func testFilmOutputDefaultsAndRoundTrip() {
+        for json in [#"{"film":{"film":"kodak_ektar_100"}}"#, #"{"model":3,"film":{"film":"kodak_ektar_100","paper":"kodak_supra_endura","emulsion":2}}"#] {
+            let f = Edit(json: json).film
+            XCTAssertEqual(f?.film, "kodak_ektar_100")
+            XCTAssertEqual(f?.output, .print)
+            XCTAssertEqual(f?.scanner, "standard")
+            XCTAssertEqual(f?.push, 0)
+        }
+        for output in Edit.FilmLook.Output.allCases {
+            var e = Edit.neutral
+            e.film = .init(paper: "kodak_supra_endura", push: 1.5, output: output, scanner: "某台扫描仪")
+            XCTAssertEqual(Edit(json: e.json), e)
+        }
+    }
+
+    /// 不起作用的参数不能让查找表重建
+    func testFilmTableKeyIgnoresUnusedFields() {
+        func key(_ film: String, _ change: (inout Edit.FilmLook) -> Void) -> FilmTables.Key {
+            var l = Edit.FilmLook()
+            l.film = film
+            change(&l)
+            return .init(l)
+        }
+        let negative = "kodak_portra_400", positive = "fujifilm_velvia_100", scanner = FilmCatalog.scanners.last?.id ?? ""
+        XCTAssertEqual(key(negative) { $0.scanner = scanner }, key(negative) { _ in }, "印相不看扫描仪")
+        XCTAssertEqual(key(negative) { $0.output = .scan; $0.paper = nil }, key(negative) { $0.output = .scan }, "扫描不看相纸")
+        XCTAssertEqual(key(negative) { $0.output = .scan; $0.scanner = "没有这台" }, key(negative) { $0.output = .scan; $0.scanner = FilmCatalog.scanners.first?.id ?? "" })
+        XCTAssertNotEqual(key(negative) { $0.output = .scan; $0.contrast = 1.2 }, key(negative) { $0.output = .scan })
+        XCTAssertEqual(key(negative) { ($0.output, $0.scanner, $0.magenta, $0.yellow, $0.contrast) = (.lightbox, scanner, 10, 10, 1.2) }, key(negative) { $0.output = .lightbox })
+        XCTAssertEqual(key(positive) { ($0.output, $0.magenta, $0.contrast) = (.scan, 10, 1.2) }, key(positive) { $0.output = .scan })
+        XCTAssertNotEqual(key(negative) { $0.push = 1 }, key(negative) { _ in })
+        for f in ["kodak_portra_800_push1", "kodak_portra_800_push2"] {
+            XCTAssertNotNil(FilmCatalog.profile(f), f)
+            XCTAssertEqual(key(f) { $0.push = 1 }, key(f) { _ in }, "已是增感冲洗")
+        }
+        for f in FilmCatalog.films {
+            XCTAssertTrue(f.pushRange.contains(0), "\(f.name) 必须能不推冲")
+            XCTAssertEqual(key(f.id) { $0.push = 9 }, key(f.id) { $0.push = f.pushRange.upperBound }, "\(f.name) 超出范围按边界算")
+        }
+    }
+
     /// 旧版本或损坏的字段只影响它自己
     func testDamagedFieldKeepsTheRest() {
         let e = Edit(json: #"{"exposure":2,"contrast":"坏","以后的字段":1,"beauty":{"smooth":40}}"#)

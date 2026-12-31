@@ -73,6 +73,13 @@ struct Edit: Codable, Hashable, Sendable {
         var amount: Float = 100
         /// 锐度与颗粒的标定。1 = 0.7.0 build 9 及以前, 2 = 按厂商数据表。旧照片保持 1, 重新选胶片或重置质感后换成新的。
         var emulsion = 2
+        /// 推冲 (+) / 减冲 (-) 档数, -1...2
+        var push: Float = 0
+        /// 显影后怎么看: 印相 (反转片直接观看), 扫描仪, 观片台。数值与 dfcore.h 的 DF_OUTPUT_* 一致
+        enum Output: Int, Codable, Sendable, CaseIterable { case print, scan, lightbox }
+        var output = Output.print
+        /// 扫描仪 id, 只在扫描时有用
+        var scanner = "standard"
     }
     struct LUTLook: Codable, Hashable, Sendable { var name = ""; var amount: Float = 100 }
 
