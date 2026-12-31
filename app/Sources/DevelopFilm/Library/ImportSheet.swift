@@ -11,6 +11,7 @@ struct ImportSheet: View {
     @State private var targeted = false
     @State private var progress: ImportProgress?
     @State private var result: ImportResult?
+    @State private var restored = false
     @State private var task: Task<Void, Never>?
 
     private struct Volume: Identifiable { let url: URL, name: String, isCamera: Bool; var id: URL { url } }
@@ -115,7 +116,11 @@ struct ImportSheet: View {
             Image(systemName: r.failed.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 44)).foregroundStyle(r.failed.isEmpty ? .green : .orange).accessibilityHidden(true)
             Text("已导入 \(r.added) 张照片").font(.title2.bold())
-            if r.skipped > 0 { Text("跳过 \(r.skipped) 张已在图库中的照片").foregroundStyle(.secondary) }
+            if r.skipped > r.trashed.count { Text("跳过 \(r.skipped - r.trashed.count) 张已在图库中的照片").foregroundStyle(.secondary) }
+            if !r.trashed.isEmpty {
+                Text(restored ? "已从应用的废纸篓恢复 \(r.trashed.count) 张照片" : "另有 \(r.trashed.count) 张在应用的废纸篓里, 没有重新导入").foregroundStyle(.secondary)
+                if !restored { Button("恢复这些照片") { restore(r.trashed) } }
+            }
             if !r.failed.isEmpty {
                 Text("\(r.failed.count) 个文件未能导入:")
                 List(r.failed, id: \.self) { Text($0).font(.callout).textSelection(.enabled) }.frame(maxHeight: 180)
@@ -145,6 +150,18 @@ struct ImportSheet: View {
             }
             task = nil
             await store.reload()
+        }
+    }
+
+    private func restore(_ ids: [Int64]) {
+        Task {
+            do {
+                try await store.restoreImported(ids)
+                restored = true
+            } catch {
+                dismiss()
+                store.present(error)
+            }
         }
     }
 

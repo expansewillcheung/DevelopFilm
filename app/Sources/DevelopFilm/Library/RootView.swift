@@ -54,7 +54,6 @@ struct RootView: View {
 /// 网格页: 内容 + 系统工具栏
 struct LibraryView: View {
     @Bindable private var store = LibraryStore.shared
-    @State private var confirmDelete = false
     @State private var newAlbum = false
     @State private var albumName = ""
 
@@ -149,13 +148,13 @@ struct LibraryView: View {
                 Button("恢复", systemImage: "arrow.uturn.backward") { store.trash(restore: true) }
                     .disabled(store.selection.isEmpty)
                     .help("恢复所选照片")
-                Button("删除…", systemImage: "trash.slash") { confirmDelete = true }
+                Button("删除…", systemImage: "trash.slash") { store.askToDelete() }
                     .disabled(store.selection.isEmpty)
                     .help("从图库永久删除")
-                    .confirmationDialog("从图库删除 \(store.selection.count) 张照片?", isPresented: $confirmDelete) {
-                        Button("删除并将原文件移到系统废纸篓", role: .destructive) { store.deletePermanently(store.targets, moveFiles: true) }
-                        Button("仅从图库移除", role: .destructive) { store.deletePermanently(store.targets, moveFiles: false) }
-                    } message: { Text("评分、相簿与编辑记录会一并删除, 无法撤销。") }
+                    .confirmationDialog("从图库删除 \(store.pendingRemoval?.photos ?? 0) 张照片?", isPresented: Binding { store.pendingRemoval != nil } set: { if !$0 { store.pendingRemoval = nil } }, presenting: store.pendingRemoval) { r in
+                        Button("删除并将原文件移到系统废纸篓", role: .destructive) { store.deletePermanently(r, moveFiles: true) }
+                        Button("仅从图库移除", role: .destructive) { store.deletePermanently(r, moveFiles: false) }
+                    } message: { Text($0.explanation) }
             } else {
                 Button("收藏", systemImage: isFavorite ? "heart.fill" : "heart") { store.toggleFavorite() }
                     .disabled(store.selection.isEmpty)
@@ -183,6 +182,12 @@ struct LibraryView: View {
     private var isFavorite: Bool {
         let t = store.selection
         return !t.isEmpty && t.count < 500 && t.allSatisfy { store.cell($0)?.isFavorite == true }
+    }
+}
+
+extension Catalog.Removal {
+    var explanation: String {
+        (paired > 0 ? "包括 \(paired) 个成对的 JPEG/HEIF 文件, 共 \(ids.count) 个文件。" : "共 \(ids.count) 个文件。") + "评分、相簿与编辑记录会一并删除, 无法撤销。"
     }
 }
 

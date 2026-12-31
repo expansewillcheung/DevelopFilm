@@ -50,7 +50,9 @@ private struct AISettings: View {
                 Text("越严格, 建议淘汰的照片越多。只影响建议, 不会改动你的手动标记。").font(.callout).foregroundStyle(.secondary)
             }
             Section("分析") {
-                LabeledContent("状态", value: queue.pending == 0 ? "全部照片已分析" : queue.isPaused ? "已暂停, 剩余 \(queue.pending) 张" : "分析中, 剩余 \(queue.pending) 张")
+                let status = AnalysisStatus(store.counts, live: queue.isRunning ? queue.pending : nil, paused: queue.isPaused)
+                LabeledContent("状态", value: status.text)
+                ForEach(status.notes, id: \.self) { Text($0).font(.callout).foregroundStyle(.secondary) }
                 Toggle("暂停后台分析", isOn: $queue.isPaused)
                 Button("重新分析全部照片…") { confirm = true }
                     .confirmationDialog("重新分析全部照片?", isPresented: $confirm) {

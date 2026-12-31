@@ -265,6 +265,18 @@ final class ImportTests: FileTestCase {
         XCTAssertEqual(files(Self.copies), ["2024/03-05/good.JPG"])
     }
 
+    /// 打不开的子文件夹里可能有照片, 不能当作没有
+    func testUnreadableFolderIsReported() async throws {
+        try photo("card/A.JPG", shade: 0.1)
+        let locked = try photo("card/锁住/B.JPG", shade: 0.2).deletingLastPathComponent()
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+        let r = try await Importer.shared.importItems([card], mode: .reference) { _ in }
+        XCTAssertEqual(r.added, 1)
+        XCTAssertEqual(r.failed.count, 1)
+        XCTAssertTrue(r.failed.first?.hasPrefix("锁住") == true, "\(r.failed)")
+    }
+
     /// 目标文件夹写不进去: 说明是哪张, 不入库, 其余照常
     func testUnwritableDestinationIsReported() async throws {
         let day = Self.copies.appending(path: "2024/03-05")
@@ -319,6 +331,34 @@ final class ImportTests: FileTestCase {
         XCTAssertEqual(files(Self.copies), [])
         let path = try await assets().first?.url.resolvingSymlinksInPath()
         XCTAssertEqual(path, u.resolvingSymlinksInPath())
+    }
+
+    /// 重新导入仍在废纸篓里的一对: 单独报告, 不自动恢复, 按下恢复后两张都回来, 可撤销
+    @MainActor func testTrashedPhotosAreReportedAndRestorable() async throws {
+        try photo("card/A.NEF", shade: 0.1)
+        try photo("card/A.JPG", shade: 0.2)
+        try photo("card/B.JPG", shade: 0.3)
+        _ = try await copyIn([card])
+        let raw = try await need(assets().first { $0.isRaw }).id
+        try await Catalog.shared.mark([raw], trashed: true)
+        let r = try await copyIn([card])
+        XCTAssertEqual([r.added, r.skipped, r.trashed.count], [0, 3, 2])
+        var n = [try await ids().count, try await ids(.trash).count]
+        XCTAssertEqual(n, [1, 2], "不自动恢复")
+
+        // 只选 RAW 时, 恢复也要带上同名 JPEG
+        let one = try await copyIn([card.appending(path: "A.NEF")])
+        XCTAssertEqual(one.trashed, [raw])
+        let store = LibraryStore.shared
+        store.undoManager.removeAllActions()
+        try await store.restoreImported(one.trashed)
+        n = [try await ids().count, try await ids(.trash).count]
+        XCTAssertEqual(n, [3, 0])
+        store.undoManager.undo()
+        await eventually("撤销恢复") { ((try? await ids(.trash).count) ?? 0) == 2 }
+        store.undoManager.removeAllActions()
+        let again = try await copyIn([card.appending(path: "B.JPG")])
+        XCTAssertEqual(again.trashed, [])
     }
 
     func testImportingLibraryFolderItselfAddsNothing() async throws {

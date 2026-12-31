@@ -322,13 +322,37 @@ final class LibraryStore {
 
     private func setTrashed(_ ids: [Int64], _ value: Bool) {
         undoStep(value ? "移到废纸篓" : "恢复") { $0.setTrashed(ids, !value) }
-        change { try await Catalog.shared.mark(ids, trashed: value) }
+        change {
+            try await Catalog.shared.mark(ids, trashed: value)
+            if !value { AnalysisQueue.shared.start() } // 在废纸篓里时不分析, 恢复后补上
+        }
     }
 
-    func deletePermanently(_ ids: [Int64], moveFiles: Bool) {
-        selection.subtract(ids)
+    /// 恢复导入时发现仍在废纸篓里的照片。落库后才返回, 导入面板据此显示结果
+    func restoreImported(_ ids: [Int64]) async throws {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            change {
+                do {
+                    try await Catalog.shared.mark(ids, trashed: false)
+                    self.undoStep("恢复") { $0.setTrashed(ids, true) }
+                    AnalysisQueue.shared.start()
+                    done.resume()
+                } catch { done.resume(throwing: error) }
+            }
+        }
+    }
+
+    /// 等待确认的永久删除
+    var pendingRemoval: Catalog.Removal?
+    func askToDelete() {
+        let ids = targets
+        guard !ids.isEmpty else { return }
+        change { self.pendingRemoval = try await Catalog.shared.removal(of: ids) }
+    }
+    func deletePermanently(_ r: Catalog.Removal, moveFiles: Bool) {
+        selection.subtract(r.ids)
         undoManager.removeAllActions(withTarget: self) // 记录已删除, 之前的标记无从撤销
-        change { try await Catalog.shared.remove(ids, moveFilesToTrash: moveFiles) }
+        change { try await Catalog.shared.remove(r, moveFilesToTrash: moveFiles) }
     }
 
     /// 接受 AI 建议: 只作用于尚未人工标记的照片。
