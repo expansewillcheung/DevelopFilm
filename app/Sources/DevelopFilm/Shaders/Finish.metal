@@ -57,6 +57,7 @@ kernel void finish(texture2d<float, access::read> src [[texture(0)]],
     if (u.lutAmount > 0.0f) {
         // .cube 约定输入输出均为 Rec.709 / sRGB 编码
         float3 e = encodeSRGB(saturate(kP3to709 * c));
+        e = saturate((e - u.lutMin.xyz) * u.lutScale.xyz);
         float3 o = lut.sample(kLinear, (e * (u.lutSize - 1.0f) + 0.5f) / u.lutSize).rgb;
         c = saturate(mix(c, k709toP3 * decodeSRGB(o), u.lutAmount));
     }

@@ -1,9 +1,21 @@
 //! .cube 解析与曲线插值。
-/// 返回 (边长, RGBA f32, R 变化最快)。1D LUT 展开成 3D。
-pub fn parse_cube(text: &str) -> Result<(usize, Vec<f32>), String> {
+#[derive(Debug)]
+pub struct Cube {
+    /// 边长
+    pub size: usize,
+    /// RGBA, R 变化最快
+    pub values: Vec<f32>,
+    /// 首末格点对应的输入值, 默认 0 与 1
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+}
+
+/// 1D LUT 展开成 3D。
+pub fn parse_cube(text: &str) -> Result<Cube, String> {
     let (mut n3, mut n1, mut data) = (0usize, 0usize, Vec::<[f32; 3]>::new());
     let (mut lo, mut hi) = ([0f32; 3], [1f32; 3]);
-    for (no, line) in text.lines().enumerate() {
+    // 有些软件导出的 .cube 带 UTF-8 BOM
+    for (no, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.split('#').next().unwrap().trim();
         let mut w = line.split_whitespace();
         let Some(k) = w.next() else { continue };
@@ -19,15 +31,21 @@ pub fn parse_cube(text: &str) -> Result<(usize, Vec<f32>), String> {
             }
             "DOMAIN_MIN" => lo = nums()?,
             "DOMAIN_MAX" => hi = nums()?,
+            // DaVinci Resolve 的写法: 三个通道共用一对数
+            "LUT_3D_INPUT_RANGE" | "LUT_1D_INPUT_RANGE" => {
+                let v: Vec<f32> = w.filter_map(|s| s.parse().ok()).collect();
+                let [a, b] = v[..] else { return Err(format!("第 {} 行格式错误", no + 1)) };
+                (lo, hi) = ([a; 3], [b; 3]);
+            }
             _ if k.starts_with(|c: char| c.is_ascii_alphabetic()) => {}
             _ => data.push(nums()?),
         }
     }
-    if lo != [0.0; 3] || hi != [1.0; 3] {
-        return Err("暂不支持非 0–1 的 DOMAIN".into());
+    if (0..3).any(|c| !(hi[c] - lo[c] > 1e-6 && lo[c].is_finite() && hi[c].is_finite())) {
+        return Err("LUT 输入范围无效".into());
     }
     if (2..=129).contains(&n3) && data.len() == n3 * n3 * n3 {
-        return Ok((n3, data.iter().flat_map(|c| [c[0], c[1], c[2], 1.0]).collect()));
+        return Ok(Cube { size: n3, values: data.iter().flat_map(|c| [c[0], c[1], c[2], 1.0]).collect(), lo, hi });
     }
     if (2..=65536).contains(&n1) && data.len() == n1 {
         const N: usize = 33;
@@ -36,7 +54,7 @@ pub fn parse_cube(text: &str) -> Result<(usize, Vec<f32>), String> {
             let a = (f as usize).min(n1 - 2);
             data[a][c] + (data[a + 1][c] - data[a][c]) * (f - a as f32)
         };
-        return Ok((N, (0..N * N * N).flat_map(|i| [at(i % N, 0), at(i / N % N, 1), at(i / N / N, 2), 1.0]).collect()));
+        return Ok(Cube { size: N, values: (0..N * N * N).flat_map(|i| [at(i % N, 0), at(i / N % N, 1), at(i / N / N, 2), 1.0]).collect(), lo, hi });
     }
     Err("LUT 数据量与声明尺寸不符".into())
 }
@@ -88,13 +106,27 @@ pub fn curve(points: &[(f32, f32)], out: &mut [f32]) {
 mod tests {
     use super::*;
     #[test]
+    fn bom() {
+        assert!(parse_cube("\u{feff}LUT_1D_SIZE 2\n0 0 0\n1 1 1").is_ok());
+    }
+    #[test]
     fn cube() {
         let t = "TITLE \"x\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
-        let (n, d) = parse_cube(t).unwrap();
-        assert_eq!((n, d.len(), &d[4..8]), (2, 32, &[1.0, 0.0, 0.0, 1.0][..]));
+        let c = parse_cube(t).unwrap();
+        assert_eq!((c.size, c.values.len(), &c.values[4..8], c.lo, c.hi), (2, 32, &[1.0, 0.0, 0.0, 1.0][..], [0.0; 3], [1.0; 3]));
         assert!(parse_cube("LUT_3D_SIZE 2\n0 0 0").is_err());
         assert!(parse_cube("LUT_3D_SIZE 99999999\n0 0 0").is_err());
-        assert_eq!(parse_cube("LUT_1D_SIZE 2\n0 0 0\n1 1 1").unwrap().0, 33);
+        assert_eq!(parse_cube("LUT_1D_SIZE 2\n0 0 0\n1 1 1").unwrap().size, 33);
+    }
+    #[test]
+    fn cube_domain() {
+        let grid = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let c = parse_cube(&format!("LUT_3D_SIZE 2\nDOMAIN_MIN -0.1 0 0\nDOMAIN_MAX 1.5 2 1\n{grid}")).unwrap();
+        assert_eq!((c.lo, c.hi), ([-0.1, 0.0, 0.0], [1.5, 2.0, 1.0]));
+        let c = parse_cube("LUT_1D_SIZE 2\nLUT_1D_INPUT_RANGE 0.25 0.75\n0 0 0\n1 1 1").unwrap();
+        assert_eq!((c.lo, c.hi, c.size), ([0.25; 3], [0.75; 3], 33));
+        assert!(parse_cube(&format!("LUT_3D_SIZE 2\nDOMAIN_MIN 1 1 1\n{grid}")).is_err());
+        assert!(parse_cube(&format!("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0\n{grid}")).is_err());
     }
     #[test]
     fn curve_is_monotone() {

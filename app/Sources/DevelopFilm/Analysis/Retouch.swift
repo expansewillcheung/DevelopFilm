@@ -1,3 +1,4 @@
+import CDFCore
 import CoreImage
 import Foundation
 import Metal
@@ -5,7 +6,8 @@ import Vision
 
 /// 人像修饰与局部调整所需的几何与蒙版。
 extension RawDecoder {
-    private struct Saved: Codable { var width: Int; var height: Int; var faces: [FaceGeometry] }
+    /// landmarks: 五官点位的来源版本。旧缓存没有这一项, 解码失败即重新计算 (曾存下全部重合在一点的五官)
+    private struct Saved: Codable { var width: Int; var height: Int; var faces: [FaceGeometry]; var landmarks: Int; var more: Bool? }
     private static let retouchGate = Gate(1)
 
     func prepareRetouch(_ s: RenderSource, id: Int64) async {
@@ -13,28 +15,33 @@ extension RawDecoder {
         try? await Self.retouchGate.run {
             if s.masks != nil { return }
             guard let d = try await Catalog.shared.detail(id) else { return }
+            let limit = Int(DF_MAX_FACES)
             // 键含文件大小与修改时间, 原文件被替换后不会用到旧蒙版
             let m = (try? FileManager.default.attributesOfItem(atPath: d.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             let base = Catalog.cacheDirectory.appending(path: "retouch/\(id & 255)/\(id)-\(d.size)-\(Int(m))-\(s.isRaw ? 1 : 0)")
             let (meta, blob) = (base.appendingPathExtension("json"), base.appendingPathExtension("mask"))
-            if let j = try? Data(contentsOf: meta), let v = try? JSONDecoder().decode(Saved.self, from: j),
+            if let j = try? Data(contentsOf: meta), let v = try? JSONDecoder().decode(Saved.self, from: j), v.more != nil || v.faces.count < limit, // 旧缓存没记是否还有更多的脸
                let z = try? Data(contentsOf: blob), let px = try? (z as NSData).decompressed(using: .lzfse) as Data, px.count == v.width * v.height * 4,
                let t = Self.maskTexture(px, v.width, v.height) {
                 s.faces = v.faces
+                s.hasMoreFaces = v.more ?? false
                 s.masks = t
                 return
             }
             let image = try await ImageSupport.visionImage(s, longEdge: 1600)
             let handler = ImageRequestHandler(image)
-            let faces = await FaceAnalyzer.analyze(image, handler: handler, limit: 8).map(\.geometry)
+            let faces = await FaceAnalyzer.analyze(image, handler: handler, limit: limit).map(\.geometry)
+            var more = false
+            if faces.count == limit { more = await FaceAnalyzer.analyze(image, handler: handler).count > limit }
             let (w, h) = (image.width * 1024 / max(image.width, image.height), image.height * 1024 / max(image.width, image.height))
             let px = await Self.masks(image, handler, d.url, max(1, w), max(1, h))
             guard let t = Self.maskTexture(px, max(1, w), max(1, h)) else { return }
             s.faces = faces
+            s.hasMoreFaces = more
             s.masks = t
             try? FileManager.default.createDirectory(at: base.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let z = try? (px as NSData).compressed(using: .lzfse) as Data, (try? z.write(to: blob, options: .atomic)) != nil {
-                try? JSONEncoder().encode(Saved(width: max(1, w), height: max(1, h), faces: faces)).write(to: meta, options: .atomic)
+                try? JSONEncoder().encode(Saved(width: max(1, w), height: max(1, h), faces: faces, landmarks: 3, more: more)).write(to: meta, options: .atomic)
             }
         }
     }

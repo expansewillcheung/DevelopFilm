@@ -5,6 +5,7 @@ import Foundation
 import ImageIO
 import Metal
 import UniformTypeIdentifiers
+import os
 
 /// 限制并发的异步闸门。被取消的等待者会立即放行并由调用方检查取消。
 actor Gate {
@@ -34,12 +35,31 @@ enum ImageSupport {
     static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
 
+    /// GPU 纹理边长上限
+    static let maxEdge = 16384
+
+    /// 超过上限的图缩到能放进一张纹理; 其余原样返回
+    static func fit(_ im: CIImage) -> CIImage {
+        let long = max(im.extent.width, im.extent.height)
+        guard long > CGFloat(maxEdge) else { return im }
+        let k = CGFloat(maxEdge - 2) / long
+        // 先向外延伸边缘再缩小: 否则最外一圈会混进画面外的透明像素, 略微变暗或变亮
+        let small = im.clampedToExtent().applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: k, kCIInputAspectRatioKey: 1])
+        let e = im.extent.applying(CGAffineTransform(scaleX: k, y: k))
+        return small.cropped(to: CGRect(x: e.minX.rounded(.up), y: e.minY.rounded(.up), width: max(1, e.width.rounded(.down)), height: max(1, e.height.rounded(.down))))
+    }
+
     static func isRaw(_ url: URL) -> Bool {
         UTType(filenameExtension: url.pathExtension.lowercased())?.conforms(to: .rawImage) ?? false
     }
 
     /// ImageIO 解码 (已摆正)。embedded = true 时优先用内嵌预览, 速度快一个数量级。
     static func thumbnail(_ url: URL, pixel: Int, embedded: Bool = true) -> CGImage? {
+        if embedded, ["cr3", "cr2"].contains(url.pathExtension.lowercased()), let im = CanonRaw.thumbnail(url, pixel: pixel) { return im }
+        return systemThumbnail(url, pixel: pixel, embedded: embedded)
+    }
+
+    static func systemThumbnail(_ url: URL, pixel: Int, embedded: Bool = true) -> CGImage? {
         guard let s = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(s, CGImageSourceGetPrimaryImageIndex(s), [
             embedded ? kCGImageSourceCreateThumbnailFromImageIfAbsent : kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -77,13 +97,44 @@ enum ImageSupport {
         private var context: CIContext?
         private var users = 0
         private var generation = 0
+        private let queue: DispatchQueue
+        private let commands: MTLCommandQueue
+        init(_ name: String, _ commands: MTLCommandQueue) { queue = DispatchQueue(label: "DevelopFilm.decode." + name); self.commands = commands }
 
-        func acquire() -> CIContext {
+        /// 在自己的线程上编码, 不占 Swift 并发的线程: RAW 9 编码要一秒多, 途中还要等系统在并发线程上完成的工作;
+        /// 几个线程都堵在同一个上下文的锁上时, 那份工作排不上, 整个程序会永久卡死。
+        /// 同一上下文本来就只能逐个编码, 排队不会变慢; 还没轮到的可以随时取消。
+        /// 成功返回后, 调用方等 GPU 完成再 release()。
+        func encode(_ body: @escaping (CIContext, MTLCommandBuffer) -> Void) async throws -> MTLCommandBuffer {
+            let state = OSAllocatedUnfairLock<CheckedContinuation<MTLCommandBuffer, Error>?>(uncheckedState: nil)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { c in
+                    state.withLockUnchecked { $0 = c }
+                    // 取消可能发生在登记之前
+                    if Task.isCancelled { state.withLockUnchecked { let c = $0; $0 = nil; return c }?.resume(throwing: CancellationError()); return }
+                    queue.async { [self] in
+                        guard let c = state.withLockUnchecked({ let c = $0; $0 = nil; return c }) else { return }
+                        let context = acquire()
+                        let r = Result {
+                            guard let cb = commands.makeCommandBuffer() else { throw CatalogError(message: "Metal 命令缓冲不可用") }
+                            autoreleasepool { body(context, cb) }
+                            return cb
+                        }
+                        if case .failure = r { release() }
+                        c.resume(with: r)
+                    }
+                }
+            } onCancel: {
+                state.withLockUnchecked { let c = $0; $0 = nil; return c }?.resume(throwing: CancellationError())
+            }
+        }
+
+        private func acquire() -> CIContext {
             lock.withLock {
                 users += 1
                 generation += 1
                 if let context { return context }
-                let c = CIContext(mtlCommandQueue: Renderer.shared.queue, options: [
+                let c = CIContext(mtlCommandQueue: commands, options: [
                     .workingColorSpace: extendedLinear2020, .workingFormat: CIFormat.RGBAh.rawValue, .cacheIntermediates: false, .name: "decode",
                 ])
                 context = c
@@ -98,24 +149,28 @@ enum ImageSupport {
         }
         func drop() { lock.withLock { if users == 0 { context = nil } } }
     }
-    private static let decoding = DecodeContext()
-    static func dropDecodeContext() { decoding.drop() }
+    /// RAW 用单独的命令队列: 同一队列按提交顺序执行, 解码要等神经网络, 会把画面渲染一起堵住半秒以上
+    private static let rawDecoding = DecodeContext("raw", Renderer.shared.device.makeCommandQueue() ?? Renderer.shared.queue)
+    /// 内嵌预览与普通图片另用一个上下文, 不必排在 RAW 后面等
+    private static let imageDecoding = DecodeContext("image", Renderer.shared.queue)
+    static func dropDecodeContext() { rawDecoding.drop(); imageDecoding.drop() }
 
     /// 渲染成线性 Rec.2020 的私有纹理, 首行 = 图像顶部。
-    static func texture(from image: CIImage, format: MTLPixelFormat = .rgba16Float, colorSpace: CGColorSpace? = nil) async throws -> MTLTexture {
+    static func texture(from image: CIImage, raw: Bool = false) async throws -> MTLTexture {
         let r = Renderer.shared
         let e = image.extent.integral
-        guard e.width >= 1, e.height >= 1, e.width <= 16384, e.height <= 16384 else { throw CatalogError(message: "图像尺寸无效或超过 16384 像素") }
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: Int(e.width), height: Int(e.height), mipmapped: false)
+        guard e.width >= 1, e.height >= 1, Int(max(e.width, e.height)) <= maxEdge else { throw CatalogError(message: "图像尺寸无效或超过 \(maxEdge) 像素") }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: Int(e.width), height: Int(e.height), mipmapped: false)
         d.storageMode = .private
         d.usage = [.shaderRead, .shaderWrite, .renderTarget]
         guard let t = r.device.makeTexture(descriptor: d) else { throw CatalogError(message: "显存不足") }
-        var im = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
-        if !topDown { im = im.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: e.height)) }
-        guard let cb = r.queue.makeCommandBuffer() else { throw CatalogError(message: "Metal 命令缓冲不可用") }
-        let context = decoding.acquire()
+        let decoding = raw ? rawDecoding : imageDecoding
+        let cb = try await decoding.encode { context, cb in
+            var im = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            if !topDown { im = im.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: e.height)) }
+            context.render(im, to: t, commandBuffer: cb, bounds: CGRect(origin: .zero, size: e.size), colorSpace: extendedLinear2020)
+        }
         defer { decoding.release() }
-        context.render(im, to: t, commandBuffer: cb, bounds: CGRect(origin: .zero, size: e.size), colorSpace: colorSpace ?? extendedLinear2020)
         try await finish(cb)
         return t
     }
@@ -171,7 +226,8 @@ enum ImageSupport {
             let r = a.pixels[i * 4], g = a.pixels[i * 4 + 1], b = a.pixels[i * 4 + 2]
             for c in 0..<3 {
                 var v = max(0, m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b)
-                if raw { v = v * 1.3 / (v + 0.3) } // 简单压高光, 避免亮部人脸溢出
+                // 识别用图压一点黑位: 灰雾会让暗处的小脸漏检; 成片不受影响
+                if raw { v = max(0, v - 0.0037); v = v * 1.3 / (v + 0.3) } // 简单压高光, 避免亮部人脸溢出
                 bytes[i * 4 + c] = gamma[Int(min(1, v.isFinite ? v : 0) * 4096)]
             }
         }

@@ -12,6 +12,11 @@ final class RenderSource: @unchecked Sendable {
     let fullSize: CGSize
     /// false: 显示参照 (JPEG/HEIF), 渲染器自行做逆色调映射
     let isRaw: Bool
+    /// 画面里的脸多于 faces 收下的 (DF_MAX_FACES)
+    var hasMoreFaces: Bool {
+        get { lock.withLock { _hasMoreFaces } }
+        set { lock.withLock { _hasMoreFaces = newValue } }
+    }
     /// 可后补, 改动后重新渲染即可
     var faces: [FaceGeometry] {
         get { lock.withLock { _faces } }
@@ -22,10 +27,17 @@ final class RenderSource: @unchecked Sendable {
         get { lock.withLock { _masks } }
         set { lock.withLock { _masks = newValue } }
     }
+    /// 打光用的立体信息, 格式见 ReliefBuilder。没有时按平面处理
+    var relief: MTLTexture? {
+        get { lock.withLock { _relief } }
+        set { lock.withLock { _relief = newValue } }
+    }
 
     private let lock = NSLock()
     private var _faces: [FaceGeometry]
+    private var _hasMoreFaces = false
     private var _masks: MTLTexture?
+    private var _relief: MTLTexture?
 
     init(texture: MTLTexture, fullSize: CGSize, isRaw: Bool, faces: [FaceGeometry] = [], masks: MTLTexture? = nil) {
         self.texture = texture
@@ -73,14 +85,23 @@ struct Stage {
 
 /// 一张照片在某一用途下的中间结果。只在渲染队列上访问。
 final class StageCache {
+    /// 不用对象地址作标识: 释放后地址可能被新对象重用
+    let id: Int
+    private nonisolated(unsafe) static var count = 0
     weak var source: RenderSource?
     var stages: [String: Stage] = [:]
     let textures = TextureSet()
     /// 已写入液化位移场的印章, 以及当前有效的是 field0 还是 field1
     var stamps: [DFStampUniforms] = []
     var fieldIndex = 0
+    /// 各灯的投影, 每通道一盏
+    var shadows: MTLTexture?
 
-    init(_ source: RenderSource) { self.source = source }
+    init(_ source: RenderSource) {
+        self.source = source
+        Self.count += 1
+        id = Self.count
+    }
 
     /// 键变化时返回 true 并递增版本; 下游把上游版本并入自己的键。
     func needsUpdate(_ name: String, _ key: AnyHashable) -> Bool {
@@ -111,11 +132,24 @@ final class TextureSet {
 
 extension MTLDevice {
     func workTexture(_ w: Int, _ h: Int, _ format: MTLPixelFormat, storage: MTLStorageMode = .private) throws -> MTLTexture {
-        guard max(w, h) <= 16384 else { throw RendererError.tooLarge(max(w, h)) }
+        guard max(w, h) <= ImageSupport.maxEdge else { throw RendererError.tooLarge(max(w, h)) }
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: max(w, 1), height: max(h, 1), mipmapped: false)
         d.usage = [.shaderRead, .shaderWrite]
         d.storageMode = storage
         guard let t = makeTexture(descriptor: d) else { throw RendererError.resource("\(w)×\(h) 纹理") }
+        return t
+    }
+}
+
+extension MTLDevice {
+    /// 打光投影: 两层四通道, 共 DF_MAX_LIGHTS 盏灯
+    func shadowTexture(_ w: Int, _ h: Int) throws -> MTLTexture {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        d.textureType = .type2DArray
+        d.arrayLength = (Int(DF_MAX_LIGHTS) + 3) / 4
+        d.usage = [.shaderRead, .shaderWrite]
+        d.storageMode = .private
+        guard let t = makeTexture(descriptor: d) else { throw RendererError.resource("投影纹理") }
         return t
     }
 }

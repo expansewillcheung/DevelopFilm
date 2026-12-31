@@ -17,6 +17,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: Metal 工具链
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Rust 测试
+        run: cd core && cargo test --release --locked
       - name: 构建
         run: scripts/build.sh
       - name: 自检 (GPU 对照 CPU 参考实现)
@@ -39,7 +41,8 @@ jobs:
           from PIL import Image, ImageFilter, ImageEnhance
           a = Image.open("obama.jpg").convert("RGB")
           def save(im, name, t):
-              e = Image.Exif(); e[0x0132] = t; e.get_ifd(0x8769)[0x9003] = t
+              e = Image.Exif(); e[0x010F] = "TestCam"; e[0x0110] = "TestCam One" # 没有机型的照片不按连拍归组
+              e[0x0132] = t; e.get_ifd(0x8769)[0x9003] = t
               im.save(name, quality=93, exif=e)
           # 同一瞬间的连拍: 清晰、糊、略微移动
           save(a, "burst-1.jpg", "2026:05:01 10:00:00")

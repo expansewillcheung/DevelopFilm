@@ -202,17 +202,18 @@ fn diagnose(st: &Stats, t: &Tone) -> Diagnosis {
 }
 
 fn films(st: &Stats, c: &Context) -> Vec<Pick> {
-    let tag = |w: &[&str]| c.tags.iter().any(|t| w.iter().any(|w| t.contains(w))) as u8 as f32;
+    // 整个标签相等才算: 按包含匹配时 husky 会当成天空, watermelon 当成水面
+    let tag = |w: &[&str]| c.tags.iter().any(|t| w.contains(&t.as_str())) as u8 as f32;
     let faces = !c.faces.is_empty() as u8 as f32;
     let range = pct(&st.sorted, 0.99) - pct(&st.sorted, 0.01);
     let wide = ((range - 6.0) / 4.0).clamp(0.0, 1.0);
     let flat = 1.0 - wide;
-    let night = ((c.iso - 1200.0) / 3000.0).clamp(0.0, 1.0).max(tag(&["night", "neon", "concert", "stage", "candle"]));
+    let night = ((c.iso - 1200.0) / 3000.0).clamp(0.0, 1.0).max(tag(&["night_sky", "nightclub", "concert", "candle", "candlestick"]));
     let day = 1.0 - night;
     let tungsten = (-st.cast.0 * 1.2).clamp(0.0, 1.0);
-    let nature = (st.green * 2.0 + st.blue * 1.5).min(1.0).max(tag(&["mountain", "beach", "ocean", "forest", "flower", "sky", "landscape", "water"]));
-    let warm = (st.warm * 1.5).min(1.0).max(tag(&["sunset", "sunrise", "food", "autumn"]));
-    let street = tag(&["street", "vehicle", "building", "urban", "structure", "road"]);
+    let nature = (st.green * 2.0 + st.blue * 1.5).min(1.0).max(tag(&["mountain", "beach", "ocean", "forest", "flower", "sunflower", "sky", "blue_sky", "night_sky", "water", "water_body", "waterfall", "waterways", "underwater"]));
+    let warm = (st.warm * 1.5).min(1.0).max(tag(&["sunset_sunrise", "food", "seafood"]));
+    let street = tag(&["street", "street_sign", "streetcar", "vehicle", "engine_vehicle", "building", "structure", "road", "road_other", "dirt_road"]);
     let low_ev = |v: f32| if faces > 0.0 { v } else { 0.0 };
     let q: Vec<(&str, Option<&str>, f32, f32, &str)> = vec![
         ("kodak_portra_400", Some("kodak_portra_endura"), low_ev(1.0), 0.45 + 0.45 * faces + 0.15 * wide - 0.1 * nature, "肤色柔和, 宽容度大"),
@@ -249,7 +250,8 @@ fn beauty(im: &Image, faces: &[[f32; 4]]) -> Option<Beauty> {
         return Some(Beauty { smooth: 15.0, even: 15.0, eye_bright: 10.0, ..Default::default() });
     }
     // 中频起伏 = 局部均值相对邻域的对数偏差, 与中性灰磨皮处理的频段一致
-    let r = (w / 12).max(1);
+    // 脸被画面边缘切掉时取样区可能很扁, 步长不能超过高度的一半
+    let r = (w / 12).min((h - 1) / 2).max(1);
     let at = |x: usize, y: usize| (lum(&im.px[((y0 + y) * im.w + x0 + x) * 4..]).max(1e-4)).log2();
     let block = |cx: usize, cy: usize, r: usize| {
         let (mut s, mut n) = (0.0, 0.0);
@@ -389,6 +391,14 @@ mod tests {
         assert!(d.profiles().len() == 28);
     }
     #[test]
+    fn husky_is_not_sky() {
+        let px = ramp([1.0; 3]);
+        let score = |t: &str| run(&px, &Context { tags: vec![t.into()], ..Default::default() }).films.iter().map(|f| f.film.clone()).collect::<Vec<_>>();
+        assert_eq!(score("husky"), score("dog"));
+        assert_eq!(score("watermelon"), score("dog"));
+        assert_ne!(score("sky"), score("dog"));
+    }
+    #[test]
     fn dark_clothes_stay_dark() {
         // 上半是正常场景, 下半是近黑的西装
         let r = run(&img(|x, y| if y < 40 { [0.05 + x as f32 / 128.0; 3] } else { [0.002, 0.003, 0.005] }), &Context::default());
@@ -400,6 +410,14 @@ mod tests {
         let flat = run(&img(|_, _| [0.3, 0.2, 0.15]), &c).beauty.unwrap();
         let rough = run(&img(|x, y| { let k = if (x / 4 + y / 4) % 2 == 0 { 1.15 } else { 0.87 }; [0.3 * k, 0.2 * k, 0.15 * k] }), &c).beauty.unwrap();
         assert!(rough.smooth > flat.smooth + 10.0, "{flat:?} {rough:?}");
+    }
+    #[test]
+    fn face_cut_by_edge_terminates() {
+        // 脸框下缘出画, 取样区又宽又矮: 过去这里会下溢, 发布版等同死循环
+        let (w, h) = (512, 340);
+        let px = vec![0.3f32; w * h * 4];
+        let c = Context { faces: vec![[0.2, 0.92, 0.6, 0.18]], ..Default::default() };
+        assert!(analyze(&Image { px: &px, w, h }, &c).unwrap().beauty.is_some());
     }
     #[test]
     fn degenerate_input() {

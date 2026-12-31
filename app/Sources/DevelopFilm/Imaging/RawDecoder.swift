@@ -14,7 +14,7 @@ final class RawDecoder: @unchecked Sendable {
     struct Info: Sendable { var decoder: String; var kelvin: Float?; var tint: Float? }
     enum ResourceStatus: Sendable, Equatable { case ready, downloading, unavailable(String), unknown }
 
-    private struct Key: Hashable { let id: Int64; let path: String; let pixel: Int; let noise: Float; let color: Float }
+    private struct Key: Hashable { let id: Int64; let path: String; let pixel: Int; let denoise: Edit.Denoise; var noise: Float { denoise.noise }; var color: Float { denoise.color } }
     private struct Entry { let source: RenderSource; let decoder: CIRAWDecoderVersion?; let bytes: Int; var used: UInt64 }
 
     private let lock = NSLock()
@@ -45,9 +45,10 @@ final class RawDecoder: @unchecked Sendable {
                     if let hit = self.lookup(key) {
                         out.yield(hit)
                     } else {
+                        self.dropPrefetches(except: id)
                         async let decode = self.source(id: id, path: path, edit: edit, maxPixel: maxPixel)
                         // 编辑过的照片也先给预览: 渲染器会把相机 JPEG 逆映射回场景光再套用编辑
-                        if let p = try? await self.preview(URL(fileURLWithPath: path), pixel: min(Int(maxPixel ?? 2560), 2560)), !Task.isCancelled { out.yield(p) }
+                        if let p = try? await self.preview(URL(fileURLWithPath: path), pixel: min(Int(maxPixel ?? 2560), 2560), jpeg: key.pixel > 2560 && ["jpg", "jpeg"].contains((path as NSString).pathExtension.lowercased())), !Task.isCancelled { out.yield(p) }
                         out.yield(try await decode)
                     }
                     out.finish()
@@ -57,16 +58,24 @@ final class RawDecoder: @unchecked Sendable {
         }
     }
 
-    func source(id: Int64, path: String, edit: Edit, maxPixel: CGFloat?) async throws -> RenderSource {
-        let s = try await load(key(id, path, edit, maxPixel), gate: interactive)
+    /// yielding: 排到预取的队里, 不占用户点开照片时要用的名额
+    func source(id: Int64, path: String, edit: Edit, maxPixel: CGFloat?, yielding: Bool = false) async throws -> RenderSource {
+        let s = try await load(key(id, path, edit, maxPixel), gate: yielding ? background : interactive)
         if edit.needsPeople { await prepareRetouch(s, id: id) }
+        if edit.lighting.needsRelief { await prepareRelief(s, id: id) }
         return s
     }
 
     func prefetch(_ items: [(id: Int64, path: String)], maxPixel: CGFloat) {
         let wanted = Set(items.map(\.id))
+        // 取消会当场执行 load 里的取消回调, 它也要拿这把锁; 必须放开锁再取消, 否则主线程死锁
+        let stale = lock.withLock { () -> [Task<Void, Never>] in
+            let old = prefetching.filter { !wanted.contains($0.key) }
+            old.keys.forEach { prefetching[$0] = nil }
+            return Array(old.values)
+        }
+        stale.forEach { $0.cancel() }
         lock.withLock {
-            for (id, t) in prefetching where !wanted.contains(id) { t.cancel(); prefetching[id] = nil }
             for i in items where prefetching[i.id] == nil {
                 prefetching[i.id] = Task(priority: .utility) { [self] in
                     let edit = (try? await Catalog.shared.edit(for: i.id)) ?? .neutral
@@ -75,6 +84,16 @@ final class RawDecoder: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// 解码只能逐张进行: 翻到没预取过的照片时, 其余还在排队的预取要让路, 否则可能多等一整张的时间
+    private func dropPrefetches(except id: Int64) {
+        let stale = lock.withLock { () -> [Task<Void, Never>] in
+            let old = prefetching.filter { $0.key != id }
+            old.keys.forEach { prefetching[$0] = nil }
+            return Array(old.values)
+        }
+        stale.forEach { $0.cancel() }
     }
 
     func info(path: String) async -> (decoder: String, kelvin: Float?, tint: Float?) {
@@ -86,11 +105,12 @@ final class RawDecoder: @unchecked Sendable {
     }
 
     func trimCaches() {
-        lock.withLock {
+        let running = lock.withLock { () -> [Task<Void, Never>] in
             cache.removeAll()
-            prefetching.values.forEach { $0.cancel() }
-            prefetching.removeAll()
+            defer { prefetching.removeAll() }
+            return Array(prefetching.values)
         }
+        running.forEach { $0.cancel() }
         Renderer.shared.ciContext.clearCaches()
         ImageSupport.dropDecodeContext()
     }
@@ -99,7 +119,7 @@ final class RawDecoder: @unchecked Sendable {
 
     private func key(_ id: Int64, _ path: String, _ e: Edit, _ maxPixel: CGFloat?) -> Key {
         // 尺寸按 512 分档, 窗口微调不会触发重新解码
-        Key(id: id, path: path, pixel: maxPixel.map { Int(($0 / 512).rounded(.up)) * 512 } ?? 0, noise: e.noise, color: e.colorNoise)
+        Key(id: id, path: path, pixel: maxPixel.map { Int(($0 / 512).rounded(.up)) * 512 } ?? 0, denoise: e.denoise)
     }
 
     private func lookup(_ k: Key) -> RenderSource? {
@@ -107,7 +127,7 @@ final class RawDecoder: @unchecked Sendable {
             clock += 1
             // 已有更大的解码可以直接复用, 但不拿全尺寸图来画小预览
             let hit = cache.first { c, _ in
-                c.id == k.id && c.path == k.path && c.noise == k.noise && c.color == k.color && (c.pixel == k.pixel || (k.pixel > 0 && c.pixel > k.pixel && c.pixel <= k.pixel * 2))
+                c.id == k.id && c.path == k.path && c.denoise == k.denoise && (c.pixel == k.pixel || (k.pixel > 0 && c.pixel > k.pixel && c.pixel <= k.pixel * 2))
             }
             guard let hit else { return nil }
             cache[hit.key]?.used = clock
@@ -141,13 +161,13 @@ final class RawDecoder: @unchecked Sendable {
         }
         // 没人再等时取消, 快速翻页不会积压过时的解码
         return try await withTaskCancellationHandler { try await job.task.value } onCancel: {
-            lock.withLock {
+            let last = lock.withLock { () -> Bool in
                 job.waiters -= 1
-                if job.waiters == 0 {
-                    job.task.cancel()
-                    if inflight[k] === job { inflight[k] = nil }
-                }
+                guard job.waiters == 0 else { return false }
+                if inflight[k] === job { inflight[k] = nil }
+                return true
             }
+            if last { job.task.cancel() }
         }
     }
 
@@ -159,30 +179,38 @@ final class RawDecoder: @unchecked Sendable {
         var last: Error = CatalogError(message: "RAW 解码失败: \(url.lastPathComponent)")
         let versions = Self.preferred(probe.supportedDecoderVersions)
         // 依次尝试: RAW 9 资源缺失或显存不足时, 渲染阶段才会失败, 因此回退必须包住实际渲染
-        for v in versions.isEmpty ? [probe.decoderVersion] : versions {
-            if Self.isRAW9(v), await !ensureResources(probe, version: v) { continue }
+        // 神经引擎偶尔一时载入失败 (例如另一个程序正在编译同一模型); 先重试一次, 免得同一批照片混用两代解码器
+        var pending = versions.isEmpty ? [probe.decoderVersion] : versions, retried = false
+        var spare: CIRAWFilter? = probe // 建一个滤镜要解析整个文件头 (约 40 毫秒), 第一次尝试直接用它
+        while !pending.isEmpty {
+            let v = pending.removeFirst()
+            if Self.isRAW9(v), await !ensureResources(probe, version: v) { spare = nil; continue }
             do {
                 let start = ContinuousClock.now
-                guard let f = CIRAWFilter(imageURL: url) else { throw last }
+                guard let f = spare ?? CIRAWFilter(imageURL: url) else { throw last }
+                spare = nil
+                try Task.checkCancellation()
                 f.decoderVersion = v
                 let native = f.nativeSize
-                let scale = k.pixel > 0 ? min(1, CGFloat(k.pixel) / max(native.width, native.height, 1)) : 1
+                let scale = min(1, CGFloat(k.pixel > 0 ? k.pixel : ImageSupport.maxEdge - 2) / max(native.width, native.height, 1))
                 f.scaleFactor = Float(scale)
                 f.isDraftModeEnabled = false
                 // 场景线性: 不要苹果的影调曲线与色域映射, 那是后面胶片/显示映射的工作
                 f.boostAmount = 0
                 f.boostShadowAmount = 0
+                // 默认值会在扣除黑电平后再减约 0.004, 约 -5.5 EV 以下全部变成负数并被截成死黑
+                f.shadowBias = 0
                 f.isGamutMappingEnabled = false
                 f.extendedDynamicRangeAmount = 1 // 否则高于 1.0 的高光会被截掉
                 if f.isLocalToneMapSupported { f.localToneMapAmount = 0 }
                 if f.isLensCorrectionSupported { f.isLensCorrectionEnabled = true }
                 if f.isHighlightRecoverySupported { f.isHighlightRecoveryEnabled = true }
-                if k.noise > 0, f.isLuminanceNoiseReductionSupported { f.luminanceNoiseReductionAmount = k.noise / 100 }
-                if k.color > 0, f.isColorNoiseReductionSupported { f.colorNoiseReductionAmount = k.color / 100 }
+                if k.noise > 0, f.isLuminanceNoiseReductionSupported { f.luminanceNoiseReductionAmount = Self.strength(k.noise, k.denoise.noiseScale, from: f.luminanceNoiseReductionAmount) }
+                if k.color > 0, f.isColorNoiseReductionSupported { f.colorNoiseReductionAmount = Self.strength(k.color, k.denoise.colorScale, from: f.colorNoiseReductionAmount) }
                 guard var image = f.outputImage, !image.extent.isInfinite, !image.extent.isEmpty else { throw last }
                 if k.noise > 0, !f.isLuminanceNoiseReductionSupported { image = Self.denoise(image, k.noise) }
                 if k.color > 0, !f.isColorNoiseReductionSupported { image = Self.denoiseColor(image, k.color) }
-                let t = try await ImageSupport.texture(from: image)
+                let t = try await ImageSupport.texture(from: image, raw: true)
                 if Self.isRAW9(v), try await Self.isFlat(t) { throw CatalogError(message: "解码模型不可用, 返回了纯色画面") }
                 let e = image.extent
                 let portrait = (e.width > e.height) != (native.width > native.height)
@@ -193,6 +221,13 @@ final class RawDecoder: @unchecked Sendable {
             } catch {
                 try Task.checkCancellation()
                 last = error
+                if Self.isRAW9(v), !retried {
+                    retried = true
+                    pending.insert(v, at: 0)
+                    Self.log.error("\(Self.label(v)) 失败, 重试: \(error.localizedDescription)")
+                    try await Task.sleep(for: .milliseconds(200))
+                    continue
+                }
                 Self.log.error("\(Self.label(v)) 失败, 回退: \(error.localizedDescription)")
             }
         }
@@ -206,14 +241,18 @@ final class RawDecoder: @unchecked Sendable {
             image = ImageSupport.thumbnail(url, pixel: k.pixel, embedded: false).map { CIImage(cgImage: $0) }
         }
         guard var im = image ?? CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else { throw CatalogError(message: "无法解码图片: \(url.lastPathComponent)") }
+        im = ImageSupport.fit(im)
         if k.noise > 0 { im = Self.denoise(im, k.noise) }
         if k.color > 0 { im = Self.denoiseColor(im, k.color) }
         return RenderSource(texture: try await ImageSupport.texture(from: im), fullSize: size, isRaw: false, faces: [], masks: nil)
     }
 
-    private func preview(_ url: URL, pixel: Int) async throws -> RenderSource? {
-        guard ImageSupport.isRaw(url), let src = CGImageSourceCreateWithURL(url as CFURL, nil), let size = Self.orientedSize(src),
-              let cg = ImageSupport.thumbnail(url, pixel: pixel), max(cg.width, cg.height) >= 800 else { return nil }
+    private func preview(_ url: URL, pixel: Int, jpeg: Bool) async throws -> RenderSource? {
+        let raw = ImageSupport.isRaw(url)
+        // 大 JPEG 按一半尺寸解码快数倍, 先看到画面再换清晰的; 其他格式没有这条捷径
+        guard raw || jpeg, let src = CGImageSourceCreateWithURL(url as CFURL, nil), let size = Self.orientedSize(src),
+              raw || max(size.width, size.height) >= CGFloat(pixel) * 2,
+              let cg = ImageSupport.thumbnail(url, pixel: pixel, embedded: raw), max(cg.width, cg.height) >= 800 else { return nil }
         return RenderSource(texture: try await ImageSupport.texture(from: CIImage(cgImage: cg)), fullSize: size, isRaw: false, faces: [], masks: nil)
     }
 
@@ -224,8 +263,13 @@ final class RawDecoder: @unchecked Sendable {
         return o >= 5 ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
     }
 
+    /// 滑块为 0 时用的是解码器按感光度给出的默认强度 (ISO 6400 约 0.15), 所以要从它往上加
+    static func strength(_ amount: Float, _ scale: Int, from standard: Float) -> Float {
+        scale < 2 ? amount / 100 : standard + (1 - standard) * amount / 100
+    }
+
     private static func denoise(_ im: CIImage, _ amount: Float) -> CIImage {
-        im.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": amount / 100 * 0.06, "inputSharpness": 0.3]).cropped(to: im.extent)
+        im.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": amount / 100 * 0.06, "inputSharpness": 0]).cropped(to: im.extent)
     }
 
     /// 只模糊色度, 亮度细节原样保留: 结果 = 模糊图 - 模糊图亮度 + 原图亮度。
@@ -350,5 +394,5 @@ final class RawDecoder: @unchecked Sendable {
 
 extension Edit {
     /// 需要人脸几何或分割蒙版才能正确渲染
-    var needsPeople: Bool { !beauty.isNeutral || masks.contains { $0.kind != .linear && $0.kind != .radial } }
+    var needsPeople: Bool { !beauty.isNeutral || lighting.needsRelief || masks.contains { $0.kind != .linear && $0.kind != .radial } }
 }

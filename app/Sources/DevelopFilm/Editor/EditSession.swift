@@ -1,4 +1,5 @@
 import AppKit
+import CDFCore
 import Metal
 import Observation
 import SwiftUI
@@ -10,13 +11,14 @@ final class EditSession {
     private(set) static weak var current: EditSession?
 
     enum Tab: String, CaseIterable, Identifiable {
-        case adjust, film, portrait, crop
+        case adjust, film, portrait, light, crop
         var id: Self { self }
         var title: String {
             switch self {
             case .adjust: "调整"
             case .film: "胶片"
             case .portrait: "人像"
+            case .light: "打光"
             case .crop: "裁剪"
             }
         }
@@ -29,6 +31,8 @@ final class EditSession {
     private(set) var isLoaded = false
     private(set) var isDecoding = false
     private(set) var busy: String?
+    /// 原文件打不开的原因, 由画布说明
+    private(set) var loadError: String?
     private(set) var placeholder: CGImage?
 
     // 画面
@@ -59,7 +63,13 @@ final class EditSession {
 
     // 视图状态
     var tab = Tab.adjust { didSet { if tab != oldValue { tabChanged() } } }
-    var isEditing = false { didSet { if isEditing != oldValue { tabChanged() } } }
+    var isEditing = false {
+        didSet {
+            guard isEditing != oldValue else { return }
+            if isEditing { editingBase = isLoaded ? edit : nil } else { handOffUndo() }
+            tabChanged()
+        }
+    }
     private(set) var isComparing = false
     private(set) var zoom: CGFloat = 1
     private(set) var center = CGPoint(x: 0.5, y: 0.5)
@@ -74,19 +84,27 @@ final class EditSession {
     var healRadius: Float = 0.012
     var pointer: CGPoint?
     var selectedMask: UUID?
+    var selectedLight: UUID?
     var selectedSpot: Int?
     var cropAspect: CGFloat? // 输出画面宽高比, nil = 自由
 
     // 分析
-    private(set) var report: AutoAdjust.Report?
+    private(set) var report: AutoAdjust.Report? { didSet { if isEditing, tab == .film { refreshFilmPreviews() } } }
     private(set) var decoderName = ""
     private(set) var asShotKelvin: Float?
     private(set) var filmPreviews: [String: CGImage] = [:]
+    private(set) var pickPreviews: [String: CGImage] = [:]
     private(set) var hasPeople = false
+    private(set) var hasMoreFaces = false
+    private(set) var hasSubject = false
 
     @ObservationIgnored var redraw: () -> Void = {}
-    @ObservationIgnored private var undoStack: [Edit] = []
-    @ObservationIgnored private var redoStack: [Edit] = []
+    /// 一步撤销: 本张之前的编辑, 或一次「同步到所选」改动的其他照片
+    private struct Step { var edit: Edit; var synced: [(id: Int64, before: Edit, after: Edit)] = [] }
+    @ObservationIgnored private var undoStack: [Step] = []
+    @ObservationIgnored private var redoStack: [Step] = []
+    /// 进入编辑时的状态; 离开后整段编辑交给图库的撤销, ⌘Z 才不会跳过它
+    @ObservationIgnored private var editingBase: Edit?
     @ObservationIgnored private var lastChange: (key: String, time: TimeInterval) = ("", 0)
     @ObservationIgnored private var savedEdit = Edit.neutral
     @ObservationIgnored private var saveTask: Task<Void, Never>?
@@ -96,6 +114,8 @@ final class EditSession {
     @ObservationIgnored private var retouchTask: Task<Void, Never>?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var previewKey: Int?
+    @ObservationIgnored private var pickTask: Task<Void, Never>?
+    @ObservationIgnored private var pickKey: Int?
     @ObservationIgnored private var renderDirty = false
     @ObservationIgnored private var inFlight = 0
     @ObservationIgnored private var submitted = 0
@@ -119,9 +139,10 @@ final class EditSession {
     }
 
     func close() {
+        handOffUndo()
         flush()
         closed = true
-        for t in [loadTask, fullTask, decodeTask, retouchTask, previewTask] { t?.cancel() }
+        for t in [loadTask, fullTask, decodeTask, retouchTask, previewTask, pickTask] { t?.cancel() }
         loadTask = nil
         if Self.current === self { Self.current = nil }
     }
@@ -144,10 +165,16 @@ final class EditSession {
             edit = e
             savedEdit = e
             isLoaded = true
+            if isEditing { editingBase = e }
             isDecoding = true
             defer { isDecoding = false }
             if placeholder == nil {
-                placeholder = await ThumbnailService.shared.image(id: assetID, version: d.version, isEdited: !e.isNeutral, pixel: 512)
+                // 与解码同时进行; 编辑过的 RAW 只取现成的, 现做要先解一遍 RAW, 比内嵌预览慢得多
+                let ready = !e.isNeutral && ImageSupport.isRaw(d.url)
+                Task { [weak self, id = assetID] in
+                    let p = await ThumbnailService.shared.image(id: id, version: d.version, isEdited: !e.isNeutral, pixel: 512, onlyReady: ready)
+                    if let self, !self.closed, !self.hasFrame { self.placeholder = p }
+                }
             }
             for try await s in RawDecoder.shared.sources(id: assetID, path: d.path, edit: e, maxPixel: proxyPixels) {
                 guard !Task.isCancelled else { return }
@@ -160,17 +187,20 @@ final class EditSession {
             if isEditing { tabChanged() }
         } catch is CancellationError {
         } catch {
-            LibraryStore.shared.present(error)
+            // 原文件打不开时在画布上说明, 逐张翻看不必每张都关一次提示框
+            if isLoaded, source == nil { loadError = error.localizedDescription } else { LibraryStore.shared.present(error) }
         }
     }
 
     private func adopt(_ s: RenderSource) {
         if let old = source { // 换更清晰的源时保留已算好的人脸与蒙版 (都以 UV 存储)
-            if s.faces.isEmpty { s.faces = old.faces }
+            if s.faces.isEmpty { (s.faces, s.hasMoreFaces) = (old.faces, old.hasMoreFaces) }
             if s.masks == nil { s.masks = old.masks }
+            if s.relief == nil { s.relief = old.relief }
         }
         source = s
         sourceSize = s.fullSize
+        loadError = nil
         requestRender()
     }
 
@@ -184,8 +214,10 @@ final class EditSession {
         guard e != edit else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if key != lastChange.key || now - lastChange.time > 1.2 {
-            undoStack.append(edit)
+            undoStack.append(Step(edit: edit))
             if undoStack.count > 200 { undoStack.removeFirst() }
+            // 只是查看时, ⌘Z 走图库的撤销记录, 与标记、评分按先后排在一起
+            if !isEditing { LibraryStore.shared.registerEditUndo(Self.titles[key] ?? "编辑", [(assetID, edit)]) }
         }
         lastChange = (key, now)
         redoStack = []
@@ -201,27 +233,111 @@ final class EditSession {
         canRedo = !redoStack.isEmpty
         if let m = selectedMask, !e.masks.contains(where: { $0.id == m }) { selectedMask = nil }
         if let s = selectedSpot, s >= e.spots.count { selectedSpot = nil }
-        if (e.noise, e.colorNoise) != (old.noise, old.colorNoise) { redecode() }
+        if let l = selectedLight, !e.lighting.lights.contains(where: { $0.id == l }) { selectedLight = nil }
+        if e.denoise != old.denoise { redecode() }
         if needsPeople { ensureRetouch() }
         requestRender()
         scheduleSave()
         if isEditing, tab == .film { refreshFilmPreviews() }
     }
 
+    private static let titles = ["auto": "自动调整", "autoBeauty": "自动美颜", "paste": "粘贴编辑", "reset": "还原编辑"]
+
     func undo() {
-        guard let e = undoStack.popLast() else { return }
-        redoStack.append(edit)
+        guard let s = undoStack.popLast() else { return }
+        redoStack.append(s.synced.isEmpty ? Step(edit: edit) : s)
+        step(s) { $0.before }
+    }
+
+    func redo() {
+        guard let s = redoStack.popLast() else { return }
+        undoStack.append(s.synced.isEmpty ? Step(edit: edit) : s)
+        step(s) { $0.after }
+    }
+
+    private func step(_ s: Step, _ side: @escaping ((id: Int64, before: Edit, after: Edit)) -> Edit) {
+        lastChange.key = ""
+        guard !s.synced.isEmpty else {
+            cropBase = nil
+            return apply(s.edit)
+        }
+        (canUndo, canRedo) = (!undoStack.isEmpty, !redoStack.isEmpty)
+        // 与保存排在同一条队列上, 连续撤销与重做不会乱序
+        let previous = Self.saveChain
+        Self.saveChain = Task.detached(priority: .userInitiated) {
+            await previous?.value
+            var failed: [Error] = []
+            for x in s.synced {
+                let e = side(x)
+                do { try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [x.id]) } catch { failed.append(error) }
+            }
+            if let e = CatalogError(failed) { await MainActor.run { LibraryStore.shared.present(e) } }
+        }
+    }
+
+    /// 图库撤销改到了正打开的这张
+    func replace(_ e: Edit) {
+        (undoStack, redoStack) = ([], [])
         lastChange.key = ""
         cropBase = nil
         apply(e)
     }
 
-    func redo() {
-        guard let e = redoStack.popLast() else { return }
-        undoStack.append(edit)
-        lastChange.key = ""
-        cropBase = nil
-        apply(e)
+    private func handOffUndo() {
+        defer { editingBase = nil }
+        // 整段编辑连同其间的同步合成一步; 同一张同步过多次时, 退回最早的状态
+        var back: [(Int64, Edit)] = []
+        for x in undoStack.flatMap(\.synced) where !back.contains(where: { $0.0 == x.id }) { back.append((x.id, x.before)) }
+        undoStack.removeAll { !$0.synced.isEmpty }
+        redoStack.removeAll { !$0.synced.isEmpty }
+        (canUndo, canRedo) = (!undoStack.isEmpty, !redoStack.isEmpty)
+        if isLoaded, let base = editingBase, base != edit { back.append((assetID, base)) }
+        if !back.isEmpty { LibraryStore.shared.registerEditUndo("编辑", back) }
+    }
+
+    static func waitForSaves() async { await saveChain?.value }
+
+    /// 从会话之外改一张照片 (批量、同步、迟到的自动结果)。正打开着就改会话里的, 否则写库;
+    /// `change` 计算期间用户又改过时, 按最新的编辑重算, 两边的修改都保留。没有变化时返回 nil
+    static func rewrite(_ id: Int64, _ change: (Edit) async throws -> Edit) async throws -> (before: Edit, after: Edit)? {
+        func opened() -> EditSession? { current.flatMap { $0.assetID == id && $0.isLoaded ? $0 : nil } }
+        while true {
+            try Task.checkCancellation()
+            var before = opened()?.edit
+            if before == nil {
+                await saveChain?.value
+                before = try await Catalog.shared.edit(for: id)
+            }
+            guard let before else { continue }
+            let after = try await change(before)
+            if let s = opened() {
+                guard s.edit.json == before.json else { continue } // 比较 JSON: 混进 NaN 时 == 永远不成立
+                guard after != before else { return nil }
+                s.accept(after)
+                await s.flush()?.value
+                return (before, after)
+            }
+            guard after != before else { return nil }
+            let previous = saveChain
+            let t = Task.detached(priority: .userInitiated) {
+                await previous?.value
+                guard try await Catalog.shared.edit(for: id) == before else { return false }
+                try await Catalog.shared.saveEdit(after.isNeutral ? nil : after, for: [id])
+                return true
+            }
+            saveChain = Task.detached { _ = await t.result }
+            guard try await t.value else { continue }
+            if let s = opened(), s.edit.json == before.json { s.accept(after) } // 写的同时刚好打开, 读到的是旧的
+            return (before, after)
+        }
+    }
+    private func accept(_ e: Edit) { if isEditing { update("rewrite") { $0 = e } } else { replace(e) } }
+
+    /// 自动结果算好时可能已经切走, 甚至又打开了同一张; 那时不能再用这个会话里的旧编辑去写
+    private func finish(_ key: String, _ change: @escaping (inout Edit) -> Void) async throws {
+        guard closed else { update(key, change); return endGesture() }
+        let r = try await Self.rewrite(assetID) { var e = $0; change(&e); return e }
+        if let r { LibraryStore.shared.registerEditUndo(Self.titles[key] ?? "编辑", [(assetID, r.before)]) }
     }
 
     func resetEdit() { cropBase = nil; update("reset") { $0 = .neutral } }
@@ -247,14 +363,17 @@ final class EditSession {
         saveTask?.cancel()
         saveTask = nil
         guard isLoaded, edit != savedEdit else { return Self.saveChain }
-        let (id, e, previous) = (assetID, edit, Self.saveChain)
+        let (id, e, last, previous) = (assetID, edit, savedEdit, Self.saveChain)
         savedEdit = e
         let t = Task.detached(priority: .userInitiated) {
             await previous?.value
             do {
                 try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
             } catch {
-                await MainActor.run { LibraryStore.shared.present(error) }
+                await MainActor.run {
+                    if self.savedEdit == e { self.savedEdit = last } // 没写进去: 下次保存、切走或退出时再试
+                    LibraryStore.shared.present(error)
+                }
             }
         }
         Self.saveChain = t
@@ -262,8 +381,10 @@ final class EditSession {
     }
 
     /// 退出前同步等待落盘。保存任务不依赖主线程, 所以可以阻塞; 超时兜底防止退不出去。
-    func flushBlocking() {
-        guard let t = flush() else { return }
+    /// 刚离开单张视图时会话已关闭, 但保存可能还在进行, 所以没有当前会话也要等
+    static func flushBlocking() {
+        LibraryStore.shared.finishChanges(within: 3)
+        guard let t = current?.flush() ?? saveChain else { return }
         let done = DispatchSemaphore(value: 0)
         Task.detached { await t.value; done.signal() }
         _ = done.wait(timeout: .now() + 3)
@@ -319,6 +440,8 @@ final class EditSession {
         backingScale = scale
         requestRender()
     }
+
+    func lutChanged(_ name: String) { if edit.lut?.name == name { requestRender() } }
 
     func requestRender() {
         redraw() // 先用旧帧跟手
@@ -388,9 +511,10 @@ final class EditSession {
         fullTask = Task {
             defer { isDecoding = false; fullTask = nil }
             guard let s = try? await RawDecoder.shared.source(id: assetID, path: path, edit: e, maxPixel: nil), !Task.isCancelled else { return }
-            guard (e.noise, e.colorNoise) == (edit.noise, edit.colorNoise) else { return requestRender() }
+            guard e.denoise == edit.denoise else { return requestRender() }
             s.faces = source?.faces ?? s.faces
             s.masks = source?.masks ?? s.masks
+            s.relief = source?.relief ?? s.relief
             fullSource = s
             requestRender()
         }
@@ -413,7 +537,7 @@ final class EditSession {
     }
 
     private var needsPeople: Bool {
-        !edit.beauty.isNeutral || edit.masks.contains { $0.kind.needsAnalysis }
+        !edit.beauty.isNeutral || edit.lighting.needsRelief || edit.masks.contains { $0.kind.needsAnalysis }
     }
 
     private var retouchReady = false
@@ -429,13 +553,17 @@ final class EditSession {
         guard !retouchReady, let s = source else { return }
         busy = "正在识别人物…"
         await RawDecoder.shared.prepareRetouch(s, id: assetID)
+        await RawDecoder.shared.prepareRelief(s, id: assetID)
         busy = nil
         guard !Task.isCancelled else { return }
         retouchReady = true
         hasPeople = !s.faces.isEmpty
+        hasMoreFaces = s.hasMoreFaces
+        hasSubject = s.containsSubject
         for t in [source, fullSource].compactMap({ $0 }) where t !== s {
-            t.faces = s.faces
+            (t.faces, t.hasMoreFaces) = (s.faces, s.hasMoreFaces)
             t.masks = s.masks
+            t.relief = s.relief
         }
         requestRender()
     }
@@ -480,9 +608,10 @@ final class EditSession {
     private func tabChanged() {
         if !isEditing || tab != .portrait { tool = .pan }
         if !isEditing || tab != .adjust { selectedMask = nil }
+        if !isEditing || tab != .light { selectedLight = nil }
         if showsFrame { zoom = 1; center = CGPoint(x: 0.5, y: 0.5) }
         if isEditing, source != nil {
-            if tab == .portrait { ensureRetouch() }
+            if tab == .portrait || tab == .light { ensureRetouch() }
             if tab == .film { refreshFilmPreviews() }
             analyzeIfNeeded()
         }
@@ -513,11 +642,10 @@ final class EditSession {
     }
 
     func autoAdjust() {
-        run("自动增强…") { [self] s in
+        run("自动调整…") { [self] s in
             let r = try await AutoAdjust.analyze(s, id: assetID)
             report = r
-            update("auto") { $0.merge(r.tone) }
-            endGesture()
+            try await finish("auto") { $0.merge(r.tone) }
         }
     }
 
@@ -528,8 +656,7 @@ final class EditSession {
             let r = try await AutoAdjust.analyze(s, id: assetID)
             report = r
             guard let b = r.beauty else { return LibraryStore.shared.present(EditorMessage("没有找到清晰的人脸")) }
-            update("autoBeauty") { $0.beauty = b.scaled(BeautyLevel.current) }
-            endGesture()
+            try await finish("autoBeauty") { $0.beauty = b.scaled(BeautyLevel.current) }
         }
     }
 
@@ -541,8 +668,7 @@ final class EditSession {
             let id = -Int64(truncatingIfNeeded: url.path.hashValue & 0x7fff_ffff) - 1
             let ref = try await RawDecoder.shared.source(id: id, path: url.path, edit: .neutral, maxPixel: 1024)
             let m = try await AutoAdjust.match(s, to: ref)
-            update("match") { $0.merge(m) }
-            endGesture()
+            try await finish("match") { $0.merge(m) }
         }
     }
 
@@ -564,12 +690,22 @@ final class EditSession {
         busy = "正在同步 \(ids.count) 张…"
         Task {
             defer { busy = nil }
-            do {
-                for id in ids {
-                    let e = try await Catalog.shared.edit(for: id).applyingLook(of: look)
-                    try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
-                }
-            } catch { LibraryStore.shared.present(error) }
+            await Self.waitForSaves()
+            var done: [(id: Int64, before: Edit, after: Edit)] = []
+            var failed: [Error] = []
+            for id in ids {
+                do {
+                    if let r = try await Self.rewrite(id, { $0.applyingLook(of: look) }) { done.append((id, r.before, r.after)) }
+                } catch { failed.append(error) }
+            }
+            if let e = CatalogError(failed) { LibraryStore.shared.present(e) }
+            guard !done.isEmpty else { return }
+            // 中途失败时, 已改动的部分也能撤销
+            guard isEditing, !closed else { return LibraryStore.shared.registerEditUndo("同步编辑", done.map { ($0.id, $0.before) }) }
+            undoStack.append(Step(edit: edit, synced: done))
+            redoStack = []
+            endGesture()
+            (canUndo, canRedo) = (true, false)
         }
     }
 
@@ -585,30 +721,59 @@ final class EditSession {
         base.spots = []
         base.beauty = .neutral
         base.masks = []
+        base.lighting = .neutral
         base.noise = 0
         base.colorNoise = 0
-        guard base.hashValue != previewKey else { return }
-        previewKey = base.hashValue
-        previewTask?.cancel()
-        previewTask = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, let s = try? await RawDecoder.shared.source(id: assetID, path: path, edit: base, maxPixel: 512) else {
-                if !Task.isCancelled { previewKey = nil }
-                return
-            }
-            let out = Geometry(source: s.fullSize, crop: base.crop).output
-            let k = 320 / max(out.width, out.height)
-            let size = CGSize(width: max(1, (out.width * k).rounded()), height: max(1, (out.height * k).rounded()))
-            for f in FilmCatalog.films {
-                guard !Task.isCancelled else { return }
-                var e = base
-                e.film = Self.defaultLook(f)
-                if let o = try? await Renderer.shared.render(s, edit: e, viewport: CGRect(x: 0, y: 0, width: 1, height: 1), size: size, showFrame: false, histogram: false),
-                   let image = await TexturePresenter.shared.image(o.texture), !Task.isCancelled {
-                    filmPreviews[f.id] = image
-                }
+        if base.hashValue != previewKey {
+            previewKey = base.hashValue
+            previewTask?.cancel()
+            previewTask = Task {
+                if await !renderPreviews(path, base, FilmCatalog.films.map(Self.defaultLook), { filmPreviews[$0] = $1 }) { previewKey = nil }
             }
         }
+        // 推荐条目另用推荐的相纸与曝光, 与点选后的画面一致
+        let picks = (report?.films ?? []).prefix(3).compactMap { p in FilmCatalog.profile(p.film).map { pickLook($0, p) } }
+        var h = Hasher()
+        h.combine(base)
+        h.combine(picks)
+        let key = h.finalize()
+        guard !picks.isEmpty, key != pickKey else { return }
+        pickKey = key
+        pickTask?.cancel()
+        pickTask = Task {
+            if await !renderPreviews(path, base, picks, { pickPreviews[$0] = $1 }) { pickKey = nil }
+        }
+    }
+
+    /// 返回 false = 解码失败, 下次要重试
+    private func renderPreviews(_ path: String, _ base: Edit, _ looks: [Edit.FilmLook], _ show: (String, CGImage) -> Void) async -> Bool {
+        try? await Task.sleep(for: .milliseconds(250))
+        guard !Task.isCancelled, let s = try? await RawDecoder.shared.source(id: assetID, path: path, edit: base, maxPixel: 512) else { return Task.isCancelled }
+        let out = Geometry(source: s.fullSize, crop: base.crop).output
+        let k = 320 / max(out.width, out.height)
+        let size = CGSize(width: max(1, (out.width * k).rounded()), height: max(1, (out.height * k).rounded()))
+        for look in looks {
+            guard !Task.isCancelled else { return true }
+            var e = base
+            e.film = look
+            if let o = try? await Renderer.shared.render(s, edit: e, viewport: CGRect(x: 0, y: 0, width: 1, height: 1), size: size, showFrame: false, histogram: false),
+               let image = await TexturePresenter.shared.image(o.texture), !Task.isCancelled {
+                show(look.film, image)
+            }
+        }
+        return true
+    }
+
+    /// 点选推荐后会得到的胶片设置, 须与 chooseFilm 一致 (testPickPreviewUsesRecommendedLook 对照)
+    private func pickLook(_ f: FilmProfile, _ p: AutoAdjust.FilmPick) -> Edit.FilmLook {
+        var l = Self.defaultLook(f)
+        if let old = edit.film {
+            (l.grain, l.halation, l.format, l.couplers, l.amount) = (old.grain, old.halation, old.format, old.couplers, old.amount)
+            (l.output, l.scanner, l.push) = (old.output, old.scanner, f.clampedPush(old.push))
+            if old.emulsion < l.emulsion, abs(old.grain - 2.24) < 0.001 { l.grain = 1 }
+        }
+        (l.paper, l.filmEV) = (p.paper, Float(p.filmEV))
+        return l
     }
 
     static func defaultLook(_ f: FilmProfile) -> Edit.FilmLook {
@@ -623,6 +788,9 @@ final class EditSession {
             var l = Self.defaultLook(f)
             if let old = e.film { // 保留与片种无关的质感设置
                 (l.grain, l.halation, l.format, l.couplers, l.amount) = (old.grain, old.halation, old.format, old.couplers, old.amount)
+                (l.output, l.scanner, l.push) = (old.output, old.scanner, f.clampedPush(old.push))
+                // 旧版默认颗粒换算后是 2.24, 不是用户调的, 换新胶片时回到默认
+                if old.emulsion < l.emulsion, abs(old.grain - 2.24) < 0.001 { l.grain = 1 }
             }
             if let pick { (l.paper, l.filmEV) = (pick.paper, Float(pick.filmEV)) }
             e.film = l
@@ -633,6 +801,7 @@ final class EditSession {
     // MARK: 画布手势
 
     func beginStroke(at p: CGPoint) {
+        guard hasSource else { return } // 没有尺寸时换算出的坐标是 NaN
         let s = toSource(p)
         switch tool {
         case .liquify:
@@ -653,7 +822,7 @@ final class EditSession {
     }
 
     func continueStroke(to p: CGPoint) {
-        guard tool == .liquify, let last = edit.strokes.last?.points, last.count >= 2 else { return }
+        guard hasSource, tool == .liquify, let last = edit.strokes.last?.points, last.count >= 2 else { return }
         let s = toSource(p)
         let previous = toView(source: CGPoint(x: CGFloat(last[last.count - 2]), y: CGFloat(last[last.count - 1])))
         // 按半径比例抽稀, 长笔画也不会让 JSON 和重放失控
@@ -671,12 +840,19 @@ final class EditSession {
         } else if let m = selectedMask {
             selectedMask = nil
             update("deleteMask") { $0.masks.removeAll { $0.id == m } }
+        } else if let l = selectedLight {
+            deleteLight(l)
         } else { return false }
         endGesture()
         return true
     }
 
+    /// 着色器一次最多处理这么多蒙版, 再多的不会生效
+    static let maxMasks = Int(DF_MAX_LOCALS)
+    static let maxFaces = Int(DF_MAX_FACES)
+
     func addMask(_ kind: Edit.LocalMask.Kind) {
+        guard edit.masks.count < Self.maxMasks else { return LibraryStore.shared.present(EditorMessage("一张照片最多 \(Self.maxMasks) 个局部蒙版。删掉不用的再添加。")) }
         var m = Edit.LocalMask()
         m.kind = kind
         switch kind {
@@ -762,6 +938,7 @@ final class EditSession {
     }
 
     func setAspect(_ r: CGFloat?) {
+        guard hasSource || r == nil else { return }
         cropAspect = r
         guard r != nil else { return }
         let c = Geometry.inscribed(source: sourceSize, crop: edit.crop, aspect: r)

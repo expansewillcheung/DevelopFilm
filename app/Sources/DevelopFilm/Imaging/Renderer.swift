@@ -6,7 +6,7 @@ import MetalPerformanceShaders
 import os
 import simd
 
-/// GPU 渲染器。阶段: warp → 底层/皮肤频段 → develop → 柔光 → 胶片 → finish。
+/// GPU 渲染器。阶段: warp → 底层/皮肤频段 → develop → 打光 → 柔光 → 胶片 → finish。
 /// 编码在一条串行队列上进行 (不到 1 ms), GPU 工作异步完成。
 final class Renderer: @unchecked Sendable {
     static let shared = Renderer()
@@ -28,6 +28,10 @@ final class Renderer: @unchecked Sendable {
         let limit: Int
         var caches: [StageCache] = []
         let scratch = TextureSet()
+        /// 胶片前两步 (曝光与光晕、偶联剂抑制) 的结果留在 scratch 里, 这里记着它们属于哪次输入。
+        /// 颗粒、相纸曝光、滤色、反差、成片方式、强度只影响最后一步, 拖动时不必重算前面的模糊。
+        var light: (key: AnyHashable, raw: MTLTexture)?
+        var coupled: (key: AnyHashable, near: MTLTexture, far: MTLTexture)?
         init(limit: Int) { self.limit = limit }
 
         func cache(for source: RenderSource) -> StageCache {
@@ -45,6 +49,7 @@ final class Renderer: @unchecked Sendable {
         func clear() {
             caches.removeAll()
             scratch.removeAll()
+            (light, coupled) = (nil, nil)
         }
     }
 
@@ -52,13 +57,15 @@ final class Renderer: @unchecked Sendable {
     private let encodeQueue = DispatchQueue(label: "DevelopFilm.render", qos: .userInteractive)
     private let main = Lane(limit: 2), small = Lane(limit: 1), export = Lane(limit: 1)
     private var films: [(key: FilmTables.Key, tables: FilmTables)] = []
-    private var luts: [String: (texture: MTLTexture, size: Int)] = [:]
-    private let noise, blank, neutralGuide: MTLTexture
-    private let blankLUT: MTLTexture
+    private var luts: [String: LUT] = [:]
+    private let noise, blank, neutralGuide, impulse: MTLTexture
+    /// 小半径模糊的权重表宽度, 够放 σ < 4
+    private static let kernelWidth = 33
+    private let blankLUT, blankShadow: MTLTexture
     private static let log = Logger(subsystem: "DevelopFilm", category: "Renderer")
 
-    private static let kernels = ["liquifyStamp", "warp", "resample", "guidePrep", "guideCoefficients", "skinPrep", "develop", "glowMix",
-                                  "filmExpose", "filmScatter", "filmHalation", "filmInhibit", "filmDevelop", "noiseFill",
+    private static let kernels = ["liquifyStamp", "warp", "resample", "guidePrep", "guideCoefficients", "skinPrep", "develop", "warpRelief", "lightShadow", "relight", "glowMix",
+                                  "filmExpose", "filmScatterRow", "filmScatterColumn", "filmScatter", "filmSpreadRow", "filmSpreadColumn", "filmHalation", "filmInhibit", "filmDevelop", "noiseFill",
                                   "finish", "histogram", "sharpnessStats"]
 
     private init() {
@@ -84,7 +91,11 @@ final class Renderer: @unchecked Sendable {
             pipelines = states
             blank = try device.workTexture(1, 1, .rgba16Float, storage: .shared)
             neutralGuide = try device.workTexture(1, 1, .rgba16Float, storage: .shared)
+            impulse = try device.workTexture(Self.kernelWidth, 1, .r32Float, storage: .shared)
+            impulse.replace(region: MTLRegionMake2D(0, 0, Self.kernelWidth, 1), mipmapLevel: 0,
+                            withBytes: (0..<Self.kernelWidth).map { $0 == Self.kernelWidth / 2 ? Float(1) : 0 }, bytesPerRow: Self.kernelWidth * 4)
             blankLUT = try makeTable(device, [Float](repeating: 0, count: 32), 2, 2, 2)
+            blankShadow = try device.shadowTexture(1, 1)
             let texel = MTLRegionMake2D(0, 0, 1, 1)
             blank.replace(region: texel, mipmapLevel: 0, withBytes: [Float16](repeating: 0, count: 4), bytesPerRow: 8)
             // a = 1, b = 0: 底层等于原值
@@ -104,9 +115,9 @@ final class Renderer: @unchecked Sendable {
         }
     }
 
+    private static let filmCapacity = FilmCatalog.films.count + 8
+    /// 与 spektrafilm 的 grain.blur 一致。低通会让噪声标准差降到约 0.447, 原模型同样如此, 不补偿
     private static let grainBlur: Float = 0.65
-    /// σ = 0.65 的低通会把噪声标准差降到约 0.447, 这里补回
-    private static let grainGain: Float = 2.24
 
     // MARK: - 渲染
 
@@ -117,12 +128,14 @@ final class Renderer: @unchecked Sendable {
             encodeQueue.async { [self] in
                 do {
                     let lane = max(w, h) <= 1024 ? small : main
+                    // 视口左上角在整幅画面中的像素位置: 放大后拖动时颗粒跟着照片走, 与导出一致
+                    let origin = SIMD2(Int((viewport.minX / viewport.width * CGFloat(w)).rounded()), Int((viewport.minY / viewport.height * CGFloat(h)).rounded()))
                     let output = try device.workTexture(w, h, .rgba16Float)
                     let bins = histogram ? device.makeBuffer(length: 4 * 256 * 4, options: .storageModeShared) : nil
                     guard let cb = queue.makeCommandBuffer() else { throw RendererError.resource("命令缓冲") }
                     let pass = Pass(cb, pipelines)
                     do {
-                        try encode(pass, lane: lane, source: source, edit: edit, viewport: viewport, origin: .zero, showFrame: showFrame, output: output)
+                        try encode(pass, lane: lane, source: source, edit: edit, viewport: viewport, origin: origin, showFrame: showFrame, output: output)
                         if let bins {
                             memset(bins.contents(), 0, bins.length)
                             try pass.run("histogram", [output], width: max(1, w / 2), height: max(1, h / 2)) { $0.setBuffer(bins, offset: 0, index: 0) }
@@ -153,7 +166,7 @@ final class Renderer: @unchecked Sendable {
 
     func renderFull(_ source: RenderSource, edit: Edit, longEdge: CGFloat?, progress: @Sendable (Double) -> Void) async throws -> CIImage {
         let natural = Geometry(source: source.fullSize, crop: edit.crop).output
-        let scale = longEdge.map { min(1, $0 / max(natural.width, natural.height)) } ?? 1
+        let scale = min(1, min(longEdge ?? .infinity, CGFloat(ImageSupport.maxEdge)) / max(natural.width, natural.height))
         let W = max(1, Int((natural.width * scale).rounded())), H = max(1, Int((natural.height * scale).rounded()))
         let result = try device.workTexture(W, H, .rgba16Float)
         defer { encodeQueue.async { [self] in export.clear() } } // 导出块的中间纹理很大, 不常驻
@@ -242,8 +255,13 @@ final class Renderer: @unchecked Sendable {
     }
 
     func sharpness(of image: CGImage, regions: [CGRect]) async -> [Float] {
+        await focus(of: image, regions: regions)?.map { $0 ?? 0 } ?? regions.map { _ in 0 }
+    }
+
+    /// 各区域的清晰度; 区域里边缘太少、量不出来时为 nil。整个计算失败时返回 nil
+    func focus(of image: CGImage, regions: [CGRect]) async -> [Float?]? {
         let w = image.width, h = image.height
-        guard !regions.isEmpty, w > 2, h > 2, w <= 16384, h <= 16384 else { return regions.map { _ in 0 } }
+        guard !regions.isEmpty, w > 2, h > 2, w <= 16384, h <= 16384 else { return nil }
         var gray = [UInt8](repeating: 0, count: w * h)
         let drawn = gray.withUnsafeMutableBytes { raw -> Bool in
             guard let space = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2),
@@ -256,7 +274,7 @@ final class Renderer: @unchecked Sendable {
             DFRegion(region: SIMD4(Float(r.minX) * Float(w), Float(r.minY) * Float(h), Float(r.maxX) * Float(w), Float(r.maxY) * Float(h)))
         }
         guard drawn, let texture = try? device.workTexture(w, h, .r8Unorm, storage: .shared),
-              let out = device.makeBuffer(length: boxes.count * 12, options: .storageModeShared) else { return regions.map { _ in 0 } }
+              let out = device.makeBuffer(length: boxes.count * 12, options: .storageModeShared) else { return nil }
         texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: gray, bytesPerRow: w)
         memset(out.contents(), 0, out.length)
         do {
@@ -269,13 +287,13 @@ final class Renderer: @unchecked Sendable {
             }
         } catch {
             Self.log.error("清晰度计算失败: \(error.localizedDescription)")
-            return regions.map { _ in 0 }
+            return nil
         }
         let v = UnsafeBufferPointer(start: out.contents().assumingMemoryBound(to: UInt32.self), count: boxes.count * 3)
-        return boxes.indices.map { i in
+        return boxes.indices.map { i -> Float? in
             let area = regions[i].width * regions[i].height * CGFloat(w * h)
-            // 几乎没有边缘: 要么失焦严重, 要么是纯色, 都不能算清晰
-            guard Double(v[i * 3 + 2]) > max(12, Double(area) * 0.0005), v[i * 3] > 0 else { return 0 }
+            // 几乎没有边缘: 要么失焦严重, 要么是纯色, 单看这一尺度分不出来
+            guard Double(v[i * 3 + 2]) > max(12, Double(area) * 0.0005), v[i * 3] > 0 else { return nil }
             // 高斯边缘的 拉普拉斯²/梯度² ≈ 1/σ²: σ=4 像素 → 0, σ≈0.8 → 1
             let ratio = Float(v[i * 3 + 1]) / Float(v[i * 3])
             return min(max((log2(max(ratio, 1e-4)) + 4) / 4.6, 0), 1)
@@ -432,6 +450,14 @@ final class Renderer: @unchecked Sendable {
         var scene = developed
         var sceneVersion = [cache.version("develop")]
 
+        // 虚拟打光: 放在胶片之前, 新光线同样经过柔光、颗粒与光晕
+        if edit.lighting.isActive {
+            let lit = try texture("light")
+            try relight(pass, cache, scene, lit, upstream: sceneVersion, source: source, edit: edit, faces: faces, transform: transform, aspect: aspect)
+            scene = lit
+            sceneVersion += [-1, cache.version("light")] // 加标记, 不与只开柔光时的版本混淆
+        }
+
         // 5. 柔光镜: 在胶片之前, 与真实拍摄一致
         if edit.glow > 0 {
             let glow = try texture("glow")
@@ -450,7 +476,7 @@ final class Renderer: @unchecked Sendable {
             struct FilmKey: Hashable { var look: Edit.FilmLook; var origin: SIMD2<Int>; var scale: Float }
             if cache.needsUpdate("film", Dependent(upstream: sceneVersion, value: FilmKey(look: look, origin: origin, scale: pixelScale))) {
                 let sourceLong = Float(max(source.fullSize.width, source.fullSize.height)) * pixelScale
-                try encodeFilm(pass, lane, scene, film, look: look, micronsPerPixel: look.format * 1000 / sourceLong, origin: origin)
+                try encodeFilm(pass, lane, scene, film, look: look, micronsPerPixel: look.format * 1000 / sourceLong, origin: origin, scene: [cache.id] + sceneVersion)
             }
             scene = film
         }
@@ -472,58 +498,168 @@ final class Renderer: @unchecked Sendable {
         var lut = blankLUT
         if let look = edit.lut, look.amount > 0, let table = userLUT(look.name) {
             (lut, fu.lutSize, fu.lutAmount) = (table.texture, Float(table.size), look.amount / 100)
+            (fu.lutMin, fu.lutScale) = (SIMD4(table.lo, 0), SIMD4(1 / (table.hi - table.lo), 0))
         }
         try pass.run("finish", [scene, curves, lut, output], width: w, height: h) { $0.set(fu, 0) }
     }
 
+    /// 立体信息与投影都在整张原图上计算, 与视口、裁剪、分块无关, 所以预览与导出一致。
+    private func relight(_ pass: Pass, _ cache: StageCache, _ scene: MTLTexture, _ out: MTLTexture, upstream: [Int], source: RenderSource, edit: Edit,
+                         faces: [FaceGeometry], transform: CGAffineTransform, aspect: Float) throws {
+        let u = Uniforms.lighting(edit, transform: transform, aspect: aspect, relief: .source)
+        func bytes(_ v: DFLightingUniforms) -> Data { withUnsafeBytes(of: v) { Data($0) } }
+        var (relief, shadows) = (blank, blankShadow)
+        var versions = upstream
+        if u.count > 0, let raw = source.relief {
+            // 1. 随瘦脸与液化一起变形
+            relief = try cache.textures.get("relief", raw.width, raw.height, .rgba16Float, device)
+            struct Key: Hashable { var relief: ObjectIdentifier; var strokes: [Edit.LiquifyStroke]; var shape: [Float]; var faces: [FaceGeometry] }
+            let b = edit.beauty
+            if cache.needsUpdate("relief", Key(relief: ObjectIdentifier(raw), strokes: edit.strokes, shape: [b.slim, b.jaw, b.chin, b.eyes, b.nose], faces: faces)) {
+                var w = DFWarpUniforms()
+                (w.m, w.aspect) = (SIMD4(1, 0, 0, 1), aspect)
+                (w.slim, w.jaw, w.chin, w.eyes, w.nose) = (b.slim / 100, b.jaw / 100, b.chin / 100, b.eyes / 100, b.nose / 100)
+                w.faceCount = UInt32(faces.count)
+                w.hasLiquify = edit.strokes.isEmpty ? 0 : 1
+                let field = edit.strokes.isEmpty ? blank : try liquify(pass, cache, edit.strokes, aspect: aspect)
+                try pass.run("warpRelief", [raw, field, relief], width: relief.width, height: relief.height) {
+                    $0.set(w, 0)
+                    $0.set(array: faces.map { Uniforms.face($0, aspect: CGFloat(aspect)) }, 1)
+                }
+            }
+            // 2. 投影。只取决于灯的位置与形状, 调强度和色温时不重算
+            if edit.lighting.lights.contains(where: { $0.isOn && $0.intensity > 0 && $0.shadow > 0 }) {
+                var map = cache.shadows ?? blankShadow
+                if map.width != relief.width || map.height != relief.height { map = try device.shadowTexture(relief.width, relief.height) }
+                (cache.shadows, shadows) = (map, map)
+                var k = u
+                (k.m, k.t, k.reliefM, k.reliefT, k.ambient) = (.zero, .zero, .zero, .zero, 0)
+                withUnsafeMutableBytes(of: &k.lights) { raw in
+                    for i in raw.bindMemory(to: DFLightUniforms.self).indices {
+                        let at = i * MemoryLayout<DFLightUniforms>.stride
+                        var l = raw.load(fromByteOffset: at, as: DFLightUniforms.self)
+                        l.color = SIMD4(0, 0, 0, l.color.w > 0 ? 1 : 0)
+                        raw.storeBytes(of: l, toByteOffset: at, as: DFLightUniforms.self)
+                    }
+                }
+                if cache.needsUpdate("shadow", Dependent(upstream: [cache.version("relief")], value: bytes(k))) {
+                    try pass.run("lightShadow", [relief, map], width: map.width, height: map.height) { $0.set(k, 0) }
+                }
+            }
+            versions += [cache.version("relief"), cache.version("shadow")]
+        } else {
+            versions += [-1, -1]
+        }
+        // 3. 着色
+        if cache.needsUpdate("light", Dependent(upstream: versions, value: bytes(u))) {
+            try pass.run("relight", [scene, relief, out, shadows], width: out.width, height: out.height) { $0.set(u, 0) }
+        }
+    }
+
     /// 高斯模糊。σ 较大时先缩小, 代价与 σ 无关; 结果可能是低分辨率, 由采样器放大。
-    private func blur(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, sigma: Float, _ name: String) throws -> MTLTexture {
+    /// 对同一张图做多次模糊时传入同一个 `halves`, 缩小只做一次。
+    private func blur(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, sigma: Float, _ name: String, halves: inout Set<Int>) throws -> MTLTexture {
         let d = sigma >= 24 ? 8 : sigma >= 10 ? 4 : sigma >= 4 ? 2 : 1
         var input = src
         let (w, h) = ((src.width + d - 1) / d, (src.height + d - 1) / d)
         if d > 1 {
             input = try lane.scratch.get("half\(d)", w, h, .rgba16Float, device)
-            try pass.run("resample", [src, input], width: w, height: h) { $0.set(UInt32(d / 2), 0) }
+            if halves.insert(d).inserted {
+                try pass.run("resample", [src, input], width: w, height: h) { $0.set(UInt32(d / 2), 0) }
+            }
         }
         let out = try lane.scratch.get(name, w, h, .rgba16Float, device)
         pass.mps(MPSImageGaussianBlur(device: device, sigma: max(0.3, sigma / Float(d))), input, out)
         return out
     }
 
-    private func encodeFilm(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, _ dst: MTLTexture, look: Edit.FilmLook, micronsPerPixel um: Float, origin: SIMD2<Int>, spatial: Bool = true) throws {
+    private func blur(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, sigma: Float, _ name: String) throws -> MTLTexture {
+        var halves = Set<Int>()
+        return try blur(pass, lane, src, sigma: sigma, name, halves: &halves)
+    }
+
+    /// scene: 输入画面的版本; 为空时不含空间效果, 也不复用前几步 (自检用)
+    private func encodeFilm(_ pass: Pass, _ lane: Lane, _ src: MTLTexture, _ dst: MTLTexture, look: Edit.FilmLook, micronsPerPixel um: Float, origin: SIMD2<Int>, scene: [Int]?) throws {
         let tables = try filmTables(look)
         var u = tables.uniforms(look, micronsPerPixel: um)
-        u.grain *= Self.grainGain
         u.noiseX = UInt32(origin.x % noise.width)
         u.noiseY = UInt32(origin.y % noise.height)
+        let spatial = scene != nil
         if !spatial { u.grain = 0 }
         let (w, h) = (src.width, src.height)
 
-        var raw = try lane.scratch.get("raw0", w, h, .rgba16Float, device)
-        try pass.run("filmExpose", [src, tables.exposureMap, raw], width: w, height: h) { $0.set(u, 0) }
-        // 乳剂内散射
-        if spatial, look.halation > 0, 12 / um > 0.35 {
-            let soft = try blur(pass, lane, raw, sigma: 12 / um, "scatter")
-            let out = try lane.scratch.get("raw1", w, h, .rgba16Float, device)
-            try pass.run("filmScatter", [raw, soft, out], width: w, height: h) { $0.set(u, 0) }
-            raw = out
+        // 1. 胶片曝光、乳剂内散射、光晕
+        struct LightKey: Hashable { var scene: [Int]; var width, height: Int; var film: String; var emulsion: Int; var ev, halation, um: Float }
+        let lightKey = LightKey(scene: scene ?? [], width: w, height: h, film: look.film, emulsion: look.emulsion, ev: look.filmEV, halation: look.halation, um: um)
+        var raw: MTLTexture
+        if spatial, let hit = lane.light, hit.key == AnyHashable(lightKey) {
+            raw = hit.raw
+        } else {
+            (lane.light, lane.coupled) = (nil, nil)
+            raw = try lane.scratch.get("raw0", w, h, .rgba16Float, device)
+            try pass.run("filmExpose", [src, tables.exposureMap, raw], width: w, height: h) { $0.set(u, 0) }
+            if spatial, look.emulsion >= 2 {
+                let k = FilmCalibration.of(look.film)
+                let radius = k.radius(micronsPerPixel: um)
+                let core = k.weights(k.core, micronsPerPixel: um, radius: radius), wide = k.weights(k.wide, micronsPerPixel: um, radius: radius)
+                let a = try lane.scratch.get("scatterRow", w, h, .rgba16Float, device), b = try lane.scratch.get("scatterRowWide", w, h, .rgba16Float, device)
+                let out = try lane.scratch.get("raw1", w, h, .rgba16Float, device)
+                try pass.run("filmSpreadRow", [raw, a, b], width: w, height: h) { $0.set(Int32(radius), 0); $0.set(array: core, 1); $0.set(array: wide, 2) }
+                try pass.run("filmSpreadColumn", [raw, a, b, out], width: w, height: h) { $0.set(u, 0); $0.set(Int32(radius), 1); $0.set(array: core, 2); $0.set(array: wide, 3) }
+                raw = out
+            } else if spatial, look.halation > 0, 12 / um > 0.35 {
+                let out = try lane.scratch.get("raw1", w, h, .rgba16Float, device)
+                let sigma = 12 / um
+                if sigma < 4 {
+                    // 自己做可分离模糊, 把纵向一遍与混合合并, 比 MPS 加单独混合快。权重取 MPS 对脉冲的响应, 与原来的差别通常不到半级。
+                    let radius = Int32((sigma * 3.6).rounded(.up))
+                    let weights = try lane.scratch.get("scatterWeights", Self.kernelWidth, 1, .r32Float, device)
+                    pass.mps(MPSImageGaussianBlur(device: device, sigma: sigma), impulse, weights)
+                    let row = try lane.scratch.get("scatterRow", w, h, .rgba16Float, device)
+                    try pass.run("filmScatterRow", [raw, weights, row], width: w, height: h) { $0.set(radius, 0) }
+                    try pass.run("filmScatterColumn", [raw, row, weights, out], width: w, height: h) { $0.set(u, 0); $0.set(radius, 1) }
+                } else {
+                    let soft = try blur(pass, lane, raw, sigma: sigma, "scatter")
+                    try pass.run("filmScatter", [raw, soft, out], width: w, height: h) { $0.set(u, 0) }
+                }
+                raw = out
+            }
+            // 片基反射光晕, 三次反弹
+            if spatial, look.halation > 0 {
+                let s = tables.sigmaHalation / um
+                var halves = Set<Int>()
+                let b1 = try blur(pass, lane, raw, sigma: s, "hal1", halves: &halves)
+                let b2 = try blur(pass, lane, raw, sigma: s * 1.4142, "hal2", halves: &halves)
+                let b3 = try blur(pass, lane, raw, sigma: s * 1.7321, "hal3", halves: &halves)
+                let out = try lane.scratch.get("raw2", w, h, .rgba16Float, device)
+                try pass.run("filmHalation", [raw, b1, b2, b3, out], width: w, height: h) { $0.set(u, 0) }
+                raw = out
+            }
+            if spatial { lane.light = (AnyHashable(lightKey), raw) }
         }
-        // 片基反射光晕, 三次反弹
-        if spatial, look.halation > 0 {
-            let s = tables.sigmaHalation / um
-            let b1 = try blur(pass, lane, raw, sigma: s, "hal1")
-            let b2 = try blur(pass, lane, raw, sigma: s * 1.4142, "hal2")
-            let b3 = try blur(pass, lane, raw, sigma: s * 1.7321, "hal3")
-            let out = try lane.scratch.get("raw2", w, h, .rgba16Float, device)
-            try pass.run("filmHalation", [raw, b1, b2, b3, out], width: w, height: h) { $0.set(u, 0) }
-            raw = out
+
+        // 2. 偶联剂抑制, 在乳剂中横向扩散 (边缘增强的来源)
+        // 推冲改变胶片曲线, 从这一步起才有影响
+        struct CoupledKey: Hashable { var light: LightKey; var couplers, push: Float }
+        let coupledKey = CoupledKey(light: lightKey, couplers: look.couplers, push: FilmTables.Key(look).push)
+        let near, far: MTLTexture
+        if spatial, let hit = lane.coupled, hit.key == AnyHashable(coupledKey) {
+            (near, far) = (hit.near, hit.far)
+        } else {
+            lane.coupled = nil
+            let inhibit = try lane.scratch.get("inhibit", w, h, .rgba16Float, device)
+            try pass.run("filmInhibit", [raw, tables.curves, inhibit], width: w, height: h) { $0.set(u, 0) }
+            near = spatial && 20 / um > 0.35 ? try blur(pass, lane, inhibit, sigma: 20 / um, "inhibitA") : inhibit
+            far = spatial ? try blur(pass, lane, inhibit, sigma: 200 / um, "inhibitB") : inhibit
+            if spatial { lane.coupled = (AnyHashable(coupledKey), near, far) }
         }
-        // 偶联剂抑制, 在乳剂中横向扩散 (边缘增强的来源)
-        let inhibit = try lane.scratch.get("inhibit", w, h, .rgba16Float, device)
-        try pass.run("filmInhibit", [raw, tables.curves, inhibit], width: w, height: h) { $0.set(u, 0) }
-        let near = spatial && 20 / um > 0.35 ? try blur(pass, lane, inhibit, sigma: 20 / um, "inhibitA") : inhibit
-        let far = spatial ? try blur(pass, lane, inhibit, sigma: 200 / um, "inhibitB") : inhibit
-        try pass.run("filmDevelop", [raw, near, far, tables.curves, tables.lut1, tables.lut2, noise, dst, src], width: w, height: h) { $0.set(u, 0) }
+
+        // 3. 显影、颗粒、印相 (或扫描、直接观看)
+        // 4. 扫描仪的光学模糊, 连同颗粒一起变软; 随强度减弱, 强度 0 仍是原片
+        let soft = spatial && look.output == .scan ? tables.scanSigma(format: look.format) / um * u.amount : 0
+        let sharp = soft >= 0.3 ? try lane.scratch.get("filmScan", w, h, .rgba16Float, device) : dst
+        try pass.run("filmDevelop", [raw, near, far, tables.curves, tables.lut1, tables.lut2, noise, sharp, src], width: w, height: h) { $0.set(u, 0) }
+        if soft >= 0.3 { pass.mps(MPSImageGaussianBlur(device: device, sigma: soft), sharp, dst) }
     }
 
     /// 只走胶片色彩、不含空间效果的参考通道, 供自检与 CPU 实现对照。
@@ -531,7 +667,7 @@ final class Renderer: @unchecked Sendable {
         let src = try makeTable(device, colors.flatMap { [$0.x, $0.y, $0.z, $0.w] }, colors.count, 1)
         let dst = try device.workTexture(colors.count, 1, .rgba16Float)
         try await submit { [self] pass in
-            try encodeFilm(pass, small, src, dst, look: look, micronsPerPixel: 10, origin: .zero, spatial: false)
+            try encodeFilm(pass, small, src, dst, look: look, micronsPerPixel: 10, origin: .zero, scene: nil)
         }
         return try await pixels(of: dst)
     }
@@ -545,7 +681,8 @@ final class Renderer: @unchecked Sendable {
         }
         let tables = try FilmTables(key, device: device)
         films.append((key, tables))
-        if films.count > 8 { films.removeFirst() }
+        // 装得下全部胶片: 预览条会依次渲染每一种, 容量不足时每次都要全部重建, 并挤掉正在编辑的那份
+        if films.count > Self.filmCapacity { films.removeFirst() }
         return tables
     }
 
@@ -593,7 +730,8 @@ final class Renderer: @unchecked Sendable {
 
     // MARK: - 用户 LUT
 
-    private static let lutDirectory = URL.applicationSupportDirectory.appending(path: "DevelopFilm/LUTs", directoryHint: .isDirectory)
+    private struct LUT { let texture: MTLTexture; let size: Int; let lo, hi: SIMD3<Float> }
+    private static let lutDirectory = Catalog.supportDirectory.appending(path: "LUTs", directoryHint: .isDirectory)
 
     static func loadUserLUTs() -> [String] {
         let files = (try? FileManager.default.contentsOfDirectory(at: lutDirectory, includingPropertiesForKeys: nil)) ?? []
@@ -609,27 +747,36 @@ final class Renderer: @unchecked Sendable {
         try FileManager.default.createDirectory(at: lutDirectory, withIntermediateDirectories: true)
         let name = url.deletingPathExtension().lastPathComponent
         try data.write(to: lutDirectory.appending(path: name + ".cube"), options: .atomic)
-        shared.encodeQueue.async { shared.luts[name] = nil }
+        shared.encodeQueue.async {
+            shared.luts[name] = nil
+            // 同名重新导入时, 正打开的照片要换上新的
+            Task { @MainActor in EditSession.current?.lutChanged(name) }
+            // 排在换掉旧表之后, 重新生成的缩略图才是新效果
+            Task {
+                do { try await Catalog.shared.lutReplaced(name) } catch { log.error("LUT \(name, privacy: .public) 的缩略图未能更新: \(error.localizedDescription, privacy: .public)") }
+            }
+        }
         return name
     }
 
-    private static func parseCube(_ data: Data) throws -> (values: [Float], size: Int) {
+    private static func parseCube(_ data: Data) throws -> (values: [Float], size: Int, lo: SIMD3<Float>, hi: SIMD3<Float>) {
         var size: UInt32 = 0
+        var d = [Float](repeating: 0, count: 6)
         var message: UnsafeMutablePointer<CChar>?
-        guard let p = df_cube_parse(String(decoding: data, as: UTF8.self), &size, &message) else {
+        guard let p = df_cube_parse(String(decoding: data, as: UTF8.self), &size, &d, &message) else {
             defer { df_string_free(message) }
             throw RendererError.resource("LUT — " + (message.map { String(cString: $0) } ?? "格式无法识别"))
         }
         let count = Int(size) * Int(size) * Int(size) * 4
         defer { df_floats_free(p, UInt64(count)) }
-        return (Array(UnsafeBufferPointer(start: p, count: count)), Int(size))
+        return (Array(UnsafeBufferPointer(start: p, count: count)), Int(size), SIMD3(d[0], d[1], d[2]), SIMD3(d[3], d[4], d[5]))
     }
 
-    private func userLUT(_ name: String) -> (texture: MTLTexture, size: Int)? {
+    private func userLUT(_ name: String) -> LUT? {
         if let hit = luts[name] { return hit }
         do {
             let cube = try Self.parseCube(Data(contentsOf: Self.lutDirectory.appending(path: name + ".cube")))
-            let entry = (texture: try makeTable(device, cube.values, cube.size, cube.size, cube.size), size: cube.size)
+            let entry = LUT(texture: try makeTable(device, cube.values, cube.size, cube.size, cube.size), size: cube.size, lo: cube.lo, hi: cube.hi)
             luts[name] = entry
             return entry
         } catch {

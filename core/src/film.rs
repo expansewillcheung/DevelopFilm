@@ -11,7 +11,8 @@
 //! ```
 //! 相纸曝光/胶片曝光只是对数域加法, 拖动滑块不需要重建任何表。
 use crate::color::*;
-use crate::data::{BANDS, FilmData, Profile};
+use crate::data::{BANDS, FilmData, Profile, half_to_f32};
+use crate::{process, scan::{self, SCANNERS}};
 use std::sync::{Arc, Mutex};
 
 pub const MAP: usize = 192;
@@ -30,10 +31,22 @@ pub struct FilmParams {
     pub paper_gamma: f32,
     /// DIR 偶联剂强度 (色彩分离/边缘效应), 1 = 原厂
     pub couplers: f32,
+    /// 推冲 (+) / 减冲 (-) 档数
+    pub push: f32,
+    /// PRINT / SCAN / LIGHTBOX
+    pub output: u32,
+    /// `SCANNERS` 的序号
+    pub scanner: u32,
 }
+/// 印到相纸上; 反转片直接观看
+pub const PRINT: u32 = 0;
+/// 扫描仪直接扫底片
+pub const SCAN: u32 = 1;
+/// 放在灯箱上看底片本身
+pub const LIGHTBOX: u32 = 2;
 impl Default for FilmParams {
     fn default() -> Self {
-        Self { m_shift: 0.0, y_shift: 0.0, paper_gamma: 1.0, couplers: 1.0 }
+        Self { m_shift: 0.0, y_shift: 0.0, paper_gamma: 1.0, couplers: 1.0, push: 0.0, output: PRINT, scanner: 0 }
     }
 }
 
@@ -52,16 +65,19 @@ pub struct FilmTables {
     pub density_max: [f32; 3],
     pub positive: bool,
     /// CURVE×4: 1 µm 像素下的颗粒标准差; 实际值再除以像素边长 (µm)
-    pub grain: Vec<f32>,
+    pub grain: Arc<Vec<f32>>,
     pub halation: [f32; 3],
     pub halation_sigma_um: f32,
+    /// 有第二级曲线: 相纸, 或扫描负片时的反相
     pub has_paper: bool,
-    pub lut1: Vec<f32>,
+    /// 扫描仪光学模糊 σ (µm): 135, 120
+    pub scan_sigma_um: [f32; 2],
+    pub lut1: Arc<Vec<f32>>,
     pub paper_curve: Vec<f32>,
     pub paper_log_e: [f32; 2],
     pub paper_max: [f32; 3],
     /// LUT³×4: log10 XYZ。有相纸时输入相纸密度, 反转片时输入胶片密度
-    pub lut2: Vec<f32>,
+    pub lut2: Arc<Vec<f32>>,
     mid: MidGray,
 }
 
@@ -70,15 +86,44 @@ struct MidGray {
     log_e: Vec<f64>,
     dye: Vec<f64>,
     base: Vec<f64>,
-    /// 滤色后光源 × 相纸感度
+    /// 滤色后光源 × 相纸感度, 或扫描仪响应
     print: Vec<f64>,
+    /// 扫描仪校色矩阵, 每行之和为 1; 印相时为单位阵
+    mix: M3,
+}
+
+impl MidGray {
+    /// 给定染料密度, 透过底片的光按三通道权重积分
+    fn integrate(&self, dens: [f64; 3], weight: &[f64]) -> [f64; 3] {
+        let mut acc = [0f64; 3];
+        for k in 0..BANDS {
+            let t = 10f64.powf(-(self.base[k] + (0..3).map(|c| dens[c] * self.dye[k * 3 + c]).sum::<f64>()));
+            for c in 0..3 { acc[c] += t * weight[k * 3 + c] }
+        }
+        acc
+    }
+}
+
+/// 场景颜色 (Rec.2020 线性) → 三层感光量。m 为行主序 3×3
+fn expose(m: &[f32], map: &[f32], rgb: [f64; 3]) -> [f64; 3] {
+    let xyz: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| m[i * 3 + j] as f64 * rgb[j]).sum());
+    let b: f64 = xyz.iter().sum();
+    let (u, v) = tri2quad(xyz[0] / b.max(1e-10), xyz[1] / b.max(1e-10));
+    let s = (MAP - 1) as f64;
+    let (fi, fj) = (u * s, v * s);
+    let (i, j) = ((fi as usize).min(MAP - 2), (fj as usize).min(MAP - 2));
+    let (a, w) = (fi - i as f64, fj - j as f64);
+    std::array::from_fn(|c| {
+        let g = |i: usize, j: usize| map[(i * MAP + j) * 4 + c] as f64;
+        b * ((g(i, j) * (1.0 - w) + g(i, j + 1) * w) * (1.0 - a) + (g(i + 1, j) * (1.0 - w) + g(i + 1, j + 1) * w) * a)
+    })
 }
 
 fn f64s(v: Vec<f32>) -> Vec<f64> {
     v.into_iter().map(f64::from).collect()
 }
 
-fn interp(x: f64, xs: &[f64], ys: impl Fn(usize) -> f64) -> f64 {
+pub(crate) fn interp(x: f64, xs: &[f64], ys: impl Fn(usize) -> f64) -> f64 {
     let n = xs.len();
     if x <= xs[0] {
         return ys(0);
@@ -160,20 +205,42 @@ fn compress_xy(x: f64, y: f64, w: (f64, f64), locus: &[f64]) -> (f64, f64) {
     (w.0 + dx * d, w.1 + dy * d)
 }
 
-/// 色度图只取决于胶片本身, 而滤色/反差滑块会频繁重建其余的表, 所以单独缓存。
+/// 每个滑块只影响一部分表, 其余的按输入缓存。容量用满时丢掉最久没用的。
+struct Cache(Mutex<Vec<(String, Arc<Vec<f32>>)>>);
+/// 只取决于胶片的表 (色度图 0.6 MB, 颗粒 4 KB): 装得下全部胶片, 否则依次预览时会轮流淘汰, 每次都要重算
+static PER_FILM: Cache = Cache(Mutex::new(vec![]));
+/// 光谱 LUT, 每张 0.6 MB
+static LUTS: Cache = Cache(Mutex::new(vec![]));
+
+impl Cache {
+    fn get(&self, key: String, capacity: usize, build: impl FnOnce() -> Vec<f32>) -> Arc<Vec<f32>> {
+        let find = |c: &mut Vec<(String, Arc<Vec<f32>>)>| {
+            let e = c.iter().position(|e| e.0 == key).map(|i| c.remove(i))?;
+            c.push(e.clone());
+            Some(e.1)
+        };
+        if let Some(hit) = find(&mut self.0.lock().unwrap()) {
+            return hit;
+        }
+        // 计算时不持锁, 其他线程可以同时取别的表
+        let made = Arc::new(build());
+        let mut c = self.0.lock().unwrap();
+        if let Some(hit) = find(&mut c) {
+            return hit;
+        }
+        if c.len() >= capacity {
+            c.remove(0);
+        }
+        c.push((key, made.clone()));
+        made
+    }
+}
+
 fn exposure_map(d: &FilmData, film: &Profile, wxy: (f64, f64)) -> Arc<Vec<f32>> {
-    static CACHE: Mutex<Vec<(String, Arc<Vec<f32>>)>> = Mutex::new(vec![]);
-    if let Some(m) = CACHE.lock().unwrap().iter().find(|e| e.0 == film.id) {
-        return m.1.clone();
-    }
-    let map = build_exposure_map(d, film, wxy);
-    let map = Arc::new((0..MAP * MAP * 4).map(|i| if i % 4 == 3 { 1.0 } else { map[i / 4 * 3 + i % 4] as f32 }).collect::<Vec<f32>>());
-    let mut c = CACHE.lock().unwrap();
-    if c.len() >= 6 {
-        c.remove(0); // 每张 0.6 MB, 保留最近几种即可
-    }
-    c.push((film.id.clone(), map.clone()));
-    map
+    PER_FILM.get(format!("map/{}", film.id), 64, || {
+        let map = build_exposure_map(d, film, wxy);
+        (0..MAP * MAP * 4).map(|i| if i % 4 == 3 { 1.0 } else { map[i / 4 * 3 + i % 4] as f32 }).collect()
+    })
 }
 
 fn build_exposure_map(d: &FilmData, film: &Profile, wxy: (f64, f64)) -> Vec<f64> {
@@ -196,32 +263,49 @@ fn build_exposure_map(d: &FilmData, film: &Profile, wxy: (f64, f64)) -> Vec<f64>
             s[k * 3 + c] = (sens[k * 3 + c] * window[k] * b / a) as f32;
         }
     }
-    let spectra = d.need("spectra");
+    let spectra = d.half_bytes("spectra");
     let locus = f64s(d.need("locus"));
     let mut raw = vec![0f64; MAP * MAP * 3];
-    for (px, sp) in raw.chunks_exact_mut(3).zip(spectra.chunks_exact(BANDS)) {
-        let mut acc = [0f32; 3];
-        for (v, s) in sp.iter().zip(s.chunks_exact(3)) {
+    par_rows(&mut raw, MAP * 3, |i, row| {
+        let mut sp = [0f32; BANDS];
+        for (px, src) in row.chunks_exact_mut(3).zip(spectra[i * MAP * BANDS * 2..].chunks_exact(BANDS * 2)) {
+            for (v, b) in sp.iter_mut().zip(src.chunks_exact(2)) {
+                *v = half_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            }
+            let mut acc = [0f32; 3];
+            for (v, s) in sp.iter().zip(s.chunks_exact(3)) {
+                for c in 0..3 {
+                    acc[c] += v * s[c];
+                }
+            }
             for c in 0..3 {
-                acc[c] += v * s[c];
+                px[c] = acc[c] as f64;
             }
         }
-        for c in 0..3 {
-            px[c] = acc[c] as f64;
-        }
-    }
+    });
     let m = (MAP - 1) as f64;
     let mut out = vec![0f64; MAP * MAP * 3];
-    for i in 0..MAP {
-        for j in 0..MAP {
+    par_rows(&mut out, MAP * 3, |i, row| {
+        for (j, px) in row.chunks_exact_mut(3).enumerate() {
             let (qx, qy) = (i as f64 / m, j as f64 / m);
             let r = qx.sqrt();
             let (x, y) = compress_xy(1.0 - r, qy * r, wxy, &locus);
-            let v = bilinear(&raw, tri2quad(x, y));
-            out[(i * MAP + j) * 3..][..3].copy_from_slice(&v);
+            px.copy_from_slice(&bilinear(&raw, tri2quad(x, y)));
         }
-    }
+    });
     out
+}
+
+/// 按行分给多个线程, 结果与逐行顺序计算完全相同。
+fn par_rows<T: Send>(data: &mut [T], stride: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let rows = (data.len() / stride).div_ceil(threads);
+    std::thread::scope(|s| {
+        for (k, part) in data.chunks_mut(stride * rows).enumerate() {
+            let f = &f;
+            s.spawn(move || part.chunks_mut(stride).enumerate().for_each(|(i, row)| f(k * rows + i, row)));
+        }
+    });
 }
 
 /// 三染料层 -> 三通道积分。染料透过率可分离, 逐轴预计算后相乘,
@@ -245,41 +329,31 @@ fn spectral_lut(dye: &[f64], base: &[f64], lo: [f64; 3], hi: [f64; 3], weight: &
         .map(|(c, k)| (weight[k * 3 + c] * 10f64.powf(-base[k])) as f32)
         .collect();
     let mut out = vec![0f32; LUT * LUT * LUT * 4];
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-    let slab = LUT * LUT * 4;
-    std::thread::scope(|s| {
-        // z = 黄层 (B), y = 品红层 (G), x = 青层 (R), 与 Metal 3D 纹理布局一致
-        for (chunk_i, chunk) in out.chunks_mut(slab * LUT.div_ceil(threads)).enumerate() {
-            let (axis, w) = (&axis, &w);
-            s.spawn(move || {
-                for (dz, plane) in chunk.chunks_mut(slab).enumerate() {
-                    let z = chunk_i * LUT.div_ceil(threads) + dz;
-                    let tz = &axis[2][z * BANDS..][..BANDS];
-                    for y in 0..LUT {
-                        let ty = &axis[1][y * BANDS..][..BANDS];
-                        let mut zyw = [[0f32; BANDS]; 3];
-                        for c in 0..3 {
-                            for k in 0..BANDS {
-                                zyw[c][k] = tz[k] * ty[k] * w[c * BANDS + k];
-                            }
-                        }
-                        for x in 0..LUT {
-                            let tx = &axis[0][x * BANDS..][..BANDS];
-                            let px = &mut plane[(y * LUT + x) * 4..][..4];
-                            for c in 0..3 {
-                                let mut lanes = [0f32; 9];
-                                for (a, b) in tx.chunks_exact(9).zip(zyw[c].chunks_exact(9)) {
-                                    for l in 0..9 {
-                                        lanes[l] += a[l] * b[l];
-                                    }
-                                }
-                                px[c] = (lanes.iter().sum::<f32>() + 1e-10).log10();
-                            }
-                            px[3] = 1.0;
+    // z = 黄层 (B), y = 品红层 (G), x = 青层 (R), 与 Metal 3D 纹理布局一致
+    par_rows(&mut out, LUT * LUT * 4, |z, plane| {
+        let tz = &axis[2][z * BANDS..][..BANDS];
+        for y in 0..LUT {
+            let ty = &axis[1][y * BANDS..][..BANDS];
+            let mut zyw = [[0f32; BANDS]; 3];
+            for c in 0..3 {
+                for k in 0..BANDS {
+                    zyw[c][k] = tz[k] * ty[k] * w[c * BANDS + k];
+                }
+            }
+            for x in 0..LUT {
+                let tx = &axis[0][x * BANDS..][..BANDS];
+                let px = &mut plane[(y * LUT + x) * 4..][..4];
+                for c in 0..3 {
+                    let mut lanes = [0f32; 9];
+                    for (a, b) in tx.chunks_exact(9).zip(zyw[c].chunks_exact(9)) {
+                        for l in 0..9 {
+                            lanes[l] += a[l] * b[l];
                         }
                     }
+                    px[c] = (lanes.iter().sum::<f32>() + 1e-10).log10();
                 }
-            });
+                px[3] = 1.0;
+            }
         }
     });
     out
@@ -302,13 +376,12 @@ fn coupler_matrix(p: &Profile) -> [[f64; 3]; 3] {
     [[0.12, 0.12, 0.06], [0.08, 0.08, 0.06], [0.06, 0.06, 0.06]].map(|r: [f64; 3]| r.map(|v| v * k))
 }
 
-fn grain_table(d: &FilmData, film: &Profile, curves: &[f64], max: [f64; 3]) -> Vec<f32> {
+fn grain_table(film: &Profile, layers: &[f64], curves: &[f64], max: [f64; 3]) -> Vec<f32> {
     // 泊松-二项颗粒模型的解析方差: Var = Σ_层 Dmax·D·(1-p·u)/n, n ∝ 像素面积
     const AREA: f64 = 0.2;
     const SCALE: [f64; 3] = [1.6, 1.6, 3.2];
     const LAYER: [f64; 3] = [2.0, 1.0, 0.5];
     const UNIFORMITY: [f64; 3] = [0.97, 0.99, 0.97];
-    let layers = f64s(d.need(&format!("{}.layers", film.id)));
     let n = curves.len() / 3;
     let lay_max = |l: usize, c: usize| (0..n).map(|i| layers[(i * 3 + l) * 3 + c]).fold(0.0, f64::max);
     table4(CURVE, |i, c| {
@@ -334,11 +407,15 @@ fn grain_table(d: &FilmData, film: &Profile, curves: &[f64], max: [f64; 3]) -> V
 }
 
 impl FilmTables {
-    /// `paper` 为空时直接扫描胶片 (反转片)。负片必须给相纸。
+    /// 印相时负片必须给相纸, 反转片不用相纸。扫描与观片台忽略相纸。
     pub fn build(film: &str, paper: Option<&str>, prm: FilmParams) -> Option<FilmTables> {
         let d = FilmData::get();
         let film = d.profile(film).filter(|p| !p.paper)?;
+        let scanner = (prm.output == SCAN).then(|| &SCANNERS[(prm.scanner as usize).min(SCANNERS.len() - 1)]);
+        let [least, most] = process::range(film);
+        let push = prm.push.clamp(least, most) as f64;
         let paper = match paper {
+            _ if prm.output != PRINT => None,
             Some(id) if !film.positive => Some(d.profile(id).filter(|p| p.paper)?),
             None if !film.positive => return None,
             _ => None,
@@ -353,7 +430,15 @@ impl FilmTables {
         let curves_raw = f64s(d.need(&format!("{}.curves", film.id)));
         let n = log_e.len();
         let min: [f64; 3] = std::array::from_fn(|c| (0..n).map(|i| curves_raw[i * 3 + c]).fold(f64::MAX, f64::min));
-        let curves: Vec<f64> = curves_raw.iter().enumerate().map(|(i, v)| v - min[i % 3]).collect();
+        let mut curves: Vec<f64> = curves_raw.iter().enumerate().map(|(i, v)| v - min[i % 3]).collect();
+        let mut layers = f64s(d.need(&format!("{}.layers", film.id)));
+        let normal = curves.clone();
+        let mut mid_curves = curves_raw;
+        if push != 0.0 {
+            curves = process::develop(&log_e, &curves, 3, push, film.positive);
+            layers = process::develop(&log_e, &layers, 9, push, film.positive);
+            mid_curves = curves.clone();
+        }
         let max: [f64; 3] = std::array::from_fn(|c| (0..n).map(|i| curves[i * 3 + c]).fold(0.0, f64::max));
 
         let coup = coupler_matrix(film).map(|r| r.map(|v| v * prm.couplers.clamp(0.0, 2.0) as f64));
@@ -373,15 +458,16 @@ impl FilmTables {
 
         let dye = f64s(d.need(&format!("{}.dye", film.id)));
         let base = f64s(d.need(&format!("{}.base", film.id)));
-        let mut mid = MidGray { curves: curves_raw, log_e: log_e.clone(), dye: dye.clone(), base: base.clone(), print: vec![] };
+        let mut mid = MidGray { curves: mid_curves, log_e: log_e.clone(), dye: dye.clone(), base: base.clone(), print: vec![], mix: scan::IDENTITY };
+        let gray_e = expose(&rgb_to_xyz.map(|r| r.map(|v| v as f32)).concat(), &map, [0.184; 3]).map(|v| (v.max(0.0) + 1e-10).log10());
         let lo = [-GRAIN_DMIN; 3];
-        let scan = |p: &Profile| -> (Vec<f64>, [f64; 3]) {
+        let view = |p: &Profile| -> (Vec<f64>, [f64; 3]) {
             let ill = f64s(d.need(&format!("ill.{}", p.viewing)));
             let y: f64 = (0..BANDS).map(|k| ill[k] * cmf[k * 3 + 1]).sum();
             ((0..BANDS * 3).map(|i| ill[i / 3] * cmf[i] / y).collect(), white(&ill, &cmf))
         };
 
-        let (mut lut1, mut paper_curve) = (vec![0f32; LUT * LUT * LUT * 4], vec![0f32; CURVE * 4]);
+        let (mut lut1, mut paper_curve) = (Arc::new(vec![]), vec![0f32; CURVE * 4]);
         let (mut paper_log_e, mut paper_max) = ([0f32; 2], [0f32; 3]);
         let (lut2, view_white);
         if let Some(paper) = paper {
@@ -397,7 +483,15 @@ impl FilmTables {
                     lamp[k] * f * sens[i]
                 })
                 .collect();
-            lut1 = spectral_lut(&dye, &base, lo, max, &mid.print);
+            if push != 0.0 {
+                // 推冲改变了各层密度, 像冲印店那样重新配平滤色, 让中间灰保持原来的颜色
+                let gray = |curves: &[f64]| mid.integrate(std::array::from_fn(|c| interp(gray_e[c], &mid.log_e, |i| curves[i * 3 + c])), &mid.print);
+                let (was, now) = (gray(&normal), gray(&mid.curves));
+                for (i, v) in mid.print.iter_mut().enumerate() { *v *= was[i % 3] / now[i % 3] }
+            }
+            // 键用取整前的浮点位, 任何改动都算新表
+            let key = format!("print/{}/{:x}/{}/{:x}/{:x}", film.id, push.to_bits(), paper.id, prm.m_shift.to_bits(), prm.y_shift.to_bits());
+            lut1 = LUTS.get(key, 12, || spectral_lut(&dye, &base, lo, max, &mid.print));
 
             let model = f64s(d.need(&format!("{}.model", paper.id)));
             let layers = model.len() / 9;
@@ -417,18 +511,51 @@ impl FilmTables {
             paper_curve = table4(CURVE, |i, c| sum_layers(p0 + (p1 - p0) * i as f64 / (CURVE - 1) as f64, c));
             let pmax: [f64; 3] = std::array::from_fn(|c| (0..CURVE).map(|i| paper_curve[i * 4 + c] as f64).fold(0.0, f64::max));
             paper_max = pmax.map(|v| v as f32);
-            let (w, wh) = scan(paper);
-            lut2 = spectral_lut(
-                &f64s(d.need(&format!("{}.dye", paper.id))),
-                &f64s(d.need(&format!("{}.base", paper.id))),
-                [0.0; 3],
-                pmax,
-                &w,
-            );
+            let (w, wh) = view(paper);
+            lut2 = LUTS.get(format!("scan/{}/{:x}", paper.id, g.to_bits()), 12, || {
+                spectral_lut(&f64s(d.need(&format!("{}.dye", paper.id))), &f64s(d.need(&format!("{}.base", paper.id))), [0.0; 3], pmax, &w)
+            });
             view_white = wh;
+        } else if let Some(s) = scanner.filter(|_| !film.positive) {
+            // 扫描仪按中间灰逐通道平衡, 顺带去掉橙色片基
+            let mut w = s.weights(&f64s(d.need("wavelengths")));
+            let dens = couple(gray_e, &film_curve, &film_curve0, &coup.concat().iter().map(|v| *v as f32).collect::<Vec<_>>(), max.map(|v| v as f32), false, [e0 as f32, e1 as f32]);
+            let through = mid.integrate(dens, &w);
+            // 校色与放大机滤色同向, 单位同为 0.01 密度; 减去按亮度系数加权的平均, 只改颜色不改明暗
+            let (m, y) = (prm.m_shift as f64, prm.y_shift as f64);
+            let shift = [0.0, m, y].map(|v| v - (0.7152 * m + 0.0722 * y));
+            for (i, v) in w.iter_mut().enumerate() { *v /= through[i % 3] }
+            // 灰平衡经过偶联剂, 所以偶联剂也要进键
+            let key = format!("digitize/{}/{:x}/{}/{:x}/{:x}/{:x}", film.id, push.to_bits(), s.id, prm.couplers.to_bits(), prm.m_shift.to_bits(), prm.y_shift.to_bits());
+            lut1 = LUTS.get(key, 12, || {
+                let mut lut = spectral_lut(&dye, &base, lo, max, &w);
+                for px in lut.chunks_exact_mut(4) {
+                    let v = apply(&s.mix, std::array::from_fn(|c| px[c] as f64));
+                    for c in 0..3 { px[c] = (v[c] - shift[c] / 100.0) as f32 }
+                }
+                lut
+            });
+            (mid.print, mid.mix) = (w, s.mix);
+            let g = prm.paper_gamma.clamp(0.4, 2.5) as f64;
+            let (p0, p1) = (-3.5, 2.0);
+            paper_log_e = [p0 as f32, p1 as f32];
+            paper_curve = table4(CURVE, |i, _| s.tone(p0 + (p1 - p0) * i as f64 / (CURVE - 1) as f64, g));
+            paper_max = [s.black as f32; 3];
+            lut2 = LUTS.get(format!("encode/{:x}", s.black.to_bits()), 12, || scan::encode_lut(s.black));
+            view_white = D65;
         } else {
-            let (w, wh) = scan(film);
-            lut2 = spectral_lut(&dye, &base, lo, max, &w);
+            let (w, wh) = view(film);
+            // 扫描反转片按色度目标校色, 结果与直接观看相同, 只是最深处受扫描仪动态范围限制
+            let flare = scanner.filter(|s| s.range > 0.0).map_or(0.0, |s| 10f64.powf(-s.range));
+            lut2 = LUTS.get(format!("view/{}/{:x}/{:x}", film.id, push.to_bits(), flare.to_bits()), 12, || {
+                let mut lut = spectral_lut(&dye, &base, lo, max, &w);
+                if flare > 0.0 {
+                    for px in lut.chunks_exact_mut(4) {
+                        for c in 0..3 { px[c] = (10f64.powf(px[c] as f64) + flare * wh[c]).log10() as f32 }
+                    }
+                }
+                lut
+            });
             view_white = wh;
         }
         let xyz_to_rgb = mul(&inverse(&REC2020_TO_XYZ), &adapt(&CAT02, view_white, D65));
@@ -449,10 +576,11 @@ impl FilmTables {
             couplers: flat(&coup),
             density_max: max.map(|v| v as f32),
             positive: film.positive,
-            grain: grain_table(d, film, &curves, max),
+            grain: PER_FILM.get(format!("grain/{}/{:x}", film.id, push.to_bits()), 64, || grain_table(film, &layers, &curves, max)),
             halation,
             halation_sigma_um: if still { 65.0 } else { 50.0 },
-            has_paper: paper.is_some(),
+            has_paper: !lut1.is_empty(),
+            scan_sigma_um: scanner.map_or([0.0; 2], |s| s.sigma),
             lut1,
             paper_curve,
             paper_log_e,
@@ -475,46 +603,27 @@ impl FilmTables {
             let e = (raw[c].max(0.0) + 1e-10).log10() + film_ev as f64 * std::f64::consts::LOG10_2;
             dens[c] = interp(e, &m.log_e, |i| m.curves[i * 3 + c]);
         }
-        let mut acc = [0f64; 3];
-        for k in 0..BANDS {
-            let t = 10f64.powf(-(m.base[k] + (0..3).map(|c| dens[c] * m.dye[k * 3 + c]).sum::<f64>()));
-            for c in 0..3 {
-                acc[c] += t * m.print[k * 3 + c];
-            }
-        }
-        -(acc.iter().map(|v| v.max(1e-10).log10()).sum::<f64>() / 3.0) as f32
+        let acc = m.integrate(dens, &m.print);
+        -(apply(&m.mix, acc.map(|v| v.max(1e-10).log10())).iter().sum::<f64>() / 3.0) as f32
     }
 
-    fn expose(&self, rgb: [f64; 3]) -> [f64; 3] {
-        let m = &self.rgb_to_xyz;
-        let xyz: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| m[i * 3 + j] as f64 * rgb[j]).sum());
-        let b: f64 = xyz.iter().sum();
-        let (u, v) = tri2quad(xyz[0] / b.max(1e-10), xyz[1] / b.max(1e-10));
-        let s = (MAP - 1) as f64;
-        let (fi, fj) = (u * s, v * s);
-        let (i, j) = ((fi as usize).min(MAP - 2), (fj as usize).min(MAP - 2));
-        let (a, w) = (fi - i as f64, fj - j as f64);
-        std::array::from_fn(|c| {
-            let g = |i: usize, j: usize| self.exposure_map[(i * MAP + j) * 4 + c] as f64;
-            b * ((g(i, j) * (1.0 - w) + g(i, j + 1) * w) * (1.0 - a) + (g(i + 1, j) * (1.0 - w) + g(i + 1, j + 1) * w) * a)
-        })
+    fn expose(&self, rgb: [f64; 3]) -> [f64; 3] { expose(&self.rgb_to_xyz, &self.exposure_map, rgb) }
+
+    /// 印到相纸上或被扫描仪读到的三通道光量 (log10, 相对中间灰)
+    pub fn scanned(&self, rgb: [f64; 3]) -> [f64; 3] {
+        let (lo, cmy) = (-GRAIN_DMIN, self.develop(rgb, 0.0));
+        trilinear(&self.lut1, std::array::from_fn(|c| (cmy[c] - lo) / (self.density_max[c] as f64 - lo)))
+    }
+
+    /// 显影后的三层染料密度
+    fn develop(&self, rgb: [f64; 3], film_ev: f32) -> [f64; 3] {
+        let raw = self.expose(rgb).map(|v| (v * 2f64.powf(film_ev as f64)).max(0.0) + 1e-10).map(f64::log10);
+        couple(raw, &self.film_curve, &self.film_curve0, &self.couplers, self.density_max, self.positive, self.log_e)
     }
 
     /// CPU 参考实现, 与 Shaders/Film.metal 逐步对应 (无空间效应与颗粒)。
     pub fn eval(&self, rgb: [f64; 3], film_ev: f32, print_ev: f32) -> [f64; 3] {
-        let curve = |t: &[f32], c: usize, x: f64, r: [f32; 2]| {
-            let f = ((x - r[0] as f64) / (r[1] - r[0]) as f64).clamp(0.0, 1.0) * (CURVE - 1) as f64;
-            let i = (f as usize).min(CURVE - 2);
-            let a = f - i as f64;
-            t[i * 4 + c] as f64 * (1.0 - a) + t[i * 4 + 4 + c] as f64 * a
-        };
-        let raw = self.expose(rgb).map(|v| (v * 2f64.powf(film_ev as f64)).max(0.0) + 1e-10).map(f64::log10);
-        let d: [f64; 3] = std::array::from_fn(|c| curve(&self.film_curve, c, raw[c], self.log_e));
-        let silver: [f64; 3] = std::array::from_fn(|c| if self.positive { self.density_max[c] as f64 - d[c] } else { d[c] });
-        let mut cmy: [f64; 3] = std::array::from_fn(|c| {
-            let e = raw[c] - (0..3).map(|k| silver[k] * self.couplers[k * 3 + c] as f64).sum::<f64>();
-            curve(&self.film_curve0, c, e, self.log_e)
-        });
+        let mut cmy = self.develop(rgb, film_ev);
         let (mut lo, mut hi) = (-GRAIN_DMIN, self.density_max);
         if self.has_paper {
             let e = trilinear(&self.lut1, std::array::from_fn(|c| (cmy[c] - lo) / (hi[c] as f64 - lo)));
@@ -525,6 +634,23 @@ impl FilmTables {
         let xyz = trilinear(&self.lut2, std::array::from_fn(|c| (cmy[c] - lo) / (hi[c] as f64 - lo))).map(|v| 10f64.powf(v));
         std::array::from_fn(|i| (0..3).map(|j| self.xyz_to_rgb[i * 3 + j] as f64 * xyz[j]).sum())
     }
+}
+
+/// 密度曲线加偶联剂抑制 (不含扩散)。raw 为 log10 曝光
+fn couple(raw: [f64; 3], film: &[f32], film0: &[f32], couplers: &[f32], max: [f32; 3], positive: bool, log_e: [f32; 2]) -> [f64; 3] {
+    let d: [f64; 3] = std::array::from_fn(|c| curve(film, c, raw[c], log_e));
+    let silver: [f64; 3] = std::array::from_fn(|c| if positive { max[c] as f64 - d[c] } else { d[c] });
+    std::array::from_fn(|c| {
+        let e = raw[c] - (0..3).map(|k| silver[k] * couplers[k * 3 + c] as f64).sum::<f64>();
+        curve(film0, c, e, log_e)
+    })
+}
+
+fn curve(t: &[f32], c: usize, x: f64, r: [f32; 2]) -> f64 {
+    let f = ((x - r[0] as f64) / (r[1] - r[0]) as f64).clamp(0.0, 1.0) * (CURVE - 1) as f64;
+    let i = (f as usize).min(CURVE - 2);
+    let a = f - i as f64;
+    t[i * 4 + c] as f64 * (1.0 - a) + t[i * 4 + 4 + c] as f64 * a
 }
 
 fn trilinear(lut: &[f32], p: [f64; 3]) -> [f64; 3] {

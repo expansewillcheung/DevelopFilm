@@ -19,6 +19,11 @@ import Vision
         Task(priority: .utility) { await loop() }
     }
 
+    /// 硬盘接上后, 之前读不到的照片自动补分析
+    func retryUnreachable() async {
+        if let n = try? await Catalog.shared.requeueReachable(), n > 0 { start() }
+    }
+
     private func loop() async {
         var worked = false
         repeat {
@@ -71,18 +76,34 @@ import Vision
     private nonisolated static func process(_ p: Catalog.Pending) async -> Bool {
         let url = URL(fileURLWithPath: p.path)
         // 上两次都在分析这张时退出, 多半是它让系统框架崩溃
-        guard CrashGuard.shared.enter(p.id) else { return (try? await Catalog.shared.skipAnalysis(p.id)) != nil }
+        guard CrashGuard.shared.enter(p.id) else { return (try? await Catalog.shared.skipAnalysis(p.id, missing: false)) != nil }
         defer { CrashGuard.shared.leave(p.id) }
         do {
-            var made = ImageSupport.thumbnail(url, pixel: 1600, embedded: p.raw)
-            // 少数机型只内嵌很小的预览, 会被误判为模糊
-            if p.raw, made.map({ max($0.width, $0.height) < 1000 }) ?? true { made = ImageSupport.thumbnail(url, pixel: 1600, embedded: false) ?? made }
-            guard let image = made else { throw CatalogError(message: "无法读取") }
+            guard let image = PhotoAnalyzer.input(url, raw: p.raw) else { throw CatalogError(message: "无法读取") }
             try await Catalog.shared.saveAnalysis(await PhotoAnalyzer.analyze(image, id: p.id))
             return true
         } catch {
-            return (try? await Catalog.shared.skipAnalysis(p.id)) != nil
+            // 硬盘没接或文件被移走不等于照片不好, 以后再试
+            let missing = !FileManager.default.isReadableFile(atPath: p.path)
+            return (try? await Catalog.shared.skipAnalysis(p.id, missing: missing)) != nil
         }
+    }
+}
+
+/// 设置里显示的分析状态
+struct AnalysisStatus: Equatable {
+    let text: String
+    let notes: [String]
+
+    /// live: 正在分析时队列里的剩余张数。没有在分析时以图库为准: 暂停期间导入的照片队列并不知道
+    init(_ counts: LibraryCounts?, live: Int?, paused: Bool) {
+        let c = counts ?? LibraryCounts(), pending = live ?? c.pending
+        var notes: [String] = []
+        if c.unreachable > 0 { notes.append("\(c.unreachable) 张读不到: 原文件不在原来的位置, 或所在的硬盘没有连接。硬盘接上后会自动补分析。") }
+        if c.damaged > 0 { notes.append("\(c.damaged) 张无法分析: 文件可能已损坏。「重新分析全部照片」会再试一次。") }
+        self.notes = notes
+        text = pending > 0 ? (paused ? "已暂停, 剩余 \(pending) 张" : live != nil ? "分析中, 剩余 \(pending) 张" : "还有 \(pending) 张等待分析")
+            : notes.isEmpty ? "全部照片已分析" : "其余照片已分析"
     }
 }
 
@@ -111,6 +132,14 @@ final class CrashGuard: @unchecked Sendable {
 }
 
 enum PhotoAnalyzer {
+    /// 分析用的图: 长边 1600, 已摆正
+    static func input(_ url: URL, raw: Bool) -> CGImage? {
+        let made = ImageSupport.thumbnail(url, pixel: 1600, embedded: raw)
+        // 少数机型只内嵌很小的预览, 会被误判为模糊
+        if raw, made.map({ max($0.width, $0.height) < 1000 }) ?? true { return ImageSupport.thumbnail(url, pixel: 1600, embedded: false) ?? made }
+        return made
+    }
+
     static func analyze(_ image: CGImage, id: Int64) async -> [String: Any] {
         let handler = ImageRequestHandler(image)
         async let faces = FaceAnalyzer.analyze(image, handler: handler)
@@ -120,6 +149,7 @@ enum PhotoAnalyzer {
         // 没有神经引擎时这个请求会在 Vision 内部直接中止进程, 无法用 try 捕获, 只能事先避开
         async let smudge = ImageSupport.hasNeuralEngine ? try? await handler.perform(DetectLensSmudgeRequest()) : nil
         let found = await faces
+        FaceTrace.current?.faces = found
 
         // 清晰度: 有人脸看双眼一带, 否则取 3×3 分区里最清楚的一格 (主体未必居中, 浅景深也不误判)
         let eyes = found.map { f -> CGRect in
@@ -128,9 +158,12 @@ enum PhotoAnalyzer {
                 .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
         }.map { $0.isNull ? CGRect(x: 0, y: 0, width: 1, height: 1) : $0 }
         let grid = (0..<9).map { CGRect(x: Double($0 % 3) / 3, y: Double($0 / 3) / 3, width: 1.0 / 3, height: 1.0 / 3) }
-        let sharp = await Renderer.shared.sharpness(of: image, regions: eyes + grid)
-        let ok = sharp.count == eyes.count + 9
+        let measured = await Renderer.shared.focus(of: image, regions: eyes + grid)
+        let ok = measured != nil // 计算失败不等于照片模糊
+        let sharp = (measured ?? []).map { $0 ?? 0 }
         let whole = ok ? sharp.suffix(9).max() ?? 0 : 0.5
+        // 每一格都量不出来: 缩小后仍有明显轮廓的是失焦, 连轮廓也没有的 (雾、晴空、纯色) 无从判断
+        let featureless = ok && measured!.suffix(9).allSatisfy { $0 == nil } && !hasOutlines(image)
 
         var faceItems: [[String: Any]] = []
         for (i, f) in found.enumerated() {
@@ -146,10 +179,31 @@ enum PhotoAnalyzer {
         let l = await look
         let tags = (await classes ?? []).filter { $0.confidence > 0.3 && $0.hasMinimumPrecision(0.7, forRecall: 0.01) }.sorted { $0.confidence > $1.confidence }.prefix(8)
         let metrics: [String: Any] = [
-            "sharp": Double(whole), "aesthetic": Double(l?.overallScore ?? 0), "utility": l?.isUtility ?? false, "smudge": Double((await smudge)?.confidence ?? 0),
+            "sharp": Double(whole), "featureless": featureless, "aesthetic": Double(l?.overallScore ?? 0), "utility": l?.isUtility ?? false, "smudge": Double((await smudge)?.confidence ?? 0),
             "clip_high": Double(light.high), "clip_low": Double(light.low), "ev": Double(light.ev),
         ]
-        return ["id": id, "metrics": metrics, "faces": faceItems, "tags": tags.map { [$0.identifier, Double($0.confidence)] as [Any] }, "print": (await print)?.floats.base64 ?? ""]
+        return ["id": id, "metrics": metrics, "faces": faceItems, "model": await FaceEmbedder.shared.effectiveModel, "tags": tags.map { [$0.identifier, Double($0.confidence)] as [Any] }, "print": (await print)?.floats.base64 ?? ""]
+    }
+
+    /// 缩小到 1/8 后是否还有轮廓。失焦只抹掉细节, 大的明暗交界缩小后又会变得陡峭;
+    /// 雾和天空的明暗变化平缓, 缩小后仍然平缓。
+    /// 门槛高于原尺寸的 0.03: 反差低到原尺寸看不见的清晰边缘, 在这里也不能算作失焦的证据。
+    private static func hasOutlines(_ image: CGImage) -> Bool {
+        let (w, h) = (image.width / 8, image.height / 8)
+        guard w > 2, h > 2, let c = ImageSupport.bitmap(w, h, ImageSupport.sRGB) else { return false }
+        c.interpolationQuality = .high
+        c.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        func luma(_ x: Int, _ y: Int) -> Float {
+            let q = p + y * c.bytesPerRow + x * 4
+            return (0.2126 * Float(q[0]) + 0.7152 * Float(q[1]) + 0.0722 * Float(q[2])) / 255
+        }
+        var n = 0
+        for y in 1..<h - 1 {
+            for x in 1..<w - 1 where hypot(luma(x + 1, y) - luma(x - 1, y), luma(x, y + 1) - luma(x, y - 1)) * 0.5 > 0.05 { n += 1 }
+        }
+        // 实测超过门槛的占比: 纯色、晴空、雾为 0, 大面积失焦的画面 2% 以上
+        return Double(n) > Double(w * h) * 0.005
     }
 
     private static func exposure(_ image: CGImage) -> (high: Float, low: Float, ev: Float) {

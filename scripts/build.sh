@@ -41,7 +41,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/"
 cp build/shaders/default.metallib "$APP/Contents/Resources/"
-cp LICENSE NOTICE.md core/data/SPEKTRAFILM_LICENSE.txt "$APP/Contents/Resources/"
+cp LICENSE NOTICE.md core/data/SPEKTRAFILM_LICENSE.txt core/data/CHANGELOG.txt "$APP/Contents/Resources/"
 cp app/Info.plist "$APP/Contents/"
 ICON=build/AppIcon.iconset
 mkdir -p "$ICON"

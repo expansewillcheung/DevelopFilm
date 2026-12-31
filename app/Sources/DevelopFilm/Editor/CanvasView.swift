@@ -41,6 +41,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
     private var lastDrag: CGPoint?
     private var isStroking = false
     private var isSpaceDown = false
+    private var isHoldingCompare = false
 
     init() {
         super.init(frame: .zero, device: Renderer.shared.device)
@@ -142,6 +143,13 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
         return CGPoint(x: p.x, y: bounds.height - p.y)
     }
 
+    /// 光标现在的位置; 不在画布上时为 nil
+    private var cursor: CGPoint? {
+        guard let window else { return nil }
+        let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        return bounds.contains(p) ? CGPoint(x: p.x, y: bounds.height - p.y) : nil
+    }
+
     private var isPanning: Bool { session?.tool == .pan || isSpaceDown }
 
     override func mouseDown(with e: NSEvent) {
@@ -153,7 +161,7 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
             if e.clickCount == 2 { return s.toggleZoom(at: p) }
             lastDrag = p
             if s.zoom > 1 { NSCursor.closedHand.set() }
-        } else {
+        } else if s.hasSource {
             isStroking = true
             s.beginStroke(at: p)
         }
@@ -231,25 +239,29 @@ final class CanvasNSView: MTKView, MTKViewDelegate {
               !(window.firstResponder is NSText) else { return false }
         let key = e.charactersIgnoringModifiers?.lowercased()
         if e.type == .keyUp { // 松开时不管修饰键, 避免卡在对比状态
-            if e.keyCode == 42 { s.setComparing(false); return true }
+            if e.keyCode == 42, isHoldingCompare { isHoldingCompare = false; s.setComparing(false); return true }
             if e.keyCode == 49, isSpaceDown { isSpaceDown = false; window.invalidateCursorRects(for: self); return true }
             return false
         }
-        guard e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        let plain = e.modifierFlags.intersection([.command, .control, .option]).isEmpty
+        if e.keyCode == 42 { isHoldingCompare = plain } // ⌘\ 是切换, 松开时不还原
+        guard plain else { return false }
         if e.keyCode == 42 { s.setComparing(true); return true }
-        if key == "z" { if !e.isARepeat { s.toggleZoom(at: s.pointer) }; return true }
+        if key == "z" { if !e.isARepeat { s.toggleZoom(at: cursor) }; return true }
         guard s.isEditing else { return false }
         let onCanvas = window.firstResponder === self
         switch e.keyCode {
         case 33 where s.tool != .pan: s.scaleBrush(1 / 1.12) // [
         case 30 where s.tool != .pan: s.scaleBrush(1.12) // ]
         case 53: // Esc: 先退出工具, 再退出编辑
-            if s.tool != .pan { s.tool = .pan } else if s.selectedMask != nil { s.selectedMask = nil } else { LibraryStore.shared.isEditing = false }
-        case 123 where onCanvas: LibraryStore.shared.step(-1)
-        case 124 where onCanvas: LibraryStore.shared.step(1)
+            if s.tool != .pan { s.tool = .pan } else if s.selectedMask != nil { s.selectedMask = nil } else if s.selectedLight != nil { s.selectedLight = nil } else { LibraryStore.shared.isEditing = false }
+        case 123 where onCanvas || s.loadError != nil: LibraryStore.shared.step(-1)
+        case 124 where onCanvas || s.loadError != nil: LibraryStore.shared.step(1)
         case 36 where onCanvas, 76 where onCanvas: LibraryStore.shared.isEditing = false
-        case 49 where onCanvas: if !isSpaceDown { isSpaceDown = true; window.invalidateCursorRects(for: self) }
-        case 51, 117: return s.deleteSelection()
+        case 49 where onCanvas || s.tool != .pan: if !isSpaceDown { isSpaceDown = true; window.invalidateCursorRects(for: self) }
+        case 51, 117:
+            if s.tab == .portrait, s.tool != .heal { return false } // 祛瑕点没有显示, 不能误删
+            return s.deleteSelection()
         default: return false
         }
         return true
