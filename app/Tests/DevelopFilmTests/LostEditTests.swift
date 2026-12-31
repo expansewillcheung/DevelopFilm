@@ -131,6 +131,47 @@ final class LostEditTests: LibraryTestCase {
         XCTAssertEqual(after[0].exposure, 1, "离开前要再存一次")
     }
 
+    func testOneFailureDoesNotStopUndo() async throws {
+        let ids = try await photos(3)
+        store.selection = Set(ids)
+        store.copiedEdit = exposure(1)
+        store.pasteEdit()
+        await batchDone()
+        try breakWrites([ids[0]])
+        store.undoManager.undo()
+        await eventually("告诉用户") { store.errorMessage != nil }
+        let after = try await settled(ids)
+        XCTAssertEqual(after.map(\.exposure), [1, 0, 0], "其余照样撤销")
+        XCTAssertTrue(store.errorMessage?.contains("1 张") == true, store.errorMessage ?? "")
+    }
+
+    func testOneFailureDoesNotStopSync() async throws {
+        let ids = try await photos(4)
+        let s = await open(ids[0], editing: true)
+        s.update("exposure") { $0.exposure = 1 }
+        s.endGesture()
+        await s.flush()?.value
+        store.selection = Set(ids)
+        try breakWrites([ids[1]])
+        s.syncToSelection()
+        await eventually("同步完成") { s.busy == nil }
+        let after = try await edits(ids)
+        XCTAssertEqual(after.map(\.exposure), [1, 0, 1, 1], "其余照样同步")
+        XCTAssertTrue(store.errorMessage?.contains("1 张") == true, store.errorMessage ?? "")
+        s.undo()
+        try await eventually("已同步的可撤销") { try await edits(ids).map(\.exposure) == [1, 0, 0, 0] }
+
+        // 撤销与重做时个别写不进去, 其余照样完成
+        store.errorMessage = nil
+        try repair()
+        try breakWrites([ids[2]])
+        s.redo()
+        await EditSession.waitForSaves()
+        let redone = try await edits(ids)
+        XCTAssertEqual(redone.map(\.exposure), [1, 0, 0, 1])
+        XCTAssertTrue(store.errorMessage?.contains("1 张") == true, store.errorMessage ?? "")
+    }
+
     /// 标记先改界面后写库; 写不进去时界面要退回真实状态
     func testFailedMarkFallsBackToTheLibrary() async throws {
         let ids = try await photos(2)

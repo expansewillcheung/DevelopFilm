@@ -252,12 +252,12 @@ final class EditSession {
         let previous = Self.saveChain
         Self.saveChain = Task.detached(priority: .userInitiated) {
             await previous?.value
-            do {
-                for x in s.synced {
-                    let e = side(x)
-                    try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [x.id])
-                }
-            } catch { await MainActor.run { LibraryStore.shared.present(error) } }
+            var failed: [Error] = []
+            for x in s.synced {
+                let e = side(x)
+                do { try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [x.id]) } catch { failed.append(error) }
+            }
+            if let e = CatalogError(failed) { await MainActor.run { LibraryStore.shared.present(e) } }
         }
     }
 
@@ -677,11 +677,13 @@ final class EditSession {
             defer { busy = nil }
             await Self.waitForSaves()
             var done: [(id: Int64, before: Edit, after: Edit)] = []
-            do {
-                for id in ids {
+            var failed: [Error] = []
+            for id in ids {
+                do {
                     if let r = try await Self.rewrite(id, { $0.applyingLook(of: look) }) { done.append((id, r.before, r.after)) }
-                }
-            } catch { LibraryStore.shared.present(error) }
+                } catch { failed.append(error) }
+            }
+            if let e = CatalogError(failed) { LibraryStore.shared.present(e) }
             guard !done.isEmpty else { return }
             // 中途失败时, 已改动的部分也能撤销
             guard isEditing, !closed else { return LibraryStore.shared.registerEditUndo("同步编辑", done.map { ($0.id, $0.before) }) }

@@ -511,6 +511,7 @@ final class LibraryStore {
         undoStep(name) { $0.restoreEdits(name, box) }
         change {
             await EditSession.waitForSaves()
+            var failed: [Error] = []
             for (id, e) in from.edits {
                 // 正打开的照片由会话改, 画面立即更新, 也不会被会话里的旧编辑覆盖回来
                 if let s = EditSession.current, s.assetID == id, s.isLoaded {
@@ -518,10 +519,13 @@ final class LibraryStore {
                     s.replace(e)
                     continue
                 }
-                let now = try await Catalog.shared.edit(for: id)
-                box.edits.append((id, now))
-                try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
+                do {
+                    let now = try await Catalog.shared.edit(for: id)
+                    box.edits.append((id, now))
+                    try await Catalog.shared.saveEdit(e.isNeutral ? nil : e, for: [id])
+                } catch { failed.append(error) }
             }
+            if let e = CatalogError(failed) { throw e }
         }
     }
 
@@ -631,6 +635,14 @@ final class LibraryStore {
             }
         }
         return true
+    }
+}
+
+extension CatalogError {
+    /// 逐张写入时个别失败: 说明有几张、为什么。没有失败时为 nil
+    init?(_ failed: [Error]) {
+        guard let e = failed.last else { return nil }
+        self.init(message: "\(failed.count) 张照片没能写入, 其余已完成。\n\n\(e.localizedDescription)")
     }
 }
 
