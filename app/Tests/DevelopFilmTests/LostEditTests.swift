@@ -130,4 +130,26 @@ final class LostEditTests: LibraryTestCase {
         await eventually("告诉用户") { store.errorMessage != nil }
         await eventually("退回") { store.cells[0].rating == 0 }
     }
+
+    // MARK: 退出
+
+    /// 不用 async: 退出是在事件处理里同步发生的, 主线程一直被占着
+    func testQuitWaitsForMarks() throws {
+        var ids: [Int64] = []
+        let ready = expectation(description: "导入")
+        Task { ids = try await photos(3); ready.fulfill() }
+        wait(for: [ready], timeout: 60)
+        guard ids.count == 3 else { return XCTFail("没有导入") }
+        for n in 1...3 { store.mark([ids[n - 1]], rating: n) }
+        EditSession.flushBlocking()
+
+        nonisolated(unsafe) var saved: [Int?] = []
+        let read = DispatchSemaphore(value: 0)
+        Task.detached { [ids] in
+            for id in ids { saved.append(try? await Catalog.shared.detail(id)?.rating) }
+            read.signal()
+        }
+        XCTAssertEqual(read.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(saved, [1, 2, 3])
+    }
 }

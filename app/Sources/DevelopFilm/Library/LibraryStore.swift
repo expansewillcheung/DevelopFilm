@@ -553,13 +553,22 @@ final class LibraryStore {
     /// 修改图库的操作按发起顺序逐个执行: 否则连按撤销与重做时, 后一步会读到前一步写了一半的结果
     func change(_ work: @escaping @MainActor () async throws -> Void) {
         let previous = changes
+        unfinished += 1
         changes = Task {
+            defer { unfinished -= 1 }
             await previous?.value
             do { try await work() } catch is CancellationError {} catch {
                 present(error)
                 await reload()
             }
         }
+    }
+
+    @ObservationIgnored private var unfinished = 0
+    /// 退出前等排队的标记、撤销等写完。它们要用主线程, 所以边等边转运行循环; 超时兜底防止退不出去
+    func finishChanges(within seconds: Double) {
+        let end = Date.now.addingTimeInterval(seconds)
+        while unfinished > 0, Date.now < end { RunLoop.current.run(mode: .default, before: min(end, Date.now.addingTimeInterval(0.02))) }
     }
 
     func present(_ error: Error) {
