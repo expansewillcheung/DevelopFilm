@@ -1,4 +1,4 @@
-//! 失败时必须报错、不能悄悄丢数据: 备份
+//! 失败时必须报错、不能悄悄丢数据: 备份、重新定位
 use dfcore::catalog::Catalog;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
@@ -28,4 +28,19 @@ fn backup_fails_when_library_is_gone() {
     let e = c.call(&json!({"op":"backup","to":to}).to_string()).expect_err("图库文件不在, 备份应报错");
     assert!(e.contains("找不到") && !e.starts_with("图库数据库文件损坏"), "{e}");
     assert!(!to.exists() && !p.exists());
+}
+
+/// 新位置其实是图库里另一张照片的文件, 只是大小写不同: 不能让两条记录指向同一个文件, 否则删一张会带走另一张
+#[test]
+fn relocate_never_shares_a_file_with_another_photo() {
+    let d = Dir::new();
+    let file = d.0.join("Trip/a.jpg");
+    std::fs::create_dir(d.0.join("Trip")).unwrap();
+    std::fs::write(&file, "x").unwrap();
+    let other = d.0.join("trip/a.jpg");
+    if !other.exists() { return } // 磁盘区分大小写, 不会有这个问题
+    let c = Catalog::open(&d.0.join("c.db")).unwrap();
+    call(&c, json!({"op":"import","items":[{"path":file,"name":"a.jpg"},{"path":"/gone/a.jpg","name":"a.jpg"}]}));
+    assert_eq!(call(&c, json!({"op":"relocate","items":[{"id":2,"path":other,"name":"a.jpg"}]})), 0);
+    assert_eq!(call(&c, json!({"op":"detail","id":2}))["path"], "/gone/a.jpg");
 }
