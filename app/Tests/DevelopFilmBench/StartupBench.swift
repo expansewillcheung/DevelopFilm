@@ -1,6 +1,7 @@
 @testable import DevelopFilm
 import Metal
 import SQLite3
+import SwiftUI
 import TestHarness
 import XCTest
 
@@ -178,5 +179,45 @@ final class StartupBench: XCTestCase {
             say("再清\(name): 占用, GPU", [footprint(), gpu()], "MB")
         }
         say("峰值", [peak()], "MB")
+    }
+
+    // MARK: 面板
+
+    /// 拖动滑块时, 每动一次界面要在主线程上重算多久。面板放在不显示的窗口里, 不抢焦点
+    func testPanels() async throws {
+        AnalysisQueue.shared.isPaused = true
+        let photo = Harness.root.appending(path: "testdata/derived"), one = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: photo, includingPropertiesForKeys: nil).first { $0.pathExtension == "jpg" })
+        _ = try await Importer.shared.importItems([one], mode: .reference) { _ in }
+        let cells = try await Catalog.shared.cells(AssetFilter()), id = try XCTUnwrap(cells.first?.id)
+        var film = Edit.neutral
+        film.film = .init()
+        try await Catalog.shared.saveEdit(film, for: [id])
+        for (name, tab) in [("调整", EditSession.Tab.adjust), ("胶片", .film)] {
+            let s = EditSession(assetID: id)
+            s.resize(CGSize(width: 1440, height: 960), scale: 2)
+            s.isEditing = true
+            s.tab = tab
+            s.open()
+            try await until("解码") { s.hasFrame && !s.isDecoding }
+            let view = NSHostingView(rootView: ScrollView {
+                VStack(alignment: .leading, spacing: 10) { if tab == .film { FilmPanel(session: s) } else { AdjustPanel(session: s) } }.padding(14)
+            }.frame(width: 310, height: 900))
+            let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 310, height: 900), styleMask: .borderless, backing: .buffered, defer: true)
+            w.isReleasedWhenClosed = false
+            w.contentView = view
+            view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .seconds(4)) // 胶片小样画完
+            var set: [Double] = [], layout: [Double] = []
+            for i in 0..<240 {
+                set.append(ms { s.update("bench") { if tab == .film { $0.film?.filmEV = sin(Float(i) / 20) + 0.001 } else { $0.exposure = sin(Float(i) / 20) + 0.001 } } })
+                layout.append(ms { view.layoutSubtreeIfNeeded(); view.displayIfNeeded() })
+                try await Task.sleep(for: .milliseconds(8))
+            }
+            set.sort(); layout.sort()
+            say("\(name)面板: 改值 中位/95%/最长", [set[120], set[228], set[239]])
+            say("\(name)面板: 重算 中位/95%/最长", [layout[120], layout[228], layout[239]])
+            s.close()
+            w.close()
+        }
     }
 }
