@@ -15,23 +15,16 @@ struct SettingsView: View {
 private struct GeneralSettings: View {
     @Bindable private var store = LibraryStore.shared
     @AppStorage("import.mode") private var mode = Importer.Mode.reference.rawValue
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Form {
             Picker("默认导入方式", selection: $mode) {
                 Text("保留在原位置").tag(Importer.Mode.reference.rawValue)
-                Text("复制到图库文件夹").tag(Importer.Mode.copy.rawValue)
+                Text("复制到照片文件夹").tag(Importer.Mode.copy.rawValue)
             }
             Toggle("标记后自动前往下一张", isOn: $store.autoAdvance)
-            Section("选片快捷键") {
-                LabeledContent("选中 / 淘汰 / 清除标记", value: "P / X / U")
-                LabeledContent("评分 / 清除评分", value: "1–5 / 0")
-                LabeledContent("收藏", value: "F")
-                LabeledContent("逐张 / 逐组", value: "← → / ↑ ↓")
-                LabeledContent("连拍只留这张", value: "K")
-                LabeledContent("并排对比 / 放大脸部", value: "G / Z")
-                LabeledContent("预览 / 打开编辑", value: "空格 / 回车")
-            }
+            Button("查看全部快捷键 (⌘/)") { openWindow(id: "shortcuts") }
         }
         .formStyle(.grouped)
     }
@@ -80,6 +73,7 @@ private struct StorageSettings: View {
     @State private var database: Int64 = 0
     @State private var busy: String?
     @State private var message = ""
+    @State private var failed = false
 
     var body: some View {
         Form {
@@ -120,27 +114,48 @@ private struct StorageSettings: View {
                 .fixedSize()
                 .disabled(backups.isEmpty)
                 Text("每天自动备份一次, 保留最近 4 天与最近 4 周的备份。备份包含编辑、评分、人物与相簿, 不含照片原文件。").font(.callout).foregroundStyle(.secondary)
-                Button("在访达中显示图库文件夹") { NSWorkspace.shared.activateFileViewerSelecting([Catalog.supportDirectory]) }
+                Button("在访达中显示数据文件夹") { NSWorkspace.shared.activateFileViewerSelecting([Catalog.supportDirectory]) }
+                    .help("存放图库数据库与备份, 不含照片原文件")
             }
-            if let busy { HStack { ProgressView().controlSize(.small); Text(busy) } }
-            else if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
         }
         .formStyle(.grouped)
         .disabled(busy != nil)
+        .safeAreaInset(edge: .bottom, spacing: 0) { status } // 固定在底部, 不用滚动就能看到结果
         .task { await refresh() }
         .alert("恢复到这份备份?", isPresented: present($restoring), presenting: restoring) { b in
             Button("恢复并退出") {
-                do { try LibraryBackup.scheduleRestore(b); NSApp.terminate(nil) } catch { message = "失败: \(error.localizedDescription)" }
+                do { try LibraryBackup.scheduleRestore(b); NSApp.terminate(nil) } catch { fail(error) }
             }
             Button("取消", role: .cancel) {}
         } message: { _ in Text("DevelopFilm 会退出, 重新打开后生效。当前图库会改名保留, 不会删除。") }
     }
 
+    @ViewBuilder private var status: some View {
+        if busy != nil || !message.isEmpty {
+            HStack {
+                if let busy {
+                    ProgressView().controlSize(.small)
+                    Text(busy)
+                } else if failed {
+                    Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).textSelection(.enabled)
+                } else {
+                    Text(message).foregroundStyle(.secondary)
+                }
+            }
+            .font(.callout)
+            .frame(maxWidth: .infinity)
+            .padding(10)
+            .background(.bar)
+        }
+    }
+
+    private func fail(_ error: Error) { (message, failed) = ("失败: \(error.localizedDescription)", true) }
+
     private func run(_ title: String, _ work: @escaping @MainActor () async throws -> Void) {
         busy = title
-        message = ""
+        (message, failed) = ("", false)
         Task {
-            do { try await work() } catch { message = "失败: \(error.localizedDescription)" }
+            do { try await work() } catch { fail(error) }
             await refresh()
             busy = nil
         }

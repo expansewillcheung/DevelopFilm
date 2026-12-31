@@ -8,6 +8,7 @@ struct SliderRow: View {
     private let neutral: Float
     private let format: FloatingPointFormatStyle<Float>
     @FocusState private var isFocused: Bool
+    @FocusState private var isTyping: Bool
     /// 创建时的取值。界面只读它: 在 body 里读 binding 会订阅整个编辑模型, 任何滑块一动全部重算
     private let current: Float
     private var owner: ObjectIdentifier?
@@ -50,6 +51,11 @@ struct SliderRow: View {
                     .monospacedDigit()
                     .foregroundStyle(isModified ? .primary : .secondary)
                     .frame(width: 56)
+                    .focused($isTyping)
+                    .onSubmit { // 回车后离开输入框, 单键快捷键与 ⌘Z 才不会被它接走
+                        isTyping = false
+                        Task { isFocused = true }
+                    }
             }
             Slider(value: clamped, in: range, neutralValue: min(max(neutral, range.lowerBound), range.upperBound)) {
                 Text(title)

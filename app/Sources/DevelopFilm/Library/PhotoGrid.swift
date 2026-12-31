@@ -212,10 +212,20 @@ struct PhotoGrid: NSViewRepresentable {
             store.openAsset = cells[index].id
         }
 
+        /// 打开、编辑、拷贝编辑等只对一张起作用的命令以焦点为准: 右键点在哪张就是哪张, 选区不变
+        func focus(_ index: Int) {
+            guard cells.indices.contains(index) else { return }
+            focused = cells[index].id
+            if store.focused != focused { store.focused = focused }
+        }
+
         func menu() -> NSMenu {
             let menu = NSMenu()
-            func add(_ title: String, _ symbol: String, to m: NSMenu? = nil, _ action: @escaping @MainActor () -> Void) {
+            menu.autoenablesItems = false
+            // 快捷键与菜单栏一致。这个菜单不在菜单栏里, 收起时不响应按键, 不会执行两次
+            func add(_ title: String, _ symbol: String, to m: NSMenu? = nil, key: String = "", _ modifiers: NSEvent.ModifierFlags = .command, enabled: Bool = true, _ action: @escaping @MainActor () -> Void) {
                 let i = ActionItem(title: title, handler: action)
+                (i.keyEquivalent, i.keyEquivalentModifierMask, i.isEnabled) = (key, modifiers, enabled)
                 i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
                 (m ?? menu).addItem(i)
             }
@@ -230,19 +240,23 @@ struct PhotoGrid: NSViewRepresentable {
             let s = store
             if s.filter.scope == .trash {
                 add("恢复", "arrow.uturn.backward") { s.trash(restore: true) }
-                add("在访达中显示", "folder") { s.revealInFinder() }
+                add("在访达中显示", "folder", key: "r", [.command, .shift]) { s.revealInFinder() }
+                menu.addItem(.separator())
+                add("删除…", "trash.slash") { s.askToDelete() }
                 return menu
             }
-            add("打开", "photo") { if let f = s.focused { s.openAsset = f } }
-            add("编辑", "slider.horizontal.3") { if let f = s.focused { s.openAsset = f; s.isEditing = true } }
+            let chosen = s.targets.compactMap { s.cell($0) }
+            let idle = s.batch == nil // 批处理一次只能跑一个
+            add("打开", "photo", key: "o") { if let f = s.focused { s.openAsset = f } }
+            add("编辑", "slider.horizontal.3", key: "d") { if let f = s.focused { s.openAsset = f; s.isEditing = true } }
             menu.addItem(.separator())
-            add("选中", "flag.fill") { s.mark(flag: .pick) }
-            add("淘汰", "xmark") { s.mark(flag: .reject) }
-            add("清除标记", "flag.slash") { s.mark(flag: Flag.none) }
-            add("收藏 / 取消收藏", "heart") { s.toggleFavorite() }
+            add("选中 (P)", "flag.fill") { s.mark(flag: .pick) }
+            add("淘汰 (X)", "xmark") { s.mark(flag: .reject) }
+            add("清除标记 (U)", "flag.slash") { s.mark(flag: Flag.none) }
+            add("收藏 / 取消收藏 (F)", "heart") { s.toggleFavorite() }
             let rating = submenu("评分", "star")
             for n in 0...5 { add(n == 0 ? "无评分" : String(repeating: "★", count: n), n == 0 ? "star.slash" : "star.fill", to: rating) { s.mark(rating: n) } }
-            add("接受所选的 AI 建议", "sparkles") { s.acceptSuggestions(s.targets) }
+            add("接受所选的 AI 建议", "sparkles", enabled: chosen.contains { $0.flag == .none && $0.suggestion != .none }) { s.acceptSuggestions(s.targets) }
             menu.addItem(.separator())
             let album = submenu("添加到相簿", "rectangle.stack.badge.plus")
             for a in s.albums { add(a.name, "rectangle.stack", to: album) { s.add(s.targets, toAlbum: a.id) } }
@@ -252,16 +266,16 @@ struct PhotoGrid: NSViewRepresentable {
             if case .person = s.filter.scope { add("不是此人, 移出", "person.crop.circle.badge.minus") { s.removeFromPerson() } }
             add("更正人脸…", "person.crop.circle.badge.questionmark") { s.correctFaces() }
             menu.addItem(.separator())
-            add("自动调整", "wand.and.stars") { s.autoAdjust(beauty: false) }
-            add("自动美颜", "face.smiling") { s.autoAdjust(beauty: true) }
-            add("拷贝编辑", "doc.on.doc") { s.copyEdit() }
-            if s.copiedEdit != nil { add("粘贴编辑", "doc.on.clipboard") { s.pasteEdit() } }
-            add("还原编辑", "arrow.counterclockwise") { s.resetEdits() }
+            add("自动调整", "wand.and.stars", key: "e", enabled: idle) { s.autoAdjust(beauty: false) }
+            add("自动美颜", "face.smiling", key: "b", [.command, .shift], enabled: idle) { s.autoAdjust(beauty: true) }
+            add("拷贝编辑", "doc.on.doc", key: "c", [.command, .shift]) { s.copyEdit() }
+            if s.copiedEdit != nil { add("粘贴编辑", "doc.on.clipboard", key: "v", [.command, .shift], enabled: idle) { s.pasteEdit() } }
+            add("还原编辑", "arrow.counterclockwise", key: "r", [.command, .option], enabled: idle && chosen.contains { $0.isEdited }) { s.resetEdits() }
             menu.addItem(.separator())
-            add("导出…", "square.and.arrow.up") { s.showExport = true }
-            add("在访达中显示", "folder") { s.revealInFinder() }
+            add("导出…", "square.and.arrow.up", key: "e", [.command, .shift]) { s.showExport = true }
+            add("在访达中显示", "folder", key: "r", [.command, .shift]) { s.revealInFinder() }
             menu.addItem(.separator())
-            add("移到废纸篓", "trash") { s.trash() }
+            add("移到废纸篓", "trash", key: "\u{8}") { s.trash() }
             return menu
         }
     }
@@ -305,6 +319,7 @@ final class GridView: NSCollectionView {
             selectionIndexPaths = [p]
             coordinator?.collectionView(self, didSelectItemsAt: [p])
         }
+        coordinator?.focus(p.item)
         return coordinator?.menu()
     }
 }
@@ -377,7 +392,7 @@ final class PhotoItem: NSCollectionViewItem {
 
     func show(_ new: AssetCell, pixel: Int) {
         let sameImage = cell?.id == new.id && cell?.version == new.version && self.pixel == pixel && content.hasImage
-        if cell?.id != new.id { content.image = nil }
+        if cell?.id != new.id { (content.image, content.isUnreadable) = (nil, false) }
         cell = new
         self.pixel = pixel
         content.cell = new
@@ -392,14 +407,14 @@ final class PhotoItem: NSCollectionViewItem {
         super.prepareForReuse()
         cancel()
         cell = nil
-        content.image = nil
+        (content.image, content.isUnreadable) = (nil, false)
     }
 
     private func load() {
         task?.cancel()
         guard let cell else { return }
         if let image = ThumbnailService.shared.cached(id: cell.id, version: cell.version, pixel: pixel) {
-            content.image = image
+            (content.image, content.isUnreadable) = (image, false)
             return
         }
         // 已有小图先顶上, 避免放大时闪白
@@ -407,19 +422,45 @@ final class PhotoItem: NSCollectionViewItem {
         let px = pixel
         task = Task { [weak self] in
             let image = await ThumbnailService.shared.image(id: cell.id, version: cell.version, isEdited: cell.isEdited, pixel: px)
-            guard !Task.isCancelled, let self, self.cell?.id == cell.id, let image else { return }
-            self.content.image = image
+            guard !Task.isCancelled, let self, self.cell?.id == cell.id else { return }
+            if let image { self.content.image = image }
+            self.content.isUnreadable = !self.content.hasImage
         }
     }
+}
+
+/// 不接收点击, 点在图标上仍是点照片
+private final class PassiveImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 final class PhotoItemView: NSView {
     private let photo = CALayer()
     private let ring = CALayer()
     private let badges = BadgeView()
+    private var warning: NSImageView?
 
     var image: CGImage? { didSet { photo.contents = image; needsLayout = true } }
     var hasImage: Bool { image != nil }
+    /// 读不到文件, 也没有缓存的缩略图
+    var isUnreadable = false {
+        didSet {
+            guard isUnreadable != oldValue else { return }
+            if isUnreadable, warning == nil {
+                let v = PassiveImageView()
+                v.image = NSImage(systemSymbolName: "photo.badge.exclamationmark", accessibilityDescription: nil)
+                v.symbolConfiguration = .init(textStyle: .title1)
+                v.contentTintColor = .secondaryLabelColor
+                v.setAccessibilityElement(false)
+                addSubview(v)
+                warning = v
+            }
+            warning?.isHidden = !isUnreadable
+            toolTip = isUnreadable ? "无法读取照片。请接上原来的硬盘, 或用「文件 › 查找丢失的照片…」。" : nil
+            updateLabel()
+            needsLayout = true
+        }
+    }
     var isSelected = false { didSet { if isSelected != oldValue { needsDisplay = true } } }
     var cell: AssetCell? {
         didSet {
@@ -427,9 +468,10 @@ final class PhotoItemView: NSView {
             badges.cell = cell
             photo.opacity = cell.flag == .reject ? 0.4 : 1
             needsLayout = true
-            setAccessibilityLabel(Self.describe(cell))
+            updateLabel()
         }
     }
+    private func updateLabel() { setAccessibilityLabel(cell.map { Self.describe($0) + (isUnreadable ? ", 无法读取照片" : "") }) }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -471,6 +513,7 @@ final class PhotoItemView: NSView {
         let w = min(area.width, area.height * aspect), h = w / aspect
         photo.frame = CGRect(x: area.midX - w / 2, y: area.midY - h / 2, width: w, height: h)
         ring.frame = photo.frame.insetBy(dx: -4, dy: -4)
+        warning?.frame = photo.frame
         photo.contentsScale = window?.backingScaleFactor ?? 2
         badges.frame = CGRect(x: 6, y: 0, width: bounds.width - 12, height: info)
     }

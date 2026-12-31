@@ -167,3 +167,58 @@ final class EditTests: TestCase {
         for f in FilmCatalog.films where !f.positive { XCTAssertNotNil(f.targetPrint.flatMap(FilmCatalog.profile), f.name) }
     }
 }
+
+/// 原文件打不开时的编辑会话, 不需要窗口
+@MainActor
+final class MissingOriginalTests: TestCase {
+    /// 导入后删掉原文件, 等会话报告打不开
+    private func openMissing(_ edit: Edit? = nil) async throws -> (EditSession, AssetDetail) {
+        let d = try await importOne(TestData.small("burst-3.jpg"))
+        // 公用图库里不留下读不到的照片, 别的用例会数它
+        addTeardownBlock { try await Catalog.shared.remove([d.id], moveFilesToTrash: false) }
+        if let edit { try await Catalog.shared.saveEdit(edit, for: [d.id]) }
+        try FileManager.default.removeItem(at: d.url)
+        LibraryStore.shared.errorMessage = nil
+        let s = EditSession(assetID: d.id)
+        s.open()
+        await eventually("报告打不开") { s.loadError != nil && !s.isDecoding }
+        return (s, d)
+    }
+
+    /// 说明显示在画布上, 不弹提示框; 重新打开后编辑还在
+    func testReportsInPlaceAndReopens() async throws {
+        var e = Edit.neutral
+        e.exposure = 1
+        let (s, d) = try await openMissing(e)
+        XCTAssertTrue(s.isLoaded)
+        XCTAssertFalse(s.hasSource)
+        XCTAssertNil(LibraryStore.shared.errorMessage, "逐张翻看时不能每张都弹提示")
+        XCTAssertEqual(s.edit, e)
+
+        try FileManager.default.copyItem(at: TestData.small("burst-3.jpg"), to: d.url)
+        s.close()
+        let again = EditSession(assetID: d.id)
+        again.open()
+        defer { again.close() }
+        await eventually("重新载入") { again.hasSource && !again.isDecoding }
+        XCTAssertNil(again.loadError)
+        XCTAssertEqual(again.edit, e)
+        XCTAssertTrue(EditSession.current === again)
+    }
+
+    /// 没有画面尺寸时换算会除以零, NaN 不能进编辑
+    func testCropAndStrokesNeedASource() async throws {
+        let (s, _) = try await openMissing()
+        defer { s.close() }
+        s.setAspect(1.5)
+        XCTAssertNil(s.cropAspect)
+        for tool in [EditSession.Tool.liquify, .heal] {
+            s.tool = tool
+            s.beginStroke(at: CGPoint(x: 10, y: 10))
+            s.continueStroke(to: CGPoint(x: 80, y: 80))
+            s.endStroke()
+        }
+        XCTAssertEqual(s.edit, .neutral)
+        XCTAssertFalse(s.canUndo)
+    }
+}

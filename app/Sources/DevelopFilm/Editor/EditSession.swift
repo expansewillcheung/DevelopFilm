@@ -31,6 +31,8 @@ final class EditSession {
     private(set) var isLoaded = false
     private(set) var isDecoding = false
     private(set) var busy: String?
+    /// 原文件打不开的原因, 由画布说明
+    private(set) var loadError: String?
     private(set) var placeholder: CGImage?
 
     // 画面
@@ -180,7 +182,8 @@ final class EditSession {
             if isEditing { tabChanged() }
         } catch is CancellationError {
         } catch {
-            LibraryStore.shared.present(error)
+            // 原文件打不开时在画布上说明, 逐张翻看不必每张都关一次提示框
+            if isLoaded, source == nil { loadError = error.localizedDescription } else { LibraryStore.shared.present(error) }
         }
     }
 
@@ -192,6 +195,7 @@ final class EditSession {
         }
         source = s
         sourceSize = s.fullSize
+        loadError = nil
         requestRender()
     }
 
@@ -633,7 +637,7 @@ final class EditSession {
     }
 
     func autoAdjust() {
-        run("自动增强…") { [self] s in
+        run("自动调整…") { [self] s in
             let r = try await AutoAdjust.analyze(s, id: assetID)
             report = r
             try await finish("auto") { $0.merge(r.tone) }
@@ -792,6 +796,7 @@ final class EditSession {
     // MARK: 画布手势
 
     func beginStroke(at p: CGPoint) {
+        guard hasSource else { return } // 没有尺寸时换算出的坐标是 NaN
         let s = toSource(p)
         switch tool {
         case .liquify:
@@ -812,7 +817,7 @@ final class EditSession {
     }
 
     func continueStroke(to p: CGPoint) {
-        guard tool == .liquify, let last = edit.strokes.last?.points, last.count >= 2 else { return }
+        guard hasSource, tool == .liquify, let last = edit.strokes.last?.points, last.count >= 2 else { return }
         let s = toSource(p)
         let previous = toView(source: CGPoint(x: CGFloat(last[last.count - 2]), y: CGFloat(last[last.count - 1])))
         // 按半径比例抽稀, 长笔画也不会让 JSON 和重放失控
@@ -928,6 +933,7 @@ final class EditSession {
     }
 
     func setAspect(_ r: CGFloat?) {
+        guard hasSource || r == nil else { return }
         cropAspect = r
         guard r != nil else { return }
         let c = Geometry.inscribed(source: sourceSize, crop: edit.crop, aspect: r)

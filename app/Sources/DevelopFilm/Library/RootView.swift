@@ -70,7 +70,6 @@ struct LibraryView: View {
                 Button("创建") {
                     let name = albumName.trimmingCharacters(in: .whitespaces)
                     if !name.isEmpty { store.createAlbum(name, with: store.targets) }
-                    albumName = ""
                 }
             }
     }
@@ -81,13 +80,13 @@ struct LibraryView: View {
         } else if store.cells.isEmpty {
             empty
         } else {
-            PhotoGrid(revision: store.revision, selection: store.selection, focused: store.focused, size: store.gridSize) { newAlbum = true }
+            PhotoGrid(revision: store.revision, selection: store.selection, focused: store.focused, size: store.gridSize) { albumName = ""; newAlbum = true }
                 .ignoresSafeArea(.container, edges: .top)
         }
     }
 
     @ViewBuilder private var empty: some View {
-        if store.counts?.all == 0, store.filter.scope == .all {
+        if store.counts?.all == 0, !keepsOwnEmptyState {
             ContentUnavailableView {
                 Label("图库是空的", systemImage: "photo.on.rectangle.angled")
             } description: {
@@ -95,11 +94,11 @@ struct LibraryView: View {
             } actions: {
                 Button("导入照片…") { store.beginImport() }.buttonStyle(.borderedProminent)
             }
-        } else if isFiltered {
+        } else if store.filter.isFiltered {
             ContentUnavailableView {
                 Label("没有符合条件的照片", systemImage: "line.3.horizontal.decrease.circle")
             } actions: {
-                Button("清除筛选", action: clearFilter)
+                Button("清除筛选") { store.filter.clear() }
             }
         } else {
             ContentUnavailableView(store.title, systemImage: "photo", description: Text(emptyText))
@@ -119,29 +118,31 @@ struct LibraryView: View {
         }
     }
 
-    private var isFiltered: Bool {
-        let f = store.filter
-        return !f.text.isEmpty || f.minRating > 0 || !f.issues.isEmpty || f.kind != .any || f.suggestion != .none || f.bestOfBurst
-    }
-    private func clearFilter() {
-        var f = store.filter
-        (f.text, f.minRating, f.issues, f.kind) = ("", 0, [], .any)
-        (f.suggestion, f.bestOfBurst) = (.none, false)
-        store.filter = f
+    /// 图库没有照片时, 废纸篓与相簿仍说明自己的情况, 其余都提示导入
+    private var keepsOwnEmptyState: Bool {
+        switch store.filter.scope {
+        case .trash, .album: true
+        default: false
+        }
     }
 
     private var subtitle: String {
         let n = store.selection.count
-        return n > 1 ? "已选择 \(n) / \(store.cells.count) 张" : "\(store.cells.count) 张照片"
+        return (n > 1 ? "已选择 \(n) / \(store.cells.count) 张" : "\(store.cells.count) 张照片") + (store.filter.isFiltered ? " · 已筛选" : "")
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        if case .person = store.filter.scope {
+            ToolbarItem(placement: .navigation) {
+                Button("返回人物", systemImage: "chevron.left") { store.sidebar = .people }.help("返回人物")
+            }
+        }
         ToolbarItemGroup {
             Slider(value: $store.gridSize, in: 80...420) { Text("缩略图大小") }
                 .labelsHidden()
                 .frame(width: 110)
                 .help("缩略图大小 (也可双指捏合)")
-            FilterMenu(isFiltered: isFiltered)
+            FilterMenu()
         }
         ToolbarItemGroup {
             if store.filter.scope == .trash {
@@ -160,7 +161,7 @@ struct LibraryView: View {
                     .disabled(store.selection.isEmpty)
                     .help("收藏 (F)")
                 Button("自动调整", systemImage: "wand.and.stars") { store.autoAdjust(beauty: false) }
-                    .disabled(store.selection.isEmpty)
+                    .disabled(store.selection.isEmpty || store.batch != nil)
                     .help("自动调整所选照片 (⌘E)")
                 Button("导出", systemImage: "square.and.arrow.up") { store.showExport = true }
                     .disabled(store.selection.isEmpty)
@@ -172,7 +173,7 @@ struct LibraryView: View {
                 .disabled(store.cells.isEmpty || store.filter.scope == .trash)
                 .help("从当前照片里自动选出最好的若干张")
             Button("选片", systemImage: "checkmark.rectangle.stack") { store.isCulling = true }
-                .disabled(store.cells.isEmpty)
+                .disabled(store.cells.isEmpty || store.filter.scope == .trash)
                 .help("选片模式 (⇧⌘K)")
             Button("导入", systemImage: "square.and.arrow.down") { store.beginImport() }
                 .help("导入照片 (⇧⌘I)")
@@ -185,6 +186,15 @@ struct LibraryView: View {
     }
 }
 
+extension AssetFilter {
+    /// 在侧栏所选范围之外还有没有收窄 (排序与合并显示不算)
+    var isFiltered: Bool { !text.isEmpty || minRating > 0 || !issues.isEmpty || kind != .any || suggestion != .none || bestOfBurst }
+    mutating func clear() {
+        (text, minRating, issues, kind) = ("", 0, [], .any)
+        (suggestion, bestOfBurst) = (.none, false)
+    }
+}
+
 extension Catalog.Removal {
     var explanation: String {
         (paired > 0 ? "包括 \(paired) 个成对的 JPEG/HEIF 文件, 共 \(ids.count) 个文件。" : "共 \(ids.count) 个文件。") + "评分、相簿与编辑记录会一并删除, 无法撤销。"
@@ -192,11 +202,12 @@ extension Catalog.Removal {
 }
 
 struct FilterMenu: View {
-    let isFiltered: Bool
     @Bindable private var store = LibraryStore.shared
 
     var body: some View {
-        Menu("筛选与排序", systemImage: isFiltered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease") {
+        Menu("筛选与排序", systemImage: store.filter.isFiltered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease") {
+            Button("清除筛选", systemImage: "xmark.circle") { store.filter.clear() }.disabled(!store.filter.isFiltered)
+            Divider()
             Picker("类型", selection: $store.filter.kind) {
                 Text("全部类型").tag(AssetFilter.Kind.any)
                 Text("仅 RAW").tag(AssetFilter.Kind.raw)

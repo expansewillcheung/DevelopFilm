@@ -14,6 +14,7 @@ struct CropPanel: View {
 
     var body: some View {
         SliderRow("拉直", value: Binding { session.edit.crop.angle } set: { session.setAngle($0) }, range: -45...45, format: .one)
+            .disabled(!session.hasSource)
         HStack {
             Button("向左旋转", systemImage: "rotate.left") { session.rotate(clockwise: false) }
             Button("向右旋转", systemImage: "rotate.right") { session.rotate() }
@@ -39,7 +40,10 @@ struct CropPanel: View {
             ratio("原始", original)
             ForEach(Self.ratios, id: \.0) { r in ratio(portrait ? flipped(r.0) : r.0, portrait ? 1 / r.1 : r.1) }
         }
-        .onAppear { portrait = original < 1 }
+        // 换照片、旋转后跟着变; 已选比例时以它的方向为准
+        .onChange(of: original < 1, initial: true) { _, tall in
+            if let a = session.cropAspect, abs(a - 1) > 0.001 { portrait = a < 1 } else { portrait = tall }
+        }
         .onChange(of: portrait) { if let a = session.cropAspect, abs(a - 1) > 0.001, (a < 1) != portrait { session.setAspect(1 / a) } }
         Divider()
         Button { session.resetCrop() } label: { Text("复位裁剪").frame(maxWidth: .infinity) }
