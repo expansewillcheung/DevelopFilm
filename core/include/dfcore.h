@@ -20,7 +20,10 @@ typedef struct {
     uint32_t version;
 } DFCell;
 
-typedef struct { float m_shift, y_shift, paper_gamma, couplers; } DFFilmParams;
+// 胶片显影后怎么看: 0 印相 (反转片直接观看), 1 扫描仪扫底片, 2 观片台 (灯箱上直接看底片)
+enum { DF_OUTPUT_PRINT = 0, DF_OUTPUT_SCAN = 1, DF_OUTPUT_LIGHTBOX = 2 };
+// push: 推冲 (+) / 减冲 (-) 档数, -1...2。scanner: df_film_scanners 列表中的序号, 只在扫描时有用
+typedef struct { float m_shift, y_shift, paper_gamma, couplers, push; uint32_t output, scanner; } DFFilmParams;
 
 typedef struct {
     const float *exposure_map, *film_curve, *film_curve0, *grain, *lut1, *paper_curve, *lut2;
@@ -28,6 +31,7 @@ typedef struct {
     float log_e[2], paper_log_e[2];
     float density_max[3], paper_max[3], halation[3];
     float halation_sigma_um;
+    float scan_sigma_um[2]; // 扫描仪光学模糊的 σ (底片上的 µm): 135, 120; 不扫描时为 0
     uint32_t positive, has_paper;
 } DFFilmView;
 
@@ -41,6 +45,8 @@ DFCell *_Nullable df_catalog_query(const DFCatalog *_Nonnull c, const char *_Non
 void df_cells_free(DFCell *_Nullable cells, int64_t count);
 
 char *_Nullable df_film_profiles(void);
+// JSON 数组 [{"id","name","note"}], 序号即 DFFilmParams.scanner
+char *_Nullable df_film_scanners(void);
 DFFilm *_Nullable df_film_build(const char *_Nonnull film, const char *_Nullable paper, DFFilmParams params);
 DFFilmView df_film_view(const DFFilm *_Nonnull film);
 float df_film_print_offset(const DFFilm *_Nonnull film, float film_ev);

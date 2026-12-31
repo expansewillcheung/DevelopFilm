@@ -29,7 +29,7 @@ final class Renderer: @unchecked Sendable {
         var caches: [StageCache] = []
         let scratch = TextureSet()
         /// 胶片前两步 (曝光与光晕、偶联剂抑制) 的结果留在 scratch 里, 这里记着它们属于哪次输入。
-        /// 颗粒、相纸曝光、滤色、反差、强度只影响最后一步, 拖动时不必重算前面的模糊。
+        /// 颗粒、相纸曝光、滤色、反差、成片方式、强度只影响最后一步, 拖动时不必重算前面的模糊。
         var light: (key: AnyHashable, raw: MTLTexture)?
         var coupled: (key: AnyHashable, near: MTLTexture, far: MTLTexture)?
         init(limit: Int) { self.limit = limit }
@@ -639,8 +639,9 @@ final class Renderer: @unchecked Sendable {
         }
 
         // 2. 偶联剂抑制, 在乳剂中横向扩散 (边缘增强的来源)
-        struct CoupledKey: Hashable { var light: LightKey; var couplers: Float }
-        let coupledKey = CoupledKey(light: lightKey, couplers: look.couplers)
+        // 推冲改变胶片曲线, 从这一步起才有影响
+        struct CoupledKey: Hashable { var light: LightKey; var couplers, push: Float }
+        let coupledKey = CoupledKey(light: lightKey, couplers: look.couplers, push: FilmTables.Key(look).push)
         let near, far: MTLTexture
         if spatial, let hit = lane.coupled, hit.key == AnyHashable(coupledKey) {
             (near, far) = (hit.near, hit.far)
@@ -653,8 +654,12 @@ final class Renderer: @unchecked Sendable {
             if spatial { lane.coupled = (AnyHashable(coupledKey), near, far) }
         }
 
-        // 3. 显影、颗粒、印相
-        try pass.run("filmDevelop", [raw, near, far, tables.curves, tables.lut1, tables.lut2, noise, dst, src], width: w, height: h) { $0.set(u, 0) }
+        // 3. 显影、颗粒、印相 (或扫描、直接观看)
+        // 4. 扫描仪的光学模糊, 连同颗粒一起变软; 随强度减弱, 强度 0 仍是原片
+        let soft = spatial && look.output == .scan ? tables.scanSigma(format: look.format) / um * u.amount : 0
+        let sharp = soft >= 0.3 ? try lane.scratch.get("filmScan", w, h, .rgba16Float, device) : dst
+        try pass.run("filmDevelop", [raw, near, far, tables.curves, tables.lut1, tables.lut2, noise, sharp, src], width: w, height: h) { $0.set(u, 0) }
+        if soft >= 0.3 { pass.mps(MPSImageGaussianBlur(device: device, sigma: soft), sharp, dst) }
     }
 
     /// 只走胶片色彩、不含空间效果的参考通道, 供自检与 CPU 实现对照。
