@@ -439,9 +439,12 @@ final class LibraryStore {
     // MARK: 编辑同步与批处理
 
     func copyEdit() {
-        if isEditing, let s = EditSession.current { return s.copyEdit() }
+        if let s = EditSession.current, s.assetID == openAsset, s.isLoaded { return s.copyEdit() }
         guard let id = focused ?? targets.first else { return }
-        change { self.copiedEdit = try await Catalog.shared.edit(for: id) }
+        change {
+            await EditSession.waitForSaves() // 刚离开的照片可能还没写完
+            self.copiedEdit = try await Catalog.shared.edit(for: id)
+        }
     }
 
     func pasteEdit() {

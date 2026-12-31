@@ -105,6 +105,16 @@ final class LostEditTests: LibraryTestCase {
         XCTAssertEqual(again.edit, after, "画面与图库一致")
     }
 
+    /// 刚改完就拷贝, 拷到的要是眼前的样子
+    func testCopyInViewerTakesWhatIsOnScreen() async throws {
+        let ids = try await photos(1)
+        let s = await open(ids[0], editing: false)
+        s.update("paste") { $0.exposure = 1 }
+        store.copyEdit()
+        await eventually("拷贝") { store.copiedEdit != nil }
+        XCTAssertEqual(store.copiedEdit?.exposure, 1)
+    }
+
     // MARK: 写不进去
 
     func testFailedSaveIsTriedAgain() async throws {
