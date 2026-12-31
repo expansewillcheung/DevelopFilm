@@ -76,13 +76,13 @@ const VERSION: i64 = 3;
 /// 编号永不复用: 撤销记录里留着人物编号, 复用会把脸归给后来的另一个人
 const NEW_PERSON: &str = "INSERT INTO people(name,id) VALUES(?,1+max(coalesce((SELECT max(id) FROM people),0),(SELECT v FROM meta WHERE k='last_person')))";
 
-/// 图库里是否已有同一个文件, 只是路径大小写不同 (macOS 磁盘通常不分大小写)
-fn known_by_other_case(c: &Connection, path: &str) -> R<bool> {
+/// 图库里已有的同一个文件, 只是路径大小写不同 (macOS 磁盘通常不分大小写)
+fn known_by_other_case(c: &Connection, path: &str) -> R<Option<i64>> {
     use std::os::unix::fs::MetadataExt;
     let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
     let lower = path.to_lowercase();
-    let near: Vec<String> = c.prepare_cached("SELECT path FROM assets WHERE stem=?1 AND path<>?2")?.query_map([stem(path).as_str(), path], |r| r.get(0))?.collect::<R<_>>()?;
-    Ok(near.iter().any(|p| p.to_lowercase() == lower && id(p).is_some() && id(p) == id(path)))
+    let near: Vec<(i64, String)> = c.prepare_cached("SELECT id,path FROM assets WHERE stem=?1 AND path<>?2")?.query_map([stem(path).as_str(), path], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<R<_>>()?;
+    Ok(near.into_iter().find(|(_, p)| p.to_lowercase() == lower && id(p).is_some() && id(p) == id(path)).map(|n| n.0))
 }
 
 /// 同目录同名、却明显不是同一次拍摄的 JPEG 与 RAW (旧版复制导入会把不同相机的 DSC_0001 凑到一起) 不算一对:
@@ -931,10 +931,10 @@ fn read(c: &Connection, op: Op) -> R<Value> {
         Op::StaleFaces { model } => json!(c.prepare_cached("SELECT count(DISTINCT f.asset) FROM faces f JOIN assets a ON a.id=f.asset WHERE f.model<>? AND a.trashed=0")?.query_row([model], |r| r.get::<_, i64>(0))?),
         Op::Twins { ids } => json!(with_twins(c, ids, true)?),
         Op::Counts { pairs } => c
-            .prepare_cached(&format!("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0 AND NOT {HIDDEN_TWIN}),max(batch) FROM assets a{}", if pairs { format!(" WHERE NOT {HIDDEN_TWIN}") } else { String::new() }))?
+            .prepare_cached(&format!("SELECT total(trashed=0),total(trashed=0 AND favorite),total(trashed=0 AND flag=1),total(trashed=0 AND flag=-1),total(trashed=0 AND flag=0),total(trashed=0 AND edit IS NOT NULL),total(trashed),total(trashed=0 AND analyzed=0 AND NOT {HIDDEN_TWIN}),max(batch),total(trashed=0 AND analyzed={UNREACHABLE} AND NOT {HIDDEN_TWIN}),total(trashed=0 AND analyzed={SKIPPED} AND NOT {HIDDEN_TWIN}) FROM assets a{}", if pairs { format!(" WHERE NOT {HIDDEN_TWIN}") } else { String::new() }))?
             .query_row([], |r| {
                 let g = |i| -> R<i64> { Ok(r.get::<_, f64>(i)? as i64) };
-                Ok(json!({"all":g(0)?,"favorites":g(1)?,"picks":g(2)?,"rejects":g(3)?,"unreviewed":g(4)?,"edited":g(5)?,"trash":g(6)?,"pending":g(7)?,"last_batch":r.get::<_,Option<i64>>(8)?.unwrap_or(0)}))
+                Ok(json!({"all":g(0)?,"favorites":g(1)?,"picks":g(2)?,"rejects":g(3)?,"unreviewed":g(4)?,"edited":g(5)?,"trash":g(6)?,"pending":g(7)?,"last_batch":r.get::<_,Option<i64>>(8)?.unwrap_or(0),"unreachable":g(9)?,"damaged":g(10)?}))
             })?,
         _ => unreachable!("写操作不走读连接"),
     })
@@ -948,17 +948,25 @@ fn write(c: &Connection, op: Op) -> R<Value> {
             let mut ins = c.prepare_cached("INSERT INTO assets(path,name,size,mtime,taken,width,height,camera,lens,iso,aperture,shutter,focal,raw,batch,stem,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING")?;
             // 编号永不复用: 缩略图缓存以编号命名, 复用会让新照片显示旧照片的图
             let mut id: i64 = c.query_row("SELECT max(coalesce((SELECT max(id) FROM assets),0),(SELECT v FROM meta WHERE k='last_id'))", [], |r| r.get(0))?;
+            let mut known = c.prepare_cached("SELECT id FROM assets WHERE path=?")?;
             let mut n = 0;
+            let mut skipped = vec![];
             for i in &items {
-                if known_by_other_case(c, &i.path)? {
+                if let Some(old) = known_by_other_case(c, &i.path)? {
+                    skipped.push(old);
                     continue;
                 }
                 let k = ins.execute(params![i.path, i.name, i.size, i.mtime, i.taken, i.width, i.height, i.camera, i.lens, i.iso, i.aperture, i.shutter, i.focal, i.raw, batch, stem(&i.path), id + 1])?;
                 id += k as i64;
                 n += k;
+                if k == 0 {
+                    skipped.push(known.query_row([&i.path], |r| r.get(0))?);
+                }
             }
             split_strangers(c)?;
-            json!({"added": n, "skipped": items.len() - n, "batch": batch})
+            // 跳过的照片里仍在废纸篓的: 图库里看不到它们, 要让用户知道
+            let trashed: Vec<i64> = c.prepare_cached(&format!("SELECT id FROM assets WHERE trashed=1 AND id {IN_IDS} ORDER BY id"))?.query_map([ids_json(&skipped)], |r| r.get(0))?.collect::<R<_>>()?;
+            json!({"added": n, "skipped": items.len() - n, "batch": batch, "trashed": trashed})
         }
         Op::Mark { ids, rating, flag, favorite, trashed, pairs } => {
             let ids = with_twins(c, ids, pairs)?;

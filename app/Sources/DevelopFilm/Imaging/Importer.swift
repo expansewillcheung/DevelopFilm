@@ -3,7 +3,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 struct ImportProgress: Sendable { var done: Int; var total: Int; var current: String }
-struct ImportResult: Sendable { var added: Int; var skipped: Int; var failed: [String]; var batch: Int64 }
+struct ImportResult: Sendable { var added: Int; var skipped: Int; var failed: [String]; var batch: Int64; var trashed: [Int64] = [] }
 
 final class Importer: Sendable {
     static let shared = Importer()
@@ -12,9 +12,8 @@ final class Importer: Sendable {
 
     /// 只读取原文件; copy 模式复制到 ~/Pictures/DevelopFilm/年/月-日, 从不覆盖已有文件。
     func importItems(_ urls: [URL], mode: Mode, progress: @escaping @MainActor @Sendable (ImportProgress) -> Void) async throws -> ImportResult {
-        let files = await Task.detached { Self.expand(urls) }.value
+        var (files, failed) = await Task.detached { Self.expand(urls) }.value
         var items: [[String: Any]] = []
-        var failed: [String] = []
         items.reserveCapacity(files.count)
         // 同一文件夹里同名的 RAW 与 JPEG 作为一组处理, 复制后仍用同一个名字
         var groups: [[URL]] = []
@@ -58,7 +57,7 @@ final class Importer: Sendable {
         items.sort { ($0["taken"] as! Double, $0["name"] as! String) < ($1["taken"] as! Double, $1["name"] as! String) }
         let r = try await Catalog.shared.importItems(items)
         await AnalysisQueue.shared.start()
-        return ImportResult(added: r.added, skipped: r.skipped, failed: failed, batch: r.batch)
+        return ImportResult(added: r.added, skipped: r.skipped, failed: failed, batch: r.batch, trashed: r.trashed)
     }
 
     private struct Read: @unchecked Sendable { var item: [String: Any]?; let name: String; var error: String? }
@@ -68,8 +67,10 @@ final class Importer: Sendable {
         return supportedTypes.contains { $0 != .folder && t.conforms(to: $0) }
     }
 
-    private static func expand(_ urls: [URL]) -> [URL] {
+    /// 也返回打不开的文件夹: 里面可能有照片, 不能当作没有
+    private static func expand(_ urls: [URL]) -> (files: [URL], failed: [String]) {
         var out: [URL] = []
+        var failed: [String] = []
         var seen = Set<String>()
         func add(_ u: URL) {
             let u = u.resolvingSymlinksInPath()
@@ -77,11 +78,14 @@ final class Importer: Sendable {
         }
         for u in urls {
             if (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants])
+                let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) { u, error in
+                    failed.append("\(u.lastPathComponent): \(error.localizedDescription)")
+                    return true
+                }
                 while let f = e?.nextObject() as? URL { add(f) }
             } else { add(u) }
         }
-        return out
+        return (out, failed)
     }
 
     private static let exifDate: DateFormatter = {

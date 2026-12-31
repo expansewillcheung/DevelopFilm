@@ -90,6 +90,23 @@ import Vision
     }
 }
 
+/// 设置里显示的分析状态
+struct AnalysisStatus: Equatable {
+    let text: String
+    let notes: [String]
+
+    /// live: 正在分析时队列里的剩余张数。没有在分析时以图库为准: 暂停期间导入的照片队列并不知道
+    init(_ counts: LibraryCounts?, live: Int?, paused: Bool) {
+        let c = counts ?? LibraryCounts(), pending = live ?? c.pending
+        var notes: [String] = []
+        if c.unreachable > 0 { notes.append("\(c.unreachable) 张读不到: 原文件不在原来的位置, 或所在的硬盘没有连接。硬盘接上后会自动补分析。") }
+        if c.damaged > 0 { notes.append("\(c.damaged) 张无法分析: 文件可能已损坏。「重新分析全部照片」会再试一次。") }
+        self.notes = notes
+        text = pending > 0 ? (paused ? "已暂停, 剩余 \(pending) 张" : live != nil ? "分析中, 剩余 \(pending) 张" : "还有 \(pending) 张等待分析")
+            : notes.isEmpty ? "全部照片已分析" : "其余照片已分析"
+    }
+}
+
 /// 损坏的文件可能让 Vision / ImageIO 直接中止进程, 若不记录, 每次启动都会在同一张上再次崩溃。
 /// 分析前把编号写进文件, 完成后抹掉; 连续两次没能抹掉的照片不再分析。
 final class CrashGuard: @unchecked Sendable {

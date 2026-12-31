@@ -174,6 +174,7 @@ final class StoreOrganizeTests: OrganizeCase {
 
     override func setUp() async throws {
         try await super.setUp()
+        AnalysisQueue.shared.isPaused = true // 恢复照片会启动分析, 这里的文件都不存在
         token = "org" + UUID().uuidString.prefix(8)
         reset()
     }
@@ -186,6 +187,7 @@ final class StoreOrganizeTests: OrganizeCase {
         }
         for a in try await db.albums() where a.name.contains(token) { try await db.deleteAlbum(a.id) }
         await store.reload()
+        AnalysisQueue.shared.isPaused = false
         try await super.tearDown()
     }
     private func reset() {
@@ -434,7 +436,8 @@ final class StoreOrganizeTests: OrganizeCase {
         store.trash([i[0], i[1]])
         await open(.trash, count: 2)
         store.selection = [i[0]]
-        store.deletePermanently(store.targets, moveFiles: false)
+        let r = try await db.removal(of: store.targets)
+        store.deletePermanently(r, moveFiles: false)
         await settle("只删所选") { shown == [i[1]] }
         XCTAssertFalse(store.undoManager.canUndo)
         store.undoManager.undo()
@@ -448,6 +451,36 @@ final class StoreOrganizeTests: OrganizeCase {
         await settle("移入") { shown.isEmpty }
         store.undoManager.undo()
         await settle("撤销") { shown == [i[2]] }
+    }
+
+    /// 确认框打开后选区又变了: 删除的仍是打开那一刻的那批
+    func testConfirmedDeletionIgnoresLaterSelection() async throws {
+        let i = try await photos(3)
+        store.trash(i)
+        await open(.trash, count: 3)
+        store.selection = [i[0]]
+        store.askToDelete()
+        await eventually("确认框") { store.pendingRemoval != nil }
+        let r = try XCTUnwrap(store.pendingRemoval)
+        XCTAssertEqual([r.photos, r.paired], [1, 0])
+        store.selection = [i[1], i[2]]
+        store.deletePermanently(r, moveFiles: false)
+        store.pendingRemoval = nil
+        await settle("只删确认的那张") { shown == [i[1], i[2]] }
+        XCTAssertEqual(store.selection, [i[1], i[2]])
+    }
+
+    /// 在废纸篓里时不分析, 恢复后要自动补上, 不用等下次打开应用
+    func testRestoredPhotoIsAnalyzed() async throws {
+        let i = try await photos(1)
+        store.trash(i)
+        await settle("移入") { shown.isEmpty }
+        AnalysisQueue.shared.isPaused = false
+        await eventually("没有可分析的") { !AnalysisQueue.shared.isRunning }
+        store.trash(i, restore: true)
+        await settle("恢复后处理过 (文件不存在, 记为读不到)") { shown == i && store.counts?.pending == 0 && store.counts?.unreachable == 1 }
+        AnalysisQueue.shared.isPaused = true
+        await eventually("分析停下") { !AnalysisQueue.shared.isRunning }
     }
 
     /// 移入后立刻撤销, 两次写库的先后不能颠倒
