@@ -45,9 +45,10 @@ final class RawDecoder: @unchecked Sendable {
                     if let hit = self.lookup(key) {
                         out.yield(hit)
                     } else {
+                        self.dropPrefetches(except: id)
                         async let decode = self.source(id: id, path: path, edit: edit, maxPixel: maxPixel)
                         // 编辑过的照片也先给预览: 渲染器会把相机 JPEG 逆映射回场景光再套用编辑
-                        if let p = try? await self.preview(URL(fileURLWithPath: path), pixel: min(Int(maxPixel ?? 2560), 2560)), !Task.isCancelled { out.yield(p) }
+                        if let p = try? await self.preview(URL(fileURLWithPath: path), pixel: min(Int(maxPixel ?? 2560), 2560), jpeg: key.pixel > 2560 && ["jpg", "jpeg"].contains((path as NSString).pathExtension.lowercased())), !Task.isCancelled { out.yield(p) }
                         out.yield(try await decode)
                     }
                     out.finish()
@@ -83,6 +84,16 @@ final class RawDecoder: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// 解码只能逐张进行: 翻到没预取过的照片时, 其余还在排队的预取要让路, 否则可能多等一整张的时间
+    private func dropPrefetches(except id: Int64) {
+        let stale = lock.withLock { () -> [Task<Void, Never>] in
+            let old = prefetching.filter { $0.key != id }
+            old.keys.forEach { prefetching[$0] = nil }
+            return Array(old.values)
+        }
+        stale.forEach { $0.cancel() }
     }
 
     func info(path: String) async -> (decoder: String, kelvin: Float?, tint: Float?) {
@@ -170,12 +181,15 @@ final class RawDecoder: @unchecked Sendable {
         // 依次尝试: RAW 9 资源缺失或显存不足时, 渲染阶段才会失败, 因此回退必须包住实际渲染
         // 神经引擎偶尔一时载入失败 (例如另一个程序正在编译同一模型); 先重试一次, 免得同一批照片混用两代解码器
         var pending = versions.isEmpty ? [probe.decoderVersion] : versions, retried = false
+        var spare: CIRAWFilter? = probe // 建一个滤镜要解析整个文件头 (约 40 毫秒), 第一次尝试直接用它
         while !pending.isEmpty {
             let v = pending.removeFirst()
-            if Self.isRAW9(v), await !ensureResources(probe, version: v) { continue }
+            if Self.isRAW9(v), await !ensureResources(probe, version: v) { spare = nil; continue }
             do {
                 let start = ContinuousClock.now
-                guard let f = CIRAWFilter(imageURL: url) else { throw last }
+                guard let f = spare ?? CIRAWFilter(imageURL: url) else { throw last }
+                spare = nil
+                try Task.checkCancellation()
                 f.decoderVersion = v
                 let native = f.nativeSize
                 let scale = min(1, CGFloat(k.pixel > 0 ? k.pixel : ImageSupport.maxEdge - 2) / max(native.width, native.height, 1))
@@ -196,7 +210,7 @@ final class RawDecoder: @unchecked Sendable {
                 guard var image = f.outputImage, !image.extent.isInfinite, !image.extent.isEmpty else { throw last }
                 if k.noise > 0, !f.isLuminanceNoiseReductionSupported { image = Self.denoise(image, k.noise) }
                 if k.color > 0, !f.isColorNoiseReductionSupported { image = Self.denoiseColor(image, k.color) }
-                let t = try await ImageSupport.texture(from: image)
+                let t = try await ImageSupport.texture(from: image, raw: true)
                 if Self.isRAW9(v), try await Self.isFlat(t) { throw CatalogError(message: "解码模型不可用, 返回了纯色画面") }
                 let e = image.extent
                 let portrait = (e.width > e.height) != (native.width > native.height)
@@ -233,9 +247,12 @@ final class RawDecoder: @unchecked Sendable {
         return RenderSource(texture: try await ImageSupport.texture(from: im), fullSize: size, isRaw: false, faces: [], masks: nil)
     }
 
-    private func preview(_ url: URL, pixel: Int) async throws -> RenderSource? {
-        guard ImageSupport.isRaw(url), let src = CGImageSourceCreateWithURL(url as CFURL, nil), let size = Self.orientedSize(src),
-              let cg = ImageSupport.thumbnail(url, pixel: pixel), max(cg.width, cg.height) >= 800 else { return nil }
+    private func preview(_ url: URL, pixel: Int, jpeg: Bool) async throws -> RenderSource? {
+        let raw = ImageSupport.isRaw(url)
+        // 大 JPEG 按一半尺寸解码快数倍, 先看到画面再换清晰的; 其他格式没有这条捷径
+        guard raw || jpeg, let src = CGImageSourceCreateWithURL(url as CFURL, nil), let size = Self.orientedSize(src),
+              raw || max(size.width, size.height) >= CGFloat(pixel) * 2,
+              let cg = ImageSupport.thumbnail(url, pixel: pixel, embedded: raw), max(cg.width, cg.height) >= 800 else { return nil }
         return RenderSource(texture: try await ImageSupport.texture(from: CIImage(cgImage: cg)), fullSize: size, isRaw: false, faces: [], masks: nil)
     }
 

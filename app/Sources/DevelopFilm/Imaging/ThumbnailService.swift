@@ -3,6 +3,7 @@ import CoreImage
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
+import os
 
 /// 缩略图: 内存 → 磁盘 → 生成。文件名含编辑版本号, 编辑后自然失效, 由 LRU 清走。
 final class ThumbnailService: @unchecked Sendable {
@@ -13,6 +14,11 @@ final class ThumbnailService: @unchecked Sendable {
     private let editedGate = Gate(2) // 编辑渲染要走 RAW 解码, 另行限流
     private let io = DispatchQueue(label: "DevelopFilm.thumbs.write", qos: .utility)
     private var writes = 0
+    static let backlog = 256 << 20
+    static func accepts(_ bytes: Int, pending: Int, isEdited: Bool) -> Bool { isEdited || pending + bytes <= backlog }
+    private let pending = OSAllocatedUnfairLock(initialState: 0)
+    /// 等待写盘的字节数
+    var pendingBytes: Int { pending.withLock { $0 } }
     private let root = Catalog.cacheDirectory.appending(path: "thumbs", directoryHint: .isDirectory)
 
     init() {
@@ -32,7 +38,8 @@ final class ThumbnailService: @unchecked Sendable {
 
     func cached(id: Int64, version: UInt32, pixel: Int) -> CGImage? { memory.object(forKey: key(id, version, pixel)) }
 
-    func image(id: Int64, version: UInt32, isEdited: Bool, pixel: Int) async -> CGImage? {
+    /// onlyReady: 只取内存或磁盘里已有的, 不现做
+    func image(id: Int64, version: UInt32, isEdited: Bool, pixel: Int, onlyReady: Bool = false) async -> CGImage? {
         let k = key(id, version, pixel)
         if let hit = memory.object(forKey: k) { return hit }
         let url = file(id, version, pixel)
@@ -42,10 +49,11 @@ final class ThumbnailService: @unchecked Sendable {
         }
         if Task.isCancelled { return nil }
         if let hit = made ?? nil { return store(hit, k) }
+        if onlyReady { return nil }
         let fresh = try? await (isEdited ? editedGate : gate).run { () -> CGImage? in
             guard let d = try await Catalog.shared.detail(id) else { return nil }
             let im = isEdited ? try await Self.renderEdited(id, d.path, pixel) : try await Self.generate(id, d.url, pixel)
-            if let im { self.save(im, url) }
+            if let im { self.save(im, url, isEdited: isEdited) }
             return im
         }
         guard let im = fresh ?? nil else { return nil }
@@ -81,8 +89,17 @@ final class ThumbnailService: @unchecked Sendable {
         return im
     }
 
-    private func save(_ im: CGImage, _ url: URL) {
+    /// 编码比生成慢十几倍, 在大图库里快速滚动时会越积越多。积压过多就不再写盘, 下次重新生成;
+    /// 编辑过的要重新解码 RAW, 总是写
+    private func save(_ im: CGImage, _ url: URL, isEdited: Bool) {
+        let bytes = im.bytesPerRow * im.height
+        guard pending.withLock({ p in
+            guard Self.accepts(bytes, pending: p, isEdited: isEdited) else { return false }
+            p += bytes
+            return true
+        }) else { return }
         io.async { [self] in
+            defer { pending.withLock { $0 -= bytes } }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard let d = CGImageDestinationCreateWithURL(url as CFURL, UTType.heic.identifier as CFString, 1, nil) else { return }
             CGImageDestinationAddImage(d, im, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)

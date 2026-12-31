@@ -5,6 +5,7 @@ import Foundation
 import ImageIO
 import Metal
 import UniformTypeIdentifiers
+import os
 
 /// 限制并发的异步闸门。被取消的等待者会立即放行并由调用方检查取消。
 actor Gate {
@@ -96,13 +97,44 @@ enum ImageSupport {
         private var context: CIContext?
         private var users = 0
         private var generation = 0
+        private let queue: DispatchQueue
+        private let commands: MTLCommandQueue
+        init(_ name: String, _ commands: MTLCommandQueue) { queue = DispatchQueue(label: "DevelopFilm.decode." + name); self.commands = commands }
 
-        func acquire() -> CIContext {
+        /// 在自己的线程上编码, 不占 Swift 并发的线程: RAW 9 编码要一秒多, 途中还要等系统在并发线程上完成的工作;
+        /// 几个线程都堵在同一个上下文的锁上时, 那份工作排不上, 整个程序会永久卡死。
+        /// 同一上下文本来就只能逐个编码, 排队不会变慢; 还没轮到的可以随时取消。
+        /// 成功返回后, 调用方等 GPU 完成再 release()。
+        func encode(_ body: @escaping (CIContext, MTLCommandBuffer) -> Void) async throws -> MTLCommandBuffer {
+            let state = OSAllocatedUnfairLock<CheckedContinuation<MTLCommandBuffer, Error>?>(uncheckedState: nil)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { c in
+                    state.withLockUnchecked { $0 = c }
+                    // 取消可能发生在登记之前
+                    if Task.isCancelled { state.withLockUnchecked { let c = $0; $0 = nil; return c }?.resume(throwing: CancellationError()); return }
+                    queue.async { [self] in
+                        guard let c = state.withLockUnchecked({ let c = $0; $0 = nil; return c }) else { return }
+                        let context = acquire()
+                        let r = Result {
+                            guard let cb = commands.makeCommandBuffer() else { throw CatalogError(message: "Metal 命令缓冲不可用") }
+                            autoreleasepool { body(context, cb) }
+                            return cb
+                        }
+                        if case .failure = r { release() }
+                        c.resume(with: r)
+                    }
+                }
+            } onCancel: {
+                state.withLockUnchecked { let c = $0; $0 = nil; return c }?.resume(throwing: CancellationError())
+            }
+        }
+
+        private func acquire() -> CIContext {
             lock.withLock {
                 users += 1
                 generation += 1
                 if let context { return context }
-                let c = CIContext(mtlCommandQueue: Renderer.shared.queue, options: [
+                let c = CIContext(mtlCommandQueue: commands, options: [
                     .workingColorSpace: extendedLinear2020, .workingFormat: CIFormat.RGBAh.rawValue, .cacheIntermediates: false, .name: "decode",
                 ])
                 context = c
@@ -117,24 +149,28 @@ enum ImageSupport {
         }
         func drop() { lock.withLock { if users == 0 { context = nil } } }
     }
-    private static let decoding = DecodeContext()
-    static func dropDecodeContext() { decoding.drop() }
+    /// RAW 用单独的命令队列: 同一队列按提交顺序执行, 解码要等神经网络, 会把画面渲染一起堵住半秒以上
+    private static let rawDecoding = DecodeContext("raw", Renderer.shared.device.makeCommandQueue() ?? Renderer.shared.queue)
+    /// 内嵌预览与普通图片另用一个上下文, 不必排在 RAW 后面等
+    private static let imageDecoding = DecodeContext("image", Renderer.shared.queue)
+    static func dropDecodeContext() { rawDecoding.drop(); imageDecoding.drop() }
 
     /// 渲染成线性 Rec.2020 的私有纹理, 首行 = 图像顶部。
-    static func texture(from image: CIImage, format: MTLPixelFormat = .rgba16Float, colorSpace: CGColorSpace? = nil) async throws -> MTLTexture {
+    static func texture(from image: CIImage, raw: Bool = false) async throws -> MTLTexture {
         let r = Renderer.shared
         let e = image.extent.integral
         guard e.width >= 1, e.height >= 1, Int(max(e.width, e.height)) <= maxEdge else { throw CatalogError(message: "图像尺寸无效或超过 \(maxEdge) 像素") }
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: Int(e.width), height: Int(e.height), mipmapped: false)
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: Int(e.width), height: Int(e.height), mipmapped: false)
         d.storageMode = .private
         d.usage = [.shaderRead, .shaderWrite, .renderTarget]
         guard let t = r.device.makeTexture(descriptor: d) else { throw CatalogError(message: "显存不足") }
-        var im = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
-        if !topDown { im = im.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: e.height)) }
-        guard let cb = r.queue.makeCommandBuffer() else { throw CatalogError(message: "Metal 命令缓冲不可用") }
-        let context = decoding.acquire()
+        let decoding = raw ? rawDecoding : imageDecoding
+        let cb = try await decoding.encode { context, cb in
+            var im = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            if !topDown { im = im.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: e.height)) }
+            context.render(im, to: t, commandBuffer: cb, bounds: CGRect(origin: .zero, size: e.size), colorSpace: extendedLinear2020)
+        }
         defer { decoding.release() }
-        context.render(im, to: t, commandBuffer: cb, bounds: CGRect(origin: .zero, size: e.size), colorSpace: colorSpace ?? extendedLinear2020)
         try await finish(cb)
         return t
     }
