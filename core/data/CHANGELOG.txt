@@ -1,0 +1,21 @@
+Changes to the spektrafilm data in film.bin
+===========================================
+
+Source:  https://github.com/andreavolpato/spektrafilm
+         commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc
+         src/spektrafilm/data/profiles, by Andrea Volpato
+License: CC BY-SA 4.0, see SPEKTRAFILM_LICENSE.txt. film.bin stays under the same license.
+
+film.bin is a direct derivative made by tools/build_film_data.py for DevelopFilm. Changes:
+
+- Profiles are converted from JSON to one binary file. Only the fields DevelopFilm uses are kept.
+- Log10 sensitivities are converted to linear values. Missing values become 0.
+- Missing dye densities become 0. At wavelengths where a dye or base density is missing,
+  the base density is set to 1000 (opaque).
+- Neutral print filter values are kept for the TH-KG3 illuminant only.
+- Values are stored as 32-bit floats. The spectral upsampling table keeps its original
+  16-bit floats, bit for bit.
+- No other values were changed.
+
+How DevelopFilm evaluates the data differs from spektrafilm (lookup tables, analytic grain,
+Gaussian diffusion). That is a change in the program, not in this data; see docs/FILM_ENGINE.md.

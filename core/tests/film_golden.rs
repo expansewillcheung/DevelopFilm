@@ -48,12 +48,39 @@ fn every_pair_is_finite_at_extremes() {
     for f in d.profiles().iter().filter(|p| !p.paper) {
         for p in if f.positive { vec![None] } else { papers.iter().map(|p| Some(p.id.as_str())).collect() } {
             for c in [0.0f32, 2.0] {
-                let t = FilmTables::build(&f.id, p, FilmParams { couplers: c, paper_gamma: 1.4, m_shift: 30.0, y_shift: -30.0 }).unwrap();
+                let t = FilmTables::build(&f.id, p, FilmParams { couplers: c, paper_gamma: 1.4, m_shift: 30.0, y_shift: -30.0, ..Default::default() }).unwrap();
                 assert!(t.grain.iter().all(|v| v.is_finite()));
                 for i in [[0.0; 3], [50.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] {
                     assert!(t.eval(i, 3.0, -2.0).iter().all(|v| v.is_finite()), "{} {p:?}", f.id);
                 }
             }
         }
+    }
+}
+
+/// 预览条会依次显影每一种胶片: 第二轮必须全部命中缓存, 且结果与首次计算相同。
+#[test]
+fn browsing_every_film_reuses_tables() {
+    let films: Vec<_> = dfcore::data::FilmData::get().profiles().iter().filter(|p| !p.paper).collect();
+    let round = || -> Vec<_> {
+        films.iter().map(|f| FilmTables::build(&f.id, if f.positive { None } else { Some("kodak_portra_endura") }, FilmParams::default()).unwrap()).collect()
+    };
+    for ((a, b), f) in round().iter().zip(&round()).zip(&films) {
+        assert!(std::sync::Arc::ptr_eq(&a.exposure_map, &b.exposure_map), "{} 的色度图被重算", f.id);
+        assert_eq!(a.eval([0.4, 0.2, 0.1], 0.5, 0.2), b.eval([0.4, 0.2, 0.1], 0.5, 0.2));
+    }
+}
+
+/// LUT 按输入缓存: 换过别的滤色、反差、相纸后再换回来, 结果必须和最初一样, 中间各不相同。
+#[test]
+fn cached_tables_follow_their_inputs() {
+    let d = FilmParams::default();
+    let looks = [("kodak_portra_endura", d), ("kodak_portra_endura", FilmParams { m_shift: 20.0, ..d }), ("kodak_portra_endura", FilmParams { y_shift: 20.0, ..d }),
+        ("kodak_portra_endura", FilmParams { paper_gamma: 1.4, ..d }), ("kodak_portra_endura", FilmParams { couplers: 0.0, ..d }), ("kodak_supra_endura", d)];
+    let round = || looks.map(|(p, prm)| FilmTables::build("kodak_portra_400", Some(p), prm).unwrap().eval([0.4, 0.2, 0.1], 0.0, 0.0));
+    let first = round();
+    assert_eq!(first, round());
+    for i in 0..looks.len() {
+        for j in 0..i { assert_ne!(first[i], first[j], "{i} 与 {j}"); }
     }
 }

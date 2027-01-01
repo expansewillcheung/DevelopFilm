@@ -49,9 +49,15 @@ struct CullView: View {
         Group {
             if store.cells.isEmpty {
                 ContentUnavailableView {
-                    Label("这一组都挑完了", systemImage: "checkmark.circle")
+                    if store.filter.scope == .unreviewed, store.counts?.unreviewed == 0 {
+                        Label("待选照片都挑完了", systemImage: "checkmark.circle")
+                    } else {
+                        Label("这里没有可选的照片", systemImage: "photo")
+                    }
                 } actions: {
-                    Button("查看已选") { store.isCulling = false; store.sidebar = .scope(.picks) }
+                    if store.filter.scope != .picks {
+                        Button("查看已选") { store.isCulling = false; store.sidebar = .scope(.picks) }
+                    }
                     Button("返回图库") { store.isCulling = false; store.sidebar = .scope(.all) }
                 }
             } else {
@@ -83,7 +89,10 @@ struct CullView: View {
                 Button("完成") { store.isCulling = false }.help("退出选片 (Esc)")
             }
         }
-        .onAppear { if store.index(store.focused) == nil { store.step(0) } }
+        .onAppear {
+            // 没有焦点时从第一张未标记的接着选; 都标记过就从头看
+            if store.index(store.focused) == nil, let c = store.cells.first(where: { $0.flag == .none }) ?? store.cells.first { store.focus(c.id) }
+        }
         .task(id: store.focused) { await prefetch() }
     }
 
@@ -234,11 +243,12 @@ private struct CullControls: View {
                 button("选中", cell?.flag == .pick ? "flag.fill" : "flag", "P") { store.mark(flag: .pick, advance: true) }
                 HStack(spacing: 2) {
                     ForEach(1...5, id: \.self) { n in
-                        Button { store.mark(rating: cell?.rating == n ? 0 : n) } label: {
+                        Button { store.mark(rating: cell?.rating == n ? 0 : n, advance: cell?.rating != n) } label: {
                             Image(systemName: n <= cell?.rating ?? 0 ? "star.fill" : "star").frame(width: 24, height: 32)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("\(n) 星")
+                        .accessibilityAddTraits(cell?.rating == n ? .isSelected : [])
                         .help("\(n) 星 (\(n))")
                     }
                 }
@@ -280,7 +290,7 @@ private struct Filmstrip: View {
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
                         ForEach(store.cells[range]) { c in
-                            thumb(c, isGroupStart: c.group != 0 && c.group != store.cell(store.focused)?.group)
+                            thumb(c).padding(.leading, isGroupEdge(c) ? 8 : 0)
                         }
                     }
                     .padding(.horizontal, 12)
@@ -293,7 +303,13 @@ private struct Filmstrip: View {
         }
     }
 
-    private func thumb(_ c: AssetCell, isGroupStart: Bool) -> some View {
+    /// 与前一张不属于同一组连拍, 中间多留一点空隙
+    private func isGroupEdge(_ c: AssetCell) -> Bool {
+        guard let i = store.index(c.id), i > 0 else { return false }
+        return store.cells[i - 1].group != c.group
+    }
+
+    private func thumb(_ c: AssetCell) -> some View {
         Button { store.focus(c.id) } label: {
             ThumbnailView(id: c.id, version: c.version, isEdited: c.isEdited, pixel: 256, contentMode: .fill)
                 .frame(width: 72, height: 54)
@@ -325,14 +341,18 @@ struct SuggestionPanel: View {
     var body: some View {
         let open = store.cells.filter { $0.flag == .none }
         let picks = open.count { $0.suggestion == .pick }, rejects = open.count { $0.suggestion == .reject }
+        let waiting = open.count { !$0.isAnalyzed }
         VStack(alignment: .leading, spacing: 14) {
             Text("AI 选片建议").font(.headline)
             StrictnessSlider()
             Text("当前范围内未标记的照片: 建议选中 \(picks) 张, 建议淘汰 \(rejects) 张。")
                 .font(.callout)
+            if waiting > 0 { Text("还有 \(waiting) 张没有分析结果, 暂时没有建议。").font(.callout).foregroundStyle(.secondary) }
             Button("接受全部建议", systemImage: "sparkles") { store.acceptSuggestions() }
                 .buttonStyle(.borderedProminent)
                 .disabled(picks + rejects == 0)
+            Button("自动选图…", systemImage: "sparkles.rectangle.stack") { store.showPicker = true }
+                .disabled(store.cells.isEmpty)
             Text("已手动标记的照片不会被改动, 接受后可用 ⌘Z 撤销。")
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("标记后自动前往下一张", isOn: $store.autoAdvance)

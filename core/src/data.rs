@@ -81,6 +81,12 @@ impl FilmData {
         })
     }
 
+    /// 半精度数组的原始小端字节, 供大表边解码边计算。
+    pub fn half_bytes(&self, name: &str) -> &'static [u8] {
+        let e = self.head.arrays.get(name).filter(|e| e.half).unwrap_or_else(|| panic!("film.bin 缺少 {name}"));
+        &self.body[e.offset..][..e.shape.iter().product::<usize>() * 2]
+    }
+
     pub fn need(&self, name: &str) -> Vec<f32> {
         self.array(name).unwrap_or_else(|| panic!("film.bin 缺少 {name}"))
     }

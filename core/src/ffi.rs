@@ -1,5 +1,5 @@
 //! C ABI。所有入口都捕获 panic: 核心出错时返回空值, 不会带崩界面进程。
-use crate::{auto, cache, catalog::{Catalog, Cell, Filter}, data::FilmData, film::{FilmParams, FilmTables}, lut};
+use crate::{auto, cache, catalog::{self, Catalog, Cell, Filter}, data::FilmData, film::{FilmParams, FilmTables}, lut};
 use serde_json::{Value, json};
 use std::{ffi::{CStr, CString, OsStr, c_char}, os::unix::ffi::OsStrExt, panic::{AssertUnwindSafe, catch_unwind}, path::Path, ptr};
 
@@ -28,7 +28,7 @@ pub unsafe extern "C" fn df_string_free(p: *mut c_char) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn df_catalog_open(p: *const c_char, error: *mut *mut c_char) -> *mut Catalog {
     guard(ptr::null_mut(), || {
-        let r = unsafe { path(p) }.ok_or("路径无效".to_string()).and_then(|p| Catalog::open(p).map_err(|e| e.to_string()));
+        let r = unsafe { path(p) }.ok_or("路径无效".to_string()).and_then(|p| Catalog::open(p).map_err(|e| catalog::explain(&e)));
         match r {
             Ok(c) => Box::into_raw(Box::new(c)),
             Err(e) => {
@@ -37,6 +37,11 @@ pub unsafe extern "C" fn df_catalog_open(p: *const c_char, error: *mut *mut c_ch
             }
         }
     })
+}
+/// 从损坏的图库抢救出还能读的记录, 写到新文件 to
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn df_catalog_salvage(from: *const c_char, to: *const c_char) -> *mut c_char {
+    guard(ptr::null_mut(), || unsafe { reply(path(from).zip(path(to)).ok_or("路径无效".to_string()).and_then(|(a, b)| catalog::salvage(a, b).map_err(|e| catalog::explain(&e)))) })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn df_catalog_close(c: *mut Catalog) {
@@ -81,12 +86,17 @@ pub struct FilmView {
     pub paper_max: [f32; 3],
     pub halation: [f32; 3],
     pub halation_sigma_um: f32,
+    pub scan_sigma_um: [f32; 2],
     pub positive: u32,
     pub has_paper: u32,
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn df_film_profiles() -> *mut c_char {
-    guard(ptr::null_mut(), || out(json!(FilmData::get().profiles())))
+    guard(ptr::null_mut(), || out(crate::process::catalog(FilmData::get().profiles())))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn df_film_scanners() -> *mut c_char {
+    guard(ptr::null_mut(), || out(json!(crate::scan::SCANNERS)))
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn df_film_build(film: *const c_char, paper: *const c_char, p: FilmParams) -> *mut FilmTables {
@@ -99,7 +109,7 @@ pub unsafe extern "C" fn df_film_view(t: *const FilmTables) -> FilmView {
         exposure_map: t.exposure_map.as_ptr(), film_curve: t.film_curve.as_ptr(), film_curve0: t.film_curve0.as_ptr(), grain: t.grain.as_ptr(),
         lut1: t.lut1.as_ptr(), paper_curve: t.paper_curve.as_ptr(), lut2: t.lut2.as_ptr(),
         rgb_to_xyz: t.rgb_to_xyz, xyz_to_rgb: t.xyz_to_rgb, couplers: t.couplers, log_e: t.log_e, paper_log_e: t.paper_log_e,
-        density_max: t.density_max, paper_max: t.paper_max, halation: t.halation, halation_sigma_um: t.halation_sigma_um,
+        density_max: t.density_max, paper_max: t.paper_max, halation: t.halation, halation_sigma_um: t.halation_sigma_um, scan_sigma_um: t.scan_sigma_um,
         positive: t.positive as u32, has_paper: t.has_paper as u32,
     }
 }
@@ -146,13 +156,17 @@ pub unsafe extern "C" fn df_curve(points: *const f32, count: u32, dst: *mut f32,
         lut::curve(&p, unsafe { std::slice::from_raw_parts_mut(dst, n as usize) })
     })
 }
+/// domain 写入 6 个数: 首格与末格对应的输入值 (各 RGB)。
 /// 返回 size³×4 的 f32, 用 df_floats_free 释放; 失败返回 NULL 并写 error。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn df_cube_parse(src: *const c_char, size: *mut u32, error: *mut *mut c_char) -> *mut f32 {
+pub unsafe extern "C" fn df_cube_parse(src: *const c_char, size: *mut u32, domain: *mut f32, error: *mut *mut c_char) -> *mut f32 {
     guard(ptr::null_mut(), || match unsafe { text(src) }.ok_or("不是 UTF-8 文本".to_string()).and_then(lut::parse_cube) {
-        Ok((n, v)) => {
-            unsafe { *size = n as u32 };
-            Box::into_raw(v.into_boxed_slice()) as *mut f32
+        Ok(c) => {
+            unsafe {
+                *size = c.size as u32;
+                ptr::copy_nonoverlapping([c.lo, c.hi].as_ptr() as *const f32, domain, 6);
+            }
+            Box::into_raw(c.values.into_boxed_slice()) as *mut f32
         }
         Err(e) => {
             if !error.is_null() { unsafe { *error = CString::new(e).unwrap_or_default().into_raw() } }

@@ -90,14 +90,8 @@ enum Uniforms {
         return out
     }
 
-    /// 界面色相 (HSV, 0...360) → OkLab 角度; 锚点与 Develop.metal 的 kHue 相同
-    static func labHue(_ hue: Float) -> Float {
-        let deg: [Float] = [0, 30, 60, 120, 180, 240, 270, 300, 360]
-        let rad: [Float] = [0.506, 0.960, 1.833, 2.478, 3.403, 4.538, 5.236, 5.934, 0.506 + 2 * .pi]
-        let h = hue - (hue / 360).rounded(.down) * 360
-        let i = (deg.firstIndex { h < $0 } ?? 8)
-        return rad[i - 1] + (rad[i] - rad[i - 1]) * (h - deg[i - 1]) / (deg[i] - deg[i - 1])
-    }
+    /// 分级强度 100 时的 OkLab 色度偏移 (亮度为 1 处)。追色按它反算强度
+    static let gradeUnit: Float = 0.14
 
     static func develop(_ e: Edit, transform t: CGAffineTransform, aspect: Float, pixelScale: Float, hasPeople: Bool) -> DFDevelopUniforms {
         var u = DFDevelopUniforms()
@@ -132,7 +126,7 @@ enum Uniforms {
         u.hasSkin = hasPeople && usesSkinBands(b) ? 1 : 0
 
         func grade(_ g: Edit.Grade) -> SIMD4<Float> {
-            let a = labHue(g.hue), r = g.amount / 100 * 0.14
+            let a = g.hue * .pi / 180, r = g.amount / 100 * gradeUnit
             return SIMD4(cos(a) * r, sin(a) * r, g.lum / 100, 0)
         }
         u.gradeShadows = grade(e.gradeShadows)

@@ -26,6 +26,9 @@ struct FilmPanel: View {
             Label("不使用胶片", systemImage: "circle.slash").frame(maxWidth: .infinity, minHeight: 24)
         }
         .toggleStyle(.button)
+        if let look = session.edit.film, look.output != .print || look.push != 0 {
+            caption("下面的小图都是原冲后印相 (反转片为直接观看) 的样子, 选用后仍按当前的成片方式与冲洗")
+        }
         ForEach(Self.groups, id: \.title) { g in
             Text(g.title).font(.headline).padding(.top, 6)
             LazyVGrid(columns: Self.columns, spacing: 12) {
@@ -42,7 +45,9 @@ struct FilmPanel: View {
             session.chooseFilm(f, pick: p)
         } label: {
             HStack(spacing: 10) {
-                preview(p.film).frame(width: 64, height: 48).clipShape(.rect(cornerRadius: 6))
+                Rectangle().fill(.quaternary)
+                    .overlay { if let i = session.pickPreviews[p.film] { Image(decorative: i, scale: 1).resizable().scaledToFill() } }
+                    .frame(width: 64, height: 48).clipShape(.rect(cornerRadius: 6))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(FilmCatalog.name(p.film)).fontWeight(.medium).lineLimit(1)
                     Text(p.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -91,9 +96,29 @@ struct FilmPanel: View {
 
     @ViewBuilder private var controls: some View {
         let look = session.edit.film ?? .init()
-        let positive = FilmCatalog.films.first { $0.id == look.film }?.positive ?? false
+        let profile = FilmCatalog.profile(look.film)
+        let positive = profile?.positive ?? false
+        // 反转片与观片台没有印相或反相这一步, 对应的参数不起作用
+        let hasPrint = look.output == .print && look.paper != nil, hasScan = look.output == .scan && !positive
         Text(FilmCatalog.name(look.film)).font(.title3.bold())
-        if !positive {
+        Picker("成片方式", selection: field(\.output)) {
+            Text(positive ? "直接观看" : "印相").tag(Edit.FilmLook.Output.print)
+            Text("扫描").tag(Edit.FilmLook.Output.scan)
+            Text("观片台").tag(Edit.FilmLook.Output.lightbox)
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 6)
+        .help("观片台: 在灯箱上直接看底片")
+        if look.output == .scan {
+            Picker("扫描仪", selection: field(\.scanner)) {
+                ForEach(FilmCatalog.scanners) { Text($0.name).tag($0.id) }
+            }
+            .padding(.horizontal, 6)
+            if positive {
+                caption("反转片扫描后颜色与直接观看相同, 只有暗部深度与清晰度随扫描仪变化")
+            } else if let note = FilmCatalog.scanners.first(where: { $0.id == look.scanner })?.note, !note.isEmpty { caption(note) }
+        }
+        if !positive, look.output == .print {
             Picker("相纸", selection: field(\.paper)) {
                 ForEach(FilmCatalog.papers) { Text($0.name).tag(String?.some($0.id)) }
             }
@@ -101,22 +126,27 @@ struct FilmPanel: View {
         }
         row("胶片强度", \.amount, 0...100, neutral: 100)
         row("胶片曝光", \.filmEV, -3...4, format: .ev)
-        if look.paper != nil {
-            row("相纸曝光", \.printEV, -2...2, format: .ev)
-            row("印相反差", \.contrast, 0.6...1.6, neutral: 1, format: .ev)
+        if let profile, profile.pushRange != 0...0 {
+            row(profile.pushRange.lowerBound < 0 ? "冲洗 (减冲 − / 推冲 +)" : "冲洗 (推冲)", \.push, profile.pushRange, format: .ev)
+            if let note = profile.pushNote, !note.isEmpty { caption(note) }
+        }
+        if hasPrint || hasScan {
+            row(hasScan ? "扫描曝光" : "相纸曝光", \.printEV, -2...2, format: .ev)
+            row(hasScan ? "扫描反差" : "印相反差", \.contrast, 0.6...1.6, neutral: 1, format: .ev)
         }
         PanelSection("滤色与质感", isModified: isTuned(look)) {
             session.update("filmReset") { e in
                 guard let old = e.film else { return }
                 var d = Edit.FilmLook()
                 (d.film, d.paper, d.filmEV, d.printEV, d.contrast, d.amount) = (old.film, old.paper, old.filmEV, old.printEV, old.contrast, old.amount)
+                (d.output, d.scanner, d.push) = (old.output, old.scanner, old.push)
                 e.film = d
             }
             session.endGesture()
         } content: {
-            if look.paper != nil {
-                row("品红滤色", \.magenta, -40...40)
-                row("黄滤色", \.yellow, -40...40)
+            if hasPrint || hasScan {
+                row(hasScan ? "品红校色" : "品红滤色", \.magenta, -40...40)
+                row(hasScan ? "黄校色" : "黄滤色", \.yellow, -40...40)
             }
             row("偶联剂 (色彩分离)", \.couplers, 0...2, neutral: 1, format: .ev)
             row("颗粒", \.grain, 0...3, neutral: 1, format: .ev)
@@ -134,9 +164,12 @@ struct FilmPanel: View {
 
     private func isTuned(_ l: Edit.FilmLook) -> Bool {
         let d = Edit.FilmLook()
-        return (l.magenta, l.yellow, l.couplers, l.grain, l.halation, l.format) != (d.magenta, d.yellow, d.couplers, d.grain, d.halation, d.format)
+        return (l.magenta, l.yellow, l.couplers, l.grain, l.halation, l.format) != (d.magenta, d.yellow, d.couplers, d.grain, d.halation, d.format) || l.emulsion != d.emulsion
     }
 
+    private func caption(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 6)
+    }
     private func field<V>(_ path: WritableKeyPath<Edit.FilmLook, V>) -> Binding<V> {
         Binding { (session.edit.film ?? .init())[keyPath: path] } set: { v in
             session.update("film\(path.hashValue)") { $0.film?[keyPath: path] = v }

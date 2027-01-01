@@ -1,123 +1,84 @@
 # DevelopFilm 测试报告
 
-- 日期：2026-12-29
-- 被测版本：0.6.0（`main` @ `65f49f7`），以及修复分支 `cursor/fix-catalog-test-tmpdir-7642` @ `b77b96c`
-- 对应 PR：https://github.com/expansewillcheung/DevelopFilm/pull/2
+- 日期：2026-12-31
+- 被测版本：0.7.0（build 11）。「胶片标定」测的是 build 10，「批量导出」测的是 build 9，没有重跑
+- 机器：Apple M4，16 GB，macOS 27.4（26D5036l）
+- 工具：Xcode 27.3（27C47），Rust 1.101.0
 
 ## 结论
 
-发布版可以完整编译。Rust 单元测试、胶片对照测试、图标核对均通过。GPU 自检和界面巡检在 macOS 27 的 GitHub Actions 上通过。
+功能测试全部通过，没有发现功能回归。已有照片的画面与 build 10 逐位相同。打开照片和胶片相关操作比 0.6.0 快；备份、批量写入和侧栏计数略慢。
 
-本机调试环境是 macOS 26.6.2，应用最低系统版本是 27.0，因此本机无法启动 `--self-test` 和界面。
+**没有验证的**：人脸检测、闭眼、视线、同一人判断的准确率；界面外观与实际手感；`\` 与 `⌘\` 的真实按键（测试时 Mac 锁屏，这一项跳过）；C-RAW、裁切模式和 ISO 1600 以上；外接硬盘；公证与在其他 Mac 上安装。
 
-调试中发现并修复了一个测试缺陷：两个图库用例共用临时目录，`cargo test` 并行时会互相删库。修复后连续 10 次 `cargo test --release` 全部通过。该修复已包含在上述 PR 中，PR 的 CI 已通过。
-
-## 环境
-
-| 项目 | 本机调试机 | GitHub Actions `xcode-27` |
-|---|---|---|
-| 系统 | macOS 26.6.2（25G83） | macOS 27.0.1（26A434） |
-| 架构 | arm64，Apple M5 Pro Virtual | arm64，Apple Paravirtual device |
-| Xcode / SDK | Xcode 27.2，macOS SDK 27.2 | 镜像 `xcode-27-arm64` 20261216.0451.1 |
-| Metal | 32023.922 | 32023.921 |
-| Rust | 1.98.1 | CI 未跑 `cargo test` |
-| Swift | 6.4.2 | 随 Xcode 27 |
-
-应用产物：`build/DevelopFilm.app`，Mach-O 最低系统版本 27.0，临时签名。
-
-## 本机结果
+## 功能
 
 | 项目 | 命令 | 结果 |
 |---|---|---|
-| 发布编译 | `scripts/build.sh` | 通过。Rust 核心、Metal 着色器、Swift 发布版均成功，产物已打包签名 |
-| 图标名 | `scripts/check-symbols.sh` | 通过。80 个图标，不存在：无 |
-| Rust 测试 | `cd core && cargo test --release` | 修复后通过。26 个单元测试 + 4 个胶片对照测试 |
-| 胶片对照 | `matches_reference_implementation` | 最大误差 0.347/255，平均 0.0353/255，792 个样本 |
-| GPU 自检 | `DevelopFilm --self-test` | 未执行。进程在加载时退出，退出码 134 |
-| 界面巡检 | `DEVELOPFILM_TOUR` | 未执行。原因同上 |
+| Rust 测试 | `scripts/test.sh` | 123 项通过，3 项按设计跳过 |
+| Swift 测试 | `scripts/test.sh` | 214 项，无失败 |
+| 自检 | `--self-test`，含真实佳能 CR3 | 308 项通过 |
+| 界面巡检 | `DEVELOPFILM_TOUR` | 95 项通过，连续 3 遍；跳过上面说的按键检查 |
+| 打开方式 | 经系统打开照片启动 | 新图库与旧图库都通过 |
+| 图标 | `scripts/check-symbols.sh` | 97 个，没有缺失 |
 
-本机启动失败信息：
+自检、巡检和打开方式用的是从 DMG 里取出的应用。单元测试在同一份代码上运行。
 
-```text
-dyld: Symbol not found: _$s7SwiftUI12TupleContentVyxxQp_QPGAA07ToolbarD0AARvzAaERzlMc
-Referenced from: DevelopFilm (built for macOS 27.0 which is newer than running OS)
-Expected in: /System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI
-```
+### 已有照片的外观
 
-编译警告（不阻断构建，本机与 CI 一致）：
+用 build 10 的代码与现在的代码，各渲染同一批照片与编辑，比较 16 位输出：187 幅全部逐位相同。
 
-1. `app/Sources/CDFCore/include/dfcore.h:26`：`DFFilmView` 指针缺少空值标注
-2. `app/Sources/DevelopFilm/Core/Tour.swift:230`：`importItems` 返回值未使用
-3. `app/Sources/DevelopFilm/Imaging/ThumbnailService.swift:40`：`@Sendable` 闭包捕获了非 Sendable 的 `NSString`；当前语言模式是 Swift 5，升到 Swift 6 会变成错误
+- 照片：3 张 JPEG、1 张 NEF、2 张 EOS R6 Mark III 的 CR3，长边 1800 像素
+- 编辑：影调、降噪、颜色分级、黑白、裁剪、人像、打光、各类局部蒙版、液化与祛瑕、胶片，含旧版本存下的格式。20 种胶片全部在一张人像上比过，其余照片只比了其中几种
 
-## 发现的问题
+### 胶片标定（build 10）
 
-### 图库测试并行时互相删库（已修复）
+- 16 款有公布 MTF 的胶片，在成片上量 30 与 50 线对/毫米处的反差：与数据表平均差 5.6%，最大 20%
+- 颗粒：抽 4 款量均匀灰上的噪点，新旧之比与标定系数相差不到 1%。公布值是 48 µm 圆孔的 RMS，成片上没有直接量，按公式计算；电影负片各层各密度与公布曲线相差最多 29%
+- 旧标定的 11 种设置、3 种尺寸共 33 幅，与 build 9 逐位相同
 
-`cargo test --release` 默认并行。修复前，`catalog::tests::backup_and_relocate` 会失败，单独跑则通过。
+### 升级旧图库
 
-原因：`backup_and_relocate` 与 `edits_bump_version` 都调用 `open("b")`，临时目录都是 `dfcat-b-<pid>`。一个用例结束时 `Drop` 会删掉另一个正在使用的数据库。失败表现包括：
+打开一份 50,018 条记录的旧版图库副本：升级成功，完整性检查正常，每条记录的路径、标记、评分、编辑与建议前后一致。
 
-- `unable to open database file: .../dfcat-b-<pid>/c.db`
-- `disk I/O error`
-- `No such file or directory (os error 2)`
+### 佳能 RAW
 
-修复：每次 `open()` 生成唯一临时目录；`edits_bump_version` 改用标签 `e`。修复后连续 10 次全量 `cargo test --release` 通过。随后单独复测一次，26 + 4 项仍全部通过。
+- 自检抽查真实的 EOS R6 Mark III CR3，全部通过
+- 测试前后原片的校验值相同
 
-CI 工作流目前不跑 `cargo test`，所以这个问题不会被现有 GitHub Actions 拦住。
+## 性能
 
-## GitHub Actions 结果
+与 0.6.0（`0a37815`）和 build 10（`d525524`）对照，5 轮交替，取中位数，工具判定为可靠。变化超过 5% 且各轮不重叠才算数，其余项目没有明显差别。
 
-PR #2 的 `build / mac` 于 2026-12-29 16:18–16:21（新加坡时间）完成，结论为成功。
+| 项目 | 0.6.0 | build 10 | build 11 | 与 0.6.0 比 |
+|---|---:|---:|---:|---|
+| 人脸归类，1200 张脸 | 14.5 ms | 2.9 ms | 2.9 ms | 快 80% |
+| 打开照片到首帧，影调 | 208 ms | 208 ms | 80.6 ms | 快 61% |
+| 打开照片到首帧，套胶片 | 274 ms | 268 ms | 127 ms | 快 54% |
+| 换胶片到出图 | 25.7 ms | 18.9 ms | 18.8 ms | 快 27% |
+| 后台分析，人像每张 | 35.5 ms | 31.2 ms | 30.6 ms | 快 14% |
+| 拖动滑块，套胶片 | 62.0 帧/秒 | 70.1 帧/秒 | 70.4 帧/秒 | 快 14% |
+| 渲染胶片，仅 GPU | 17.0 ms | 15.1 ms | 15.1 ms | 快 11% |
+| 内存峰值 | 2118 MB | 1996 MB | 1993 MB | 少 6% |
+| 备份 5 万张 | 14.6 ms | 35.8 ms | 35.1 ms | 慢 140% |
+| 侧栏计数 5 万张 | 17.9 ms | 17.8 ms | 20.1 ms | 慢 12% |
+| 写入 5 万条记录 | 267 ms | 288 ms | 286 ms | 慢 7% |
 
-运行记录：https://github.com/expansewillcheung/DevelopFilm/actions/runs/52480248393
+- 打开照片变快，是因为大 JPEG 先显示较小的一版，再换成清晰的；解码全图的时间没有变。
+- 备份变慢，是因为现在写完会检查备份是否完好并确认落盘。每天一次，在后台进行，不挡界面。
+- RAW 解码本身没有明显变快，仍是打开与导出 RAW 时最花时间的一步。
 
-| 步骤 | 结果 | 耗时 |
-|---|---|---|
-| 构建 `scripts/build.sh` | 通过 | 约 1 分 34 秒 |
-| 自检 `--self-test` | 全部通过 | 约 12 秒 |
-| 图标名 | 80 个图标，不存在：无 | 约 12 秒 |
-| 界面巡检 | 巡检通过 | 约 50 秒 |
+build 9 批量导出 8 张 EOS R6 Mark III 的 CR3，原尺寸、套胶片，与改动前的 build 8 代码对照：
 
-同日 16:04–16:06（新加坡时间），`main` @ `65f49f7` 的同一套 CI 也已通过。
+| 格式 | 改动前 | build 9 |
+|---|---:|---:|
+| HEIF 10 位 | 17.4 秒 | 14.7 秒 |
+| JPEG | 16.2 秒 | 14.6 秒 |
 
-### GPU 自检摘要
+时间主要花在 RAW 解码上。内存 12 GB 及以下的 Mac 不提前解码，只重叠编码。
 
-设备：Apple Paravirtual device。
+打光（自检测得，2880×1920）：拖动 1 盏灯 GPU 3.6 ms，8 盏 8.7 ms；首次推算立体信息约 114 ms。
 
-- 20 种胶片、8 种相纸；GPU 与 Rust 参考实现对照全部通过。最大偏差出现在 Kodak Vision3 250D：0.49/255，平均 0.054/255
-- 未编辑 JPEG 往返：最大 0.22/255
-- 直方图计数 4096
-- 输出无 NaN/Inf
-- 各编辑字段均产生可见变化
-- 胶片强度 0 等于原片：最大 0.2/255
-- 分块导出尺寸 3600×2400，与整幅渲染相差最大 1.0/255，平均 0.000
-- 清晰度：清晰 0.80，模糊 0.00
-- 性能（GPU 毫秒，2880×1920 输出，24MP 原图）：仅输出 13.72，影调 14.58，裁剪+影调 16.11，磨皮+影调 13.51，胶片+影调 21.71；24MP 分块导出含编码 2121 ms
+## 未修复的问题
 
-### 界面巡检摘要
-
-- 导入 16 张，失败 0；分析完成
-- 网格 15 张（RAW+JPEG 已合并），人物 2 位
-- 三连拍归为一组；糊片建议淘汰；组内只建议保留一张清晰的；过曝不建议选中
-- RAW 解码：`iss030e122639.NEF` 使用 Apple RAW 7，`RAW_CANON_5DMARK2_PREPROD.CR2` 使用 Apple RAW 8
-- 拖动滑块：43 帧/秒，主线程最长停顿 51 ms，GPU 1.8 ms，单帧总延迟中位 22.8 ms
-- 整次拖动一步撤销；自动调整、胶片预览、人像识别、自动美颜通过
-- 美颜范围：脸部平均变化 2.59，背景 0.03（1/255）
-- 导出 jpeg / heif / tiff16 / png / original 通过
-- 异常情况：坏文件、残缺照片、原文件丢失、找回移动文件、导出重名、目标不可写、图库备份、数据库损坏后自动恢复，均通过
-- 大图库载入 50017 张 85 ms；滚动 120 步，主线程最长停顿 20 ms；释放缓存后内存 711 MB，显存 90 MB
-- 「打开方式」冷启动有主窗口，并弹出导入面板
-
-巡检日志里有一条 `窗口截图退出码 1, 整屏 1`。这出现在「打开方式」冷启动步骤，该项检查本身通过。虚拟机上的窗口截图没有成功，不影响巡检结论。
-
-## 尚未覆盖
-
-与 README 一致，以下项目需要真机确认，本次虚拟机结果不能代替：
-
-- Apple RAW 9 解码（虚拟机回退到 RAW 7/8）
-- Vision 人脸关键点、镜头污渍检测（虚拟机使用旧版人脸检测后备）
-- 闭眼、视线判断阈值
-- 带神经引擎的真机性能与分析路径
-
-本机 macOS 26.6.2 也无法替代 macOS 27 上的启动、自检和界面验证。
+见[现状与已知问题](docs/STATUS.md)与 [KNOWN_BUGS.md](docs/KNOWN_BUGS.md)。
